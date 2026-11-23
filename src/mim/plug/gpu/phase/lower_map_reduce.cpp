@@ -420,7 +420,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     auto bb       = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), Tb));
     nat_t nt      = (bm / tm) * (bn / tn);
     bool vec4     = want_v4 && bytes == 4 && ba == 4 && bb == 4 && (bm % 4 == 0) && (bn % 4 == 0) && (bk % 4 == 0)
-                 && (tm % 4 == 0) && (tn % 4 == 0) && (N % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0)
+                 && (tm % 4 == 0) && (tn % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0)
                  && ((bk * (bn / 4)) % nt == 0);
 
     auto is_inner_contig = [&](size_t slot, size_t ax, nat_t ext) -> bool {
@@ -645,7 +645,7 @@ Lam* build_simt_kernel(World& w,
                                        w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad),
                                        w.lit_nat(plan.Dbuf), w.lit_nat(plan.Split)});
         simt            = w.app(simt, {init, global_comb});
-        simt            = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4});
+        simt            = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4, write_c});
         fin_pair        = w.app(simt, {k_global, k_shared, group_nat, item_nat});
     } else {
         const Def* simt = w.annex<gpu::simt_tiled_kernel>();

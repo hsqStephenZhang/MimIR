@@ -32,9 +32,9 @@ lam probe_red_nt (m1: gpu.GlobalM, m3: gpu.SharedM, t: Nat, v: F32): [gpu.Global
 lam rd4 (m: gpu.GlobalM, _ _ _: Nat): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›);
 lam wr4 (m: gpu.GlobalM, _ _ _: Nat, _: «4; F32»): gpu.GlobalM = m;
 
-// CHECK: gpu.simt_tiled_kernel_v4: 4 must divide N for 4-wide reads and writes of B and C
-lam probe_v4_n (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
-    gpu.simt_tiled_kernel_v4 @(F32, F32, F32) (1, 16, 30, 16, 16, 16, 8, 4, 4, 1, 1, 1) (0:F32, mac) (rd4, rd4, rd, rd, wr4) (m1, m3, g, t);
+// CHECK: gpu.simt_tiled_kernel_v4: TM must be a positive multiple of 4 that divides BM
+lam probe_v4_tm (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.simt_tiled_kernel_v4 @(F32, F32, F32) (1, 16, 30, 16, 16, 16, 8, 3, 4, 1, 1, 1) (0:F32, mac) (rd4, rd4, rd, rd, wr4, wr) (m1, m3, g, t);
 
 // CHECK: gpu.simt_prefetch_v4: 4 must divide W
 lam probe_pf_w (m1: gpu.GlobalM, t: Nat): [gpu.GlobalM, «4; «4; F32»»] =
