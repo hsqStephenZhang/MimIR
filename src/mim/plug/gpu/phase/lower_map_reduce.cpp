@@ -1,5 +1,7 @@
 #include "mim/plug/gpu/phase/lower_map_reduce.h"
 
+#include <cmath>
+
 #include <algorithm>
 
 #include <fe/log.h>
@@ -349,7 +351,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t N = out_dims[n_ax];
     nat_t K = *k_lit;
     // Long GEMVs (M == 1 or N == 1 with K >= 32) are better served by parallel warp reduction.
-    if ((M == 1 || N == 1) && K >= 32) return reject("gemv_to_reduce");
+    if (N == 1 && K >= 32) return reject("gemv_to_reduce");
 
     auto pick_b = [&](nat_t ext, nat_t cap) -> nat_t {
         if (ext >= 128 && cap >= 128) return 128;
@@ -380,11 +382,12 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     bool split_ok = want_v4 && bytes == 4 && N % 4 == 0 && post_id && math::isa_f(mr.To) && K % 16 == 0;
     nat_t sms     = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
     nat_t split   = 1;
-    // Under half a wave of output tiles, equal runs of at least 16 K tiles go to up to 8 work-groups each.
+    // Under half a wave of output tiles, or for a handful of rows whose tiles do little work each, equal runs of at
+    // least 16 K tiles go to up to 16 work-groups each, staying within two (a handful of rows: four) per SM.
     auto pick_split = [&](nat_t blocks) -> nat_t {
-        nat_t s = 1, tiles = K / 16;
-        if (!split_ok || 2 * blocks > sms) return 1;
-        while (blocks * s < sms && s < 8 && tiles % (2 * s) == 0 && tiles / (2 * s) >= 16)
+        nat_t s = 1, tiles = K / 16, target = (M > 16 ? 2 : 4) * sms;
+        if (!split_ok || (2 * blocks > sms && M > 16)) return 1;
+        while (blocks * 2 * s <= target && s < 16 && tiles % (2 * s) == 0 && tiles / (2 * s) >= 16)
             s *= 2;
         return s;
     };
@@ -401,11 +404,13 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
         double best = -1;
         for (auto t : tiles) {
             if (bytes > 4 && t.bn > 64) continue;
-            nat_t blocks = B * ((M + t.bm - 1) / t.bm) * ((N + t.bn - 1) / t.bn);
-            nat_t s      = pick_split(blocks);
-            nat_t slots  = (blocks * s + sms - 1) / sms * sms;
+            nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
+            nat_t s     = pick_split(blocks);
+            nat_t slots = (blocks * s + sms - 1) / sms * sms;
             // Zeroing C and adding partial sums atomically cost about a sixth (H200, 1024³).
             double score = t.eff * double(blocks * s) / double(slots) * (s > 1 ? 0.85 : 1.0);
+            // Rows and columns past M and N still load and multiply, which costs less than full tiles (M = 1, 8).
+            score *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
             if (score > best) best = score, bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = s;
         }
     }

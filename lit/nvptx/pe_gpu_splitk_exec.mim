@@ -8,7 +8,7 @@
 
 // Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue keeps one split.
 
-// CHECK-DAG: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
+// CHECK-DAG: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
 // CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
 // CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=1)
 // EXEC: all split-K shapes passed
