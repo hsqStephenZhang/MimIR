@@ -276,23 +276,35 @@ Lam* build_kernel(World& w,
 
 struct SimtPlan {
     nat_t B, M, N, K;
-    nat_t BM, BN, BK, TM, TN, Pad, Dbuf;
+    nat_t BM, BN, BK, TM, TN, Pad, Dbuf, Split;
     bool vec4, a_v4, b_v4;
     Vector<nat_t> batch_dims;
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
-        return {B * gm * gn, (BM / TM) * (BN / TN), B * M * N};
+        return {Split * B * gm * gn, (BM / TM) * (BN / TN), B * M * N};
     }
 };
+
+/// Whether @p post is `return (m, acc)` without epilogue inputs.
+bool is_identity_post(Lam* post, nat_t nps) {
+    if (nps != 0) return false;
+    if (auto body = post->body()->isa<App>(); body && body->callee() == post->var(2, 1)) {
+        auto [pm, pacc, _] = post->var(2, 0)->projs<3>();
+        auto [rm, rv]      = body->arg()->projs<2>();
+        return rm == pm && rv == pacc;
+    }
+    return false;
+}
 
 std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               const btensor::MapRedPost& mr,
                                               nat_t nis,
                                               nat_t ro,
                                               nat_t rr,
-                                              const Vector<nat_t>& out_dims) {
+                                              const Vector<nat_t>& out_dims,
+                                              bool post_id) {
     auto reject = [&](const char* why) -> std::optional<SimtPlan> {
         w.log().d("gpu.pe-simt skip {}: {}", mr.Sr, why);
         return std::nullopt;
@@ -364,6 +376,18 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t pad    = w.driver().arg_nat("gpu", "pad").value_or(1);
     nat_t dbuf   = w.driver().arg_nat("gpu", "dbuf").value_or(1);
     bool want_v4 = w.driver().arg_nat("gpu", "vec4").value_or(1) != 0;
+    // Split-K adds partial sums into C, so it needs a float sum, no epilogue, and 4-wide writes.
+    bool split_ok = want_v4 && bytes == 4 && N % 4 == 0 && post_id && math::isa_f(mr.To) && K % 16 == 0;
+    nat_t sms     = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
+    nat_t split   = 1;
+    // Under half a wave of output tiles, equal runs of at least 16 K tiles go to up to 8 work-groups each.
+    auto pick_split = [&](nat_t blocks) -> nat_t {
+        nat_t s = 1, tiles = K / 16;
+        if (!split_ok || 2 * blocks > sms) return 1;
+        while (blocks * s < sms && s < 8 && tiles % (2 * s) == 0 && tiles / (2 * s) >= 16)
+            s *= 2;
+        return s;
+    };
     if (bm == 0 && bn == 0 && tm == 0 && tn == 0) {
         // A bigger tile computes faster per block but leaves SMs idle in a partial last wave.
         struct Tile {
@@ -374,14 +398,15 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
             {128, 128, 8, 8, 0.86}, {64, 128, 4, 8, 0.76}, {64, 64, 4, 4, 0.64},
             {32, 64, 4, 4, 0.62},   {32, 32, 4, 4, 0.55},
         };
-        nat_t sms   = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
         double best = -1;
         for (auto t : tiles) {
             if (bytes > 4 && t.bn > 64) continue;
             nat_t blocks = B * ((M + t.bm - 1) / t.bm) * ((N + t.bn - 1) / t.bn);
-            nat_t slots  = (blocks + sms - 1) / sms * sms;
-            double score = t.eff * double(blocks) / double(slots);
-            if (score > best) best = score, bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn;
+            nat_t s      = pick_split(blocks);
+            nat_t slots  = (blocks * s + sms - 1) / sms * sms;
+            // Zeroing C and adding partial sums atomically cost about a sixth (H200, 1024³).
+            double score = t.eff * double(blocks * s) / double(slots) * (s > 1 ? 0.85 : 1.0);
+            if (score > best) best = score, bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = s;
         }
     }
     if (bm == 0) bm = pick_b(M, bm_cap);
@@ -419,7 +444,10 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     bool a_v4 = vec4 && is_inner_contig(0, ro, K);
     bool b_v4 = vec4 && is_inner_contig(1, n_ax, N);
 
-    return SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, pad, dbuf, vec4, a_v4, b_v4, std::move(batch_dims)};
+    if (auto s = w.driver().arg_nat("gpu", "split-k")) split = *s;
+    if (!vec4 || !split_ok || split == 0 || K % (bk * split) != 0) split = 1;
+
+    return SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, pad, dbuf, split, vec4, a_v4, b_v4, std::move(batch_dims)};
 }
 
 /// Builds a shared-memory + register-tiled SIMT contraction kernel via `gpu.simt_tiled_kernel`.
@@ -578,19 +606,23 @@ Lam* build_simt_kernel(World& w,
         auto read_b4 = make_reader4(1, Tb, false, plan.b_v4, read_b, "readB4");
 
         // Check whether global_post is the identity `return (m, acc)` so we can emit direct `vstore4`.
-        bool post_is_id = false;
-        if (nps == 0) {
-            if (auto pbody = global_post->body()->isa<App>(); pbody && pbody->callee() == global_post->var(2, 1)) {
-                auto [pm, pacc, _] = global_post->var(2, 0)->projs<3>();
-                auto [rm, rv]      = pbody->arg()->projs<2>();
-                post_is_id         = (rm == pm && rv == pacc);
-            }
-        }
+        bool post_is_id = is_identity_post(global_post, nps);
 
         auto arr4_o   = w.arr(4, To);
         auto write_c4 = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, arr4_o}, global_ty)->set("writeC4");
         auto [wm4, wb4, wr4, wc0, wv4] = write_c4->vars<5>();
-        if (post_is_id) {
+        if (plan.Split > 1) {
+            auto [wbm4, wbcoords4] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb4), plan.batch_dims, wm4);
+            const Def* cm          = wbm4;
+            for (nat_t l = 0; l != 4; ++l) {
+                DefVec coords = wbcoords4;
+                coords.push_back(to_idx(m_lit, wr4));
+                coords.push_back(to_idx(n_lit, l == 0 ? wc0 : w.call(core::nat::add, Defs{wc0, w.lit_nat(l)})));
+                auto ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(coords)).fold(So));
+                cm       = w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}), {cm, ptr, wv4->proj(4, l)});
+            }
+            write_c4->set(true, cm);
+        } else if (post_is_id) {
             auto [wbm4, wbcoords4] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb4), plan.batch_dims, wm4);
             DefVec wcoords4        = wbcoords4;
             wcoords4.push_back(to_idx(m_lit, wr4));
@@ -611,7 +643,7 @@ Lam* build_simt_kernel(World& w,
         simt            = w.app(simt, {Ta, Tb, To});
         simt            = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
                                        w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad),
-                                       w.lit_nat(plan.Dbuf)});
+                                       w.lit_nat(plan.Dbuf), w.lit_nat(plan.Split)});
         simt            = w.app(simt, {init, global_comb});
         simt            = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4});
         fin_pair        = w.app(simt, {k_global, k_shared, group_nat, item_nat});
@@ -977,10 +1009,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
 
     Grid grid;
     Lam* kernel;
-    if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims)) {
+    if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n))) {
         log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, "
-                "dbuf={})",
-                Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf);
+                "dbuf={}, split={})",
+                Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf, plan->Split);
+        if (plan->Split > 1)
+            out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
         grid   = plan->grid();
         kernel = build_simt_kernel(w, *plan, mr.Ro, Sr, mr.So,
                                    Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,

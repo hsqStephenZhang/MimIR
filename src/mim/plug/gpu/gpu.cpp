@@ -73,6 +73,7 @@ static void reg_phases(Flags2Phases& phases) {
 static constexpr PluginArg known_args[] = {
     {"pe-simt=<n>", "Lower static GPU contractions through the compositional SIMT PE combinators (`1` on by default, `0` to fall back to the 1-thread-per-output kernel)."},
     {"bm=<n>", "Override GPU block row tile BM (`0` uses automatic selection)."},
+    {"split-k=<n>", "Split the K tiles of a 4-wide SIMT contraction without epilogue across `n` work-groups that add into the output (default: as many as fill the SMs)."},
     {"sms=<n>", "Streaming multiprocessors of the target GPU, which the automatic tile selection fills in whole waves (default `132`, an H200)."},
     {"bn=<n>", "Override GPU block column tile BN (`0` uses automatic selection)."},
     {"bk=<n>", "Override GPU shared-memory reduction tile BK (`0` uses automatic selection)."},
