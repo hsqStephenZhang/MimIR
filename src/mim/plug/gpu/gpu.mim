@@ -932,10 +932,19 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
             con done ((m1: GlobalM, m3: SharedM)) = return (m1, m3);
             ((done, empty)#(core.bit2.xor 0 (exact, tt)), refilling)#more synced;
         cps.cps2ds go m;
+    // Waits for block `block` in slot `here` if `ok`.
+    let landed = λ (ok: Bool, block: Nat, here: Idx depth) (m: KMem): KMem =
+        fun go ((m1: GlobalM, m3: SharedM))@tt: KMem =
+            con wait ((m1: GlobalM, m3: SharedM)) = let (m, _, _) = await ((m1, m3), block, here, ()); return m;
+            con skip ((m1: GlobalM, m3: SharedM)) = return (m1, m3);
+            (skip, wait)#ok (m1, m3);
+        cps.cps2ds go m;
     // One block in slot `here` of the panels `panel`, whose refill goes into slot `later` with panels `next` if `more`.
-    let one = λ (block: Nat, here: Idx depth, panel: P, later: Idx depth, next: P, more: Bool) (m: KMem, a: A, last: Last): [KMem, A, Last] =
-        let (m, _, _) = await (m, block, here, ());
-        let held      = (tt, here);
+    // It waits for its own block first if `pre`, or for the next one last if `post`, which ends a loop body as the wait
+    // for its next iteration does in a pipeline written by hand.
+    let one = λ (block: Nat, here: Idx depth, panel: P, later: Idx depth, next: P, more pre post: Bool) (m: KMem, a: A, last: Last): [KMem, A, Last] =
+        let m    = landed (pre, block, here) m;
+        let held = (tt, here);
         let early = λ (m: KMem, a: A): [KMem, A] =
             let m = refilled (block, last, later, next, more) m;
             cps.cps2ds step (m, a, block, panel);
@@ -943,7 +952,7 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
             let (m, a) = cps.cps2ds step (m, a, block, panel);
             (refilled (block, last, later, next, more) m, a);
         let (m, a) = ((early, late)#(lag != 0)) (m, a);
-        (m, a, held);
+        (landed (post, block + 1, core.idx 0 depth ((core.idx2nat here + 1) % depth)) m, a, held);
     fun finish (st: S)@tt: [KMem, A] =
         let (m1, m3, a, _, _) = st;
         con waited ((m1: GlobalM, m3: SharedM)) =
@@ -961,7 +970,7 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
                 let turned     = ‹s: depth; slots#(core.idx 0 depth ((core.idx2nat s + 1) % depth))›;
                 let more       = block + ahead < blocks;
                 let ((m1, m3), a, last) = one (block, core.idx 0 depth (block % depth), slots#(core.idx 0 depth 0),
-                    core.idx 0 depth ((block + ahead) % depth), slots#(core.idx 0 depth ahead), more) ((m1, m3), a, last);
+                    core.idx 0 depth ((block + ahead) % depth), slots#(core.idx 0 depth ahead), more, tt, ff) ((m1, m3), a, last);
                 yield (m1, m3, a, turned, last);
         end;
     // The blocks before the last `ahead` refill unconditionally, in whole turns with literal slots and a guarded
@@ -976,7 +985,7 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
             let (m1, m3, a, slots, last) = st;
             con skip ((m1: GlobalM, m3: SharedM)) = return (m1, m3, a, slots, last);
             con go ((m1: GlobalM, m3: SharedM)) =
-                let ((m1, m3), a, last) = one (block, here, ring#here, later, ring#later, more) ((m1, m3), a, last);
+                let ((m1, m3), a, last) = one (block, here, ring#here, later, ring#later, more, ff, block + 1 < blocks) ((m1, m3), a, last);
                 return (m1, m3, a, slots, last);
             (skip, go)#ok (m1, m3);
         cps.cps2ds at st;
@@ -990,7 +999,7 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
                     let at    = core.idx2nat j;
                     let block = core.bitcast Nat i * depth + at;
                     let later = core.idx 0 depth ((at + ahead) % depth);
-                    let ((m1, m3), a, last) = one (block, j, ring#j, later, ring#later, tt) ((m1, m3), a, last);
+                    let ((m1, m3), a, last) = one (block, j, ring#j, later, ring#later, tt, ff, tt) ((m1, m3), a, last);
                     (m1, m3, a, slots, last)));
             con done (st: S) =
                 let st = simt_unroll @S depth st (λ (j: Idx depth, st: S): S =
@@ -1002,67 +1011,88 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
                     guarded (block < blocks, block, core.idx 0 depth (block % depth), core.idx 0 depth ((block + ahead) % depth), ff) st);
                 return (cps.cps2ds finish st);
         end;
-    let (m1, m3) = primed;
+    // The turns wait for each next block at the end of a step, so the first one before them.
+    let (m1, m3) = ((λ (): KMem = primed, λ (): KMem = landed (blocks != 0, 0, core.idx 0 depth 0) primed)#turns) ();
     cps.cps2ds ((rolled, run)#turns) (m1, m3, acc, ring, (ff, core.idx 0 depth 0));
 
-/// A warpgroup region folds `count` blocks into `acc`, its producer and its consumers each running their side of one
-/// ring of `depth` slots and meeting only at the slots' mbarriers.
-/// The producer acquires slot `i % depth` and starts the copies of block `i` into it with `fill`; a consumer waits for
-/// the fill, computes block `i` with `step` and gives up the slot it read `lag` steps before, 0 or 1, whose MMAs have
-/// retired by then.
-/// Each side runs a loop of its own, so no branch on the side lies on the consumers' path between their MMAs, which
-/// would make ptxas serialize them.
-/// The sides never join again: each starts with its `enter` and a consumer ends with `leave` on what it folded, so code
-/// after a consumer's `setmaxnreg` may use the registers it raised.
-anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, producer: Bool, lag: Nat)
+/// A warpgroup region folds `count` blocks into a fresh `acc` in each of `rounds` rounds, its producer and its consumers
+/// each running their side of one ring of `depth` slots and meeting only at the slots' mbarriers.
+/// The ring runs on across rounds: block `i` of round `r` is the ring's fill `n = r · count + i`, in slot `n % depth`.
+/// The producer acquires the slot and starts the copies of the block into it with `fill (mem, r, i, slot)`; a consumer
+/// waits for them, computes the block with `step (mem, acc, r, i, slot)` and gives up the slot it read `lag` steps
+/// before, 0 or 1, whose MMAs have retired by then; after a round's last block it gives up that slot too and hands what
+/// it folded to `leave (mem, r, acc)`, while the producer already fills the next round's blocks.
+/// Each side runs loops of its own, so no branch on the side lies on the consumers' path between their MMAs, which
+/// would make ptxas serialize them, and the sides never join again: each starts with its `enter`, so code after a
+/// consumer's `setmaxnreg` may use the registers it raised.
+/// With `count` a multiple of `depth` every slot is a literal one.
+anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, producer: Bool, lag: Nat)
     (start: KMem, acc: A, ring: «depth; P»)
-    (fill: Fn [KMem, Nat, Nat, P] → KMem, step: Fn [KMem, A, Nat, P] → [KMem, A])
-    (enter_producer enter_consumer: KMem → KMem, leave: [KMem, A] → KMem): KMem =
+    (fill: Fn [KMem, Nat, Nat, P] → KMem, step: Fn [KMem, A, Nat, Nat, P] → [KMem, A])
+    (enter_producer enter_consumer: KMem → KMem, leave: [KMem, Nat, A] → KMem): KMem =
     let C = [GlobalM, SharedM, A];
     let (open, acquire, commit, await, release, _, settle) = sync;
     let (opened, _) = open start;
-    let blocks = core.bitcast Nat count;
-    let whole  = core.nat.div (blocks, depth);
-    let produce = λ (block: Nat, here: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
-        let (m, v)   = acquire ((m1, m3), block, here);
-        let (m1, m3) = commit (cps.cps2ds fill (m, block, block, ring#here), here, v);
+    let blocks  = core.bitcast Nat count;
+    let whole   = core.nat.div (blocks, depth);
+    let aligned = core.nat.rem (blocks, depth) == 0;
+    let nth     = λ (r block: Nat): Nat = r * blocks + block;
+    let slot    = λ (r block: Nat, j: Idx depth): Idx depth = core.select (aligned, j, core.idx 0 depth (nth (r, block) % depth));
+    let produce = λ (r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let here     = slot (r, block, j);
+        let (m, v)   = acquire ((m1, m3), nth (r, block), here);
+        let (m1, m3) = commit (cps.cps2ds fill (m, r, block, ring#here), here, v);
         (m1, m3, a);
-    // The slot a consumer gives up with `lag` 1 is the one before its block's, literal like the block's own.
-    let consume = λ (block: Nat, here: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
-        let (m, _, _) = await ((m1, m3), block, here, ());
-        let (m, a)    = cps.cps2ds step (m, a, block, ring#here);
+    // The slot a consumer gives up with `lag` 1 is the one before its block's; the round's first block has none, since
+    // the last block of the round before was given up when that round ended.
+    let consume = λ (r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let here      = slot (r, block, j);
+        let (m, _, _) = await ((m1, m3), nth (r, block), here, ());
+        let (m, a)    = cps.cps2ds step (m, a, r, block, ring#here);
         let prev      = core.idx 0 depth ((core.idx2nat here + depth - 1) % depth);
         let ((m1, m3), _) = ((λ (): [KMem, []] = release (m, here, tt, (), tt, ()),
                               λ (): [KMem, []] = release (m, prev, block != 0, (), tt, ()))#(lag != 0)) ();
         (m1, m3, a);
-    // `count` blocks in turns of `depth` with literal slots, the last partial turn guarded.
-    let side = λ (one: [Nat, Idx depth] → C → C) (init: C): C =
+    // A round's `count` blocks in turns of `depth`, the last partial turn guarded.
+    let blocks_of = λ (one: [Nat, Nat, Idx depth] → C → C, r: Nat) (init: C): C =
         fun turns (init: C)@tt: C =
             affine.For @(0, 3, (GlobalM, SharedM, A)) turn done (0I64, core.bitcast I64 whole, 1I64, init)
             where
                 con turn (i: I64, st: C, yield: Cn C) =
-                    yield (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = one (core.bitcast Nat i * depth + core.idx2nat j, j) st));
+                    yield (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = one (r, core.bitcast Nat i * depth + core.idx2nat j, j) st));
                 con done (st: C) =
                     fun guard (st: C, j: Idx depth)@tt: C =
                         let block = whole * depth + core.idx2nat j;
                         con skip (st: C) = return st;
-                        con go (st: C)   = return (one (block, j) st);
+                        con go (st: C)   = return (one (r, block, j) st);
                         (skip, go)#(block < blocks) st;
                     return (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = cps.cps2ds guard (st, j)));
             end;
         cps.cps2ds turns init;
+    let finish = λ (r: Nat) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let (m1, m3, a) = wgmma_wait @A (m1, m3, 0, a);
+        let last        = core.select (aligned, core.idx 0 depth ((blocks + depth - 1) % depth),
+                                       core.idx 0 depth ((nth (r, blocks) + depth - 1) % depth));
+        let ((m1, m3), _) = release ((m1, m3), last, core.bit2.and 0 (blocks != 0, lag != 0), (), tt, ());
+        let (m1, m3) = leave ((m1, m3), r, a);
+        (m1, m3, acc);
+    let round_of = λ (body: Nat → C → C) (init: C): C =
+        fun all (init: C)@tt: C =
+            affine.For @(0, 3, (GlobalM, SharedM, A)) round done (0I64, rounds, 1I64, init)
+            where
+                con round (i: I64, st: C, yield: Cn C) = yield (body (core.bitcast Nat i) st);
+                con done (st: C) = return st;
+            end;
+        cps.cps2ds all init;
     fun run ((m1: GlobalM, m3: SharedM))@tt: KMem =
         con as_producer ((m1: GlobalM, m3: SharedM)) =
             let (m1, m3)    = enter_producer (m1, m3);
-            let (m1, m3, _) = side produce (m1, m3, acc);
+            let (m1, m3, _) = round_of (λ (r: Nat) (st: C): C = blocks_of (produce, r) st) (m1, m3, acc);
             return (settle (m1, m3));
         con as_consumer ((m1: GlobalM, m3: SharedM)) =
             let (m1, m3)    = enter_consumer (m1, m3);
-            let (m1, m3, a) = side consume (m1, m3, acc);
-            let (m1, m3, a) = wgmma_wait @A (m1, m3, 0, a);
-            let last        = core.idx 0 depth ((blocks + depth - 1) % depth);
-            let ((m1, m3), _) = release ((m1, m3), last, core.bit2.and 0 (blocks != 0, lag != 0), (), tt, ());
-            return (leave (settle (m1, m3), a));
+            let (m1, m3, _) = round_of (λ (r: Nat) (st: C): C = finish r (blocks_of (consume, r) st)) (m1, m3, acc);
+            return (settle (m1, m3));
         (as_consumer, as_producer)#producer (m1, m3);
     cps.cps2ds run opened;
 
@@ -1618,8 +1648,9 @@ anx lam simt_map_tile {T: *} (BM NT: Nat) (f: T → T) (m3: SharedM, s: SharedPt
 /// With `ws`, one more warpgroup issues the copies and the `BM / 64` warpgroups that compute meet it only at mbarriers;
 /// it lowers its registers to `down` and the others raise theirs to `up`, which a cap `regs` makes room for.
 /// A non-zero `regs` caps the registers per work-item.
+/// With `ctas` work-groups, each runs the tiles `group_id + r · ctas` with its warp-specialized ring running on.
 anx lam tc_wgmma_kernel {T: *}
-    (M N K BM BN Stages: Nat) (b_k_major: Bool) (pro: [Bool, T → T]) (ws: Bool, regs up down: Nat)
+    (M N K BM BN Stages: Nat) (b_k_major: Bool) (pro: [Bool, T → T]) (ws: Bool, regs up down ctas: Nat)
     (wgmma_op: [nt: Nat, GlobalM, SharedM, I64, I64, Bool, «nt; «4; math.F32»»]
              → [GlobalM, SharedM, «nt; «4; math.F32»»])
     (map_a map_b: GlobalPtr «16; I64»,
@@ -1638,17 +1669,18 @@ anx lam tc_wgmma_kernel {T: *}
     let gn_blks = core.nat.div (core.nat.add (N, core.nat.sub (BN, 1)), BN);
     let sw_m    = core.select (gm_blks < 8, gm_blks, 8);
     let grp_sz  = sw_m * gn_blks;
-    let grp_id  = core.nat.div (group_id, grp_sz);
-    let first_m = core.nat.mul (grp_id, sw_m);
-    let rem_m   = core.nat.sub (gm_blks, first_m);
-    let grp_m   = core.select (rem_m < sw_m, rem_m, sw_m);
-    let in_grp  = core.nat.rem (group_id, grp_sz);
-    let bm_id   = core.nat.add (first_m, core.nat.rem (in_grp, grp_m));
-    let bn_id   = core.nat.div (in_grp, grp_m);
-    let block_m = core.nat.mul (bm_id, BM);
-    let block_n = core.nat.mul (bn_id, BN);
-    let bm_i32  = core.conv.u i32 (core.bitcast I64 block_m);
-    let bn_i32  = core.conv.u i32 (core.bitcast I64 block_n);
+    // The corner of tile `t`, the tiles grouped by `sw_m` rows so that neighbors share panels in L2.
+    let corner  = λ (t: Nat): [Nat, Nat] =
+        let grp_id  = core.nat.div (t, grp_sz);
+        let first_m = core.nat.mul (grp_id, sw_m);
+        let rem_m   = core.nat.sub (gm_blks, first_m);
+        let grp_m   = core.select (rem_m < sw_m, rem_m, sw_m);
+        let in_grp  = core.nat.rem (t, grp_sz);
+        (core.nat.mul (core.nat.add (first_m, core.nat.rem (in_grp, grp_m)), BM), core.nat.mul (core.nat.div (in_grp, grp_m), BN));
+    let tile_of = λ (r: Nat): Nat = core.select (ctas == 0, group_id, group_id + r * ctas);
+    let tiles   = gm_blks * gn_blks;
+    let rounds  = core.select (ctas == 0, 1, core.nat.div (core.nat.sub (tiles + ctas, group_id + 1), ctas));
+    let to_i32  = λ (n: Nat): I32 = core.conv.u i32 (core.bitcast I64 n);
     let warp_id = core.nat.div (item_id, 32);
     let lane    = core.nat.rem (item_id, 32);
     let wg      = core.nat.div (item_id, 128);
@@ -1681,7 +1713,10 @@ anx lam tc_wgmma_kernel {T: *}
                             let full   = mbar_ring @Stages (bars, λ (n: Nat): Nat = core.nat.rem (core.nat.div (n, Stages), 2), is_t0);
                             let vacant = λ (n: Nat): Nat = core.nat.rem (core.nat.add (core.nat.div (n, Stages), 1), 2);
                             let sync   = fenced_ring @Stages ((full, consumer_ring @Stages (full, empties, WGs, producer, item_id, vacant, is_t0))#ws);
-                            fun fill ((m1: GlobalM, m3: SharedM), kt: Nat, _: Nat, (sa_addr sb_addr bar_addr: I32, _: SharedPtr SaTile))@tt: KMem =
+                            let issue = λ (r kt: Nat, (sa_addr sb_addr bar_addr: I32, _: SharedPtr SaTile)) ((m1: GlobalM, m3: SharedM)): KMem =
+                                let (block_m, block_n) = corner (tile_of r);
+                                let bm_i32 = to_i32 block_m;
+                                let bn_i32 = to_i32 block_n;
                                 let kb = core.conv.u i32 (core.bitcast I64 (core.nat.mul (kt, 64)));
                                 let (m1, m3) = mbar_expect_tx_if (m1, m3, bar_addr, tx_bytes, is_t0);
                                 let (m1, m3) = tma_load_if (m1, m3, sa_addr, map_a, kb, bm_i32, bar_addr, is_t0);
@@ -1694,24 +1729,29 @@ anx lam tc_wgmma_kernel {T: *}
                                             let dst = core.wrap.add 0 (sb_addr, core.wrap.mul 0 (nbi, 8192I32));
                                             let col = core.wrap.add 0 (bn_i32, core.wrap.mul 0 (nbi, 64I32));
                                             tma_load_if (m1, m3, dst, map_b, col, kb, bar_addr, is_t0));
-                                return ((load_b_nn, load_b_nt)#b_k_major (m1, m3));
+                                (load_b_nn, load_b_nt)#b_k_major (m1, m3);
+                            fun fill (m: KMem, kt: Nat, _: Nat, p: Panel)@tt: KMem = return (issue (0, kt, p) m);
+                            fun fill_round (m: KMem, r kt: Nat, p: Panel)@tt: KMem = return (issue (r, kt, p) m);
                             let map_a = λ (m1: GlobalM, m3: SharedM, sa: SharedPtr SaTile): KMem =
                                 let m3 = simt_map_tile @T (BM, WGs * 128) f (m3, sa, item_id);
                                 let (m1, m3) = fence_proxy_async (m1, m3);
                                 ((λ (): KMem = sync_work_items (m1, m3),
                                   λ (): KMem = sync_named (m1, m3, 1I32, core.conv.u i32 (core.bitcast I64 consumers)))#ws) ();
                             let keep = λ (m1: GlobalM, m3: SharedM, _: SharedPtr SaTile): KMem = (m1, m3);
-                            fun step ((m1: GlobalM, m3: SharedM), acc: Acc, _: Nat, (sa_addr sb_addr _: I32, sa: SharedPtr SaTile))@tt: [KMem, Acc] =
+                            let mma = λ ((m1: GlobalM, m3: SharedM), acc: Acc, (sa_addr sb_addr _: I32, sa: SharedPtr SaTile)): [KMem, Acc] =
                                 let (m1, m3) = ((keep, map_a)#use_pro) (m1, m3, sa);
                                 let (m1, m3, acc) = cu_wgmma_m64nNk16 BN b_k_major wgmma_op (m1, m3, sa_addr, sb_addr, wg, acc);
-                                return (wgmma_wait_group (m1, m3, wait_n), acc);
-                            let store = λ ((m1: GlobalM, m3: SharedM), acc: Acc): KMem =
+                                (wgmma_wait_group (m1, m3, wait_n), acc);
+                            fun step (m: KMem, acc: Acc, _: Nat, p: Panel)@tt: [KMem, Acc] = return (mma (m, acc, p));
+                            fun step_round (m: KMem, acc: Acc, _: Nat, _: Nat, p: Panel)@tt: [KMem, Acc] = return (mma (m, acc, p));
+                            let store = λ ((m1: GlobalM, m3: SharedM), r: Nat, acc: Acc): KMem =
+                                let (block_m, block_n) = corner (tile_of r);
                                 (cu_store_mma_c (M, N, BM, BN, WY, 1) (m1, block_m, block_n, warp_id, 0, lane, ‹core.nat.div (core.nat.div (BM, WY), 16); acc›, write_c2), m3);
                             let regs_to = λ (inc: Bool, n: Nat) (m: KMem): KMem =
                                 ((λ (): KMem = m, λ (): KMem = let (m1, m3) = m; setmaxnreg (m1, m3, inc, n))#(n != 0)) ();
-                            ((λ (): KMem = store (ring_fold @(Acc, Panel, Stages)
+                            ((λ (): KMem = let (m, acc) = ring_fold @(Acc, Panel, Stages)
                                     (sync, core.bitcast I64 k_tiles, λ (b: Nat): Nat = core.nat.add (b, core.nat.sub (Stages, 1)), wait_n, tt, tt)
-                                    ((m1, m3), acc0, ring) (fill, step)),
+                                    ((m1, m3), acc0, ring) (fill, step); store (m, 0, acc),
                               λ (): KMem = ws_fold @(Acc, Panel, Stages)
-                                    (sync, core.bitcast I64 k_tiles, producer, wait_n) ((m1, m3), acc0, ring) (fill, step)
+                                    (sync, core.bitcast I64 k_tiles, core.bitcast I64 rounds, producer, wait_n) ((m1, m3), acc0, ring) (fill_round, step_round)
                                     (regs_to (ff, down), regs_to (tt, up), store))#ws) ()))));

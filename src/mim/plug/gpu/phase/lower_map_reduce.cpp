@@ -673,11 +673,12 @@ struct WgmmaPlan {
     bool ws;          ///< A producer warp issues the copies.
     nat_t regs;       ///< The cap on registers per work-item, or `0`.
     nat_t up, down;   ///< What the consumers raise and the producer lowers their registers to, or `0`.
+    nat_t ctas;       ///< The work-groups of a persistent kernel, or `0`.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
-        return {gm * gn, (BM / 64 + (ws ? 1 : 0)) * 128, M * N};
+        return {ctas ? ctas : gm * gn, (BM / 64 + (ws ? 1 : 0)) * 128, M * N};
     }
 };
 
@@ -733,10 +734,11 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
                  && Lit::isa<nat_t>(s_b->proj(2, 1)) == K;
     if (!b_nn && !b_nt) return reject("b_map_or_shape");
 
-    nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);
-    nat_t bn = w.driver().arg_nat("gpu", "bn").value_or(0);
-    nat_t st = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
-    bool ws  = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
+    nat_t bm        = w.driver().arg_nat("gpu", "bm").value_or(0);
+    nat_t bn        = w.driver().arg_nat("gpu", "bn").value_or(0);
+    nat_t st        = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
+    bool persistent = w.driver().arg_nat("gpu", "persistent").value_or(0) != 0;
+    bool ws         = persistent || w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
     // A producer warp frees the two consumer warpgroups' registers for 64×256 accumulators each.
     if (ws && bm == 0 && bn == 0) {
         bm = M >= 128 ? 128 : 64;
@@ -770,6 +772,13 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t pref_stages = (bm + bn <= 256) ? 3 : 4;
     // `gpu.ring_fold` needs two slots even for a single K tile.
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
+    // A persistent ring runs on across tiles, so its slots stay literal only if a tile's blocks fill whole turns.
+    if (persistent && !w.driver().arg_nat("gpu", "wgmma-stages"))
+        for (nat_t s = st; s >= 2; --s)
+            if (k_tiles % s == 0) {
+                st = s;
+                break;
+            }
     if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
     if (ws && (bm / 64 + 1) * 128 > 1024) return reject("ws_threads");
@@ -783,7 +792,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
         up   = std::min<nat_t>(240, (16384 / 32 - down) / (groups - 1) / 8 * 8);
     }
     if (auto cap = w.driver().arg_nat("gpu", "maxnreg")) regs = *cap;
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws, regs, up, down};
+    nat_t tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+    nat_t ctas  = persistent ? std::min<nat_t>(tiles, w.driver().arg_nat("gpu", "sms").value_or(132)) : 0;
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws, regs, up, down, ctas};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -906,7 +917,8 @@ Lam* build_wgmma_kernel(World& w,
         pro     = id->set(true, id->var());
     }
     wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
-    wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down)});
+    wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down),
+                    w.lit_nat(plan.ctas)});
     wg = w.app(wg, wgmma_op);
     wg = w.app(wg, {k_map_a, k_map_b, write_c2});
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -1602,10 +1614,11 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     DefVec free_dptrs     = inputs.dptrs;
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
         log().i("tile the {} contraction over {} on GPU with gpu.tc_wgmma_kernel (BM={}, BN={}, BK=64, Stages={}, "
-                "b_k_major={}{}{})",
+                "b_k_major={}{}{}{})",
                 wg_plan->is_bf16 ? "bf16" : "f16", Sr, wg_plan->BM, wg_plan->BN, wg_plan->Stages,
                 wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "",
-                wg_plan->ws ? ", warp-specialized" : "");
+                wg_plan->ws ? ", warp-specialized" : "",
+                wg_plan->ctas ? std::format(", persistent over {} CTAs", wg_plan->ctas) : std::string());
         auto Ta          = mr.Tis->proj(2, 0);
         auto a_point     = Axm::expect<mem::Ptr>(inputs.dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
         auto b_point     = Axm::expect<mem::Ptr>(inputs.dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
