@@ -491,8 +491,9 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     nat_t bytes_per_stage = (bm * bk + bk * bn) * 2;
     nat_t max_stages      = std::max<nat_t>(1, 49152 / bytes_per_stage);
     nat_t k_tiles         = (K + bk - 1) / bk;
-    if (st == 0) st = std::min<nat_t>({max_stages, k_tiles, 4});
-    if (st == 0 || st * bytes_per_stage > 49152) return reject("smem_limit");
+    // `gpu.ring_fold` needs two slots even for a single K tile.
+    if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min<nat_t>(k_tiles, 4)));
+    if (st < 2 || st * bytes_per_stage > 49152) return reject("smem_limit");
 
     return TcPlan{B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, b_k_contig, std::move(batch_dims)};
 }
@@ -758,8 +759,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t k_tiles         = (K + 63) / 64;
     // Keep 2-3 CTAs/SM resident in H200's 228 KiB SMEM for <= 128x128 tiles; use 4 stages on 1-CTA/SM tiles.
     nat_t pref_stages = (bm + bn <= 256) ? 3 : 4;
-    if (st == 0) st = std::min<nat_t>({max_stages, k_tiles, pref_stages});
-    if (st == 0 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
+    // `gpu.ring_fold` needs two slots even for a single K tile.
+    if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
+    if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
     return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a};
 }
