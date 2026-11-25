@@ -671,11 +671,13 @@ struct WgmmaPlan {
     bool is_bf16, b_k_major;
     const Def* pro_a; ///< Applied to each landed A tile, or `nullptr`.
     bool ws;          ///< A producer warp issues the copies.
+    nat_t regs;       ///< The cap on registers per work-item, or `0`.
+    nat_t up, down;   ///< What the consumers raise and the producer lowers their registers to, or `0`.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
-        return {gm * gn, (BM / 64) * 128 + (ws ? 32 : 0), M * N};
+        return {gm * gn, (BM / 64 + (ws ? 1 : 0)) * 128, M * N};
     }
 };
 
@@ -734,6 +736,12 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);
     nat_t bn = w.driver().arg_nat("gpu", "bn").value_or(0);
     nat_t st = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
+    bool ws  = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
+    // A producer warp frees the two consumer warpgroups' registers for 64×256 accumulators each.
+    if (ws && bm == 0 && bn == 0) {
+        bm = M >= 128 ? 128 : 64;
+        bn = N >= 256 ? 256 : N >= 128 ? 128 : 64;
+    }
     if (bm == 0 && bn == 0) {
         if (M >= 128 && N >= 256 && ((M + 127) / 128) * ((N + 255) / 256) >= 256) {
             bm = 128;
@@ -764,9 +772,18 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
     if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
-    bool ws = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
-    if (ws && (bm / 64) * 128 + 32 > 1024) return reject("ws_threads");
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws};
+    if (ws && (bm / 64 + 1) * 128 > 1024) return reject("ws_threads");
+    // A sub-partition's register file holds 16384 registers for the warps of each warpgroup that land on it, one each:
+    // launched at what all of them fit, the producer lowers its registers to 40 and the consumers take the rest.
+    nat_t groups = bm / 64 + (ws ? 1 : 0);
+    nat_t regs = 0, up = 0, down = 0;
+    if (ws) {
+        regs = std::min<nat_t>(255, 16384 / (32 * groups) / 8 * 8);
+        down = 40;
+        up   = std::min<nat_t>(240, (16384 / 32 - down) / (groups - 1) / 8 * 8);
+    }
+    if (auto cap = w.driver().arg_nat("gpu", "maxnreg")) regs = *cap;
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws, regs, up, down};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -888,10 +905,10 @@ Lam* build_wgmma_kernel(World& w,
         auto id = w.mut_lam(Ta, Ta)->set("prologueId");
         pro     = id->set(true, id->var());
     }
-    wg                            = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
-    wg                            = w.app(wg, w.lit_bool(plan.ws));
-    wg                            = w.app(wg, wgmma_op);
-    wg                            = w.app(wg, {k_map_a, k_map_b, write_c2});
+    wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
+    wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down)});
+    wg = w.app(wg, wgmma_op);
+    wg = w.app(wg, {k_map_a, k_map_b, write_c2});
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});

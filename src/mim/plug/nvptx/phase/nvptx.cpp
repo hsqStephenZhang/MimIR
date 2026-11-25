@@ -648,6 +648,7 @@ std::string DeviceEmitter::prepare() {
     auto kernel = root();
 
     std::print(func_impls_, "define ptx_kernel {} {}(", convert_ret_pi(kernel->type()->ret_pi()), id(kernel));
+    u64 registers = 0;
 
     auto [m1, m3, m4, m5, group_id, item_id, smem, arg, ret_lam] = kernel->vars<9>();
 
@@ -659,6 +660,7 @@ std::string DeviceEmitter::prepare() {
         auto d = todo.back();
         todo.pop_back();
         if (!seen.emplace(d).second) continue;
+        if (auto budget = Axm::isa<gpu::reg_budget>(d)) registers = Lit::as(budget->decurry()->arg());
         if (Axm::isa<gpu::wgmma_f16>(d) || Axm::isa<gpu::wgmma_bf16>(d) || Axm::isa<gpu::tma_load_if>(d)) {
             kernel_uses_wgmma_ = true;
             uses_wgmma_        = true;
@@ -690,9 +692,10 @@ std::string DeviceEmitter::prepare() {
         dynamic_slots_.clear();
     }
 
-    auto arg_name = id(arg);
-    locals_[arg]  = arg_name;
-    std::println(func_impls_, "{} {}) {{", convert(arg->type()), arg_name);
+    auto arg_name   = id(arg);
+    locals_[arg]    = arg_name;
+    auto attributes = registers ? std::format(" \"nvvm.maxnreg\"=\"{}\"", registers) : std::string();
+    std::println(func_impls_, "{} {}){} {{", convert(arg->type()), arg_name, attributes);
 
     auto& bb = lam2bb_[kernel];
 
@@ -1022,6 +1025,19 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
                    "{ .reg .pred p, q; setp.ne.b32 q, $2, 0; @!q bra D${:uid}; W${:uid}: "
                    "mbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1; @!p bra W${:uid}; D${:uid}: }",
                    "r,r,r", {"i32 " + emit(bar), "i32 " + emit(parity), "i32 " + pred});
+        return name;
+    } else if (auto reg = Axm::isa<gpu::setmaxnreg>(def)) {
+        auto [m1, m3, inc, n] = reg->args<4>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
+        inline_asm(bb,
+                   std::format("setmaxnreg.{}.sync.aligned.u32 {};", Lit::as<bool>(inc) ? "inc" : "dec", Lit::as(n)),
+                   "", {});
+        return name;
+    } else if (auto budget = Axm::isa<gpu::reg_budget>(def)) {
+        auto [m1, m3] = budget->args<2>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
         return name;
     } else if (auto named = Axm::isa<gpu::sync_named>(def)) {
         auto [m1, m3, id, count] = named->args<4>();

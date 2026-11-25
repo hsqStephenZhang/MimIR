@@ -22,9 +22,11 @@
 // A separate pointwise producer of A is fused into the product when its own pass would cost more than the tile map.
 // CHECK-DAG: tile the f16 contraction over (768, 128, 128) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=0, prologue on A)
 
-// With a producer warp, the copies and the MMAs meet only at the slots' full and empty mbarriers (`gpu.ws_fold`).
-// WS-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A, warp-specialized)
-// WS-DAG: tile the f16 contraction over ‹3; 128› on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=1, warp-specialized)
+// With a producer warpgroup, the copies and the MMAs meet only at the slots' full and empty mbarriers (`gpu.ws_fold`),
+// and the consumers take the producer's registers for tiles up to 128×256.
+// WS-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=256, BK=64, Stages=4, b_k_major=0, warp-specialized)
+// WS-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A, warp-specialized)
+// WS-DAG: tile the f16 contraction over ‹3; 128› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=2, b_k_major=1, warp-specialized)
 
 // WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
