@@ -664,8 +664,8 @@ std::string DeviceEmitter::prepare() {
             uses_wgmma_        = true;
         }
         if (auto mslot = Axm::isa<mem::mslot>(d)) {
-            auto [Ta, _]             = mslot->uncurry_args<2>();
-            auto [__, addr_space]    = Ta->projs<2>();
+            auto [Ta, _]          = mslot->uncurry_args<2>();
+            auto [__, addr_space] = Ta->projs<2>();
             if (Lit::isa(addr_space) == 3) shared_slots.push_back(mslot);
         }
         for (auto dep : d->deps())
@@ -673,10 +673,10 @@ std::string DeviceEmitter::prepare() {
     }
     u64 total_shared = 0;
     for (auto slot : shared_slots) {
-        auto pointee = slot->as<App>()->uncurry_args<2>()[0]->proj(2, 0);
-        auto sz      = Lit::isa(core::op(core::trait::size, pointee)).value_or(0);
-        u64 align    = (kernel_uses_wgmma_ && sz >= 1024) ? 1024 : 16;
-        total_shared = (total_shared + align - 1) / align * align;
+        auto pointee         = slot->as<App>()->uncurry_args<2>()[0]->proj(2, 0);
+        auto sz              = Lit::isa(core::op(core::trait::size, pointee)).value_or(0);
+        u64 align            = (kernel_uses_wgmma_ && sz >= 1024) ? 1024 : 16;
+        total_shared         = (total_shared + align - 1) / align * align;
         dynamic_slots_[slot] = total_shared;
         total_shared += (sz + 15) / 16 * 16;
     }
@@ -789,16 +789,16 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
     } else if (auto vload = Axm::isa<gpu::vload4>(def)) {
         auto [m_def, ptr_def] = vload->args<2>();
         emit_unsafe(m_def);
-        auto v_ptr   = emit(ptr_def);
-        auto ptr_ty  = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
-        auto [T, as] = ptr_ty->args<2>();
-        auto t_elem  = convert(T, false);
-        auto t_ptr   = convert(ptr_ty);
-        auto as_lit  = Lit::expect(as, "an address space");
-        auto t_vptr  = std::format("<4 x {}> addrspace({})*", t_elem, as_lit);
-        auto vp      = bb.assign(name + ".vp", "bitcast {} {} to {}", t_ptr, v_ptr, t_vptr);
-        auto vec     = bb.assign(name + ".vec", "load <4 x {}>, {} {}, align 16", t_elem, t_vptr, vp);
-        auto arr_ty  = std::format("[4 x {}]", t_elem);
+        auto v_ptr      = emit(ptr_def);
+        auto ptr_ty     = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
+        auto [T, as]    = ptr_ty->args<2>();
+        auto t_elem     = convert(T, false);
+        auto t_ptr      = convert(ptr_ty);
+        auto as_lit     = Lit::expect(as, "an address space");
+        auto t_vptr     = std::format("<4 x {}> addrspace({})*", t_elem, as_lit);
+        auto vp         = bb.assign(name + ".vp", "bitcast {} {} to {}", t_ptr, v_ptr, t_vptr);
+        auto vec        = bb.assign(name + ".vec", "load <4 x {}>, {} {}, align 16", t_elem, t_vptr, vp);
+        auto arr_ty     = std::format("[4 x {}]", t_elem);
         std::string cur = "undef";
         for (int i = 0; i < 4; ++i) {
             auto el  = bb.assign(std::format("{}.e{}", name, i), "extractelement <4 x {}> {}, i32 {}", t_elem, vec, i);
@@ -809,15 +809,15 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
     } else if (auto vstore = Axm::isa<gpu::vstore4>(def)) {
         auto [m_def, ptr_def, val_def] = vstore->args<3>();
         emit_unsafe(m_def);
-        auto v_ptr   = emit(ptr_def);
-        auto v_val   = emit(val_def);
-        auto ptr_ty  = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
-        auto [T, as] = ptr_ty->args<2>();
-        auto t_elem  = convert(T, false);
-        auto t_ptr   = convert(ptr_ty);
-        auto as_lit  = Lit::expect(as, "an address space");
-        auto arr_ty  = std::format("[4 x {}]", t_elem);
-        auto t_vptr  = std::format("<4 x {}> addrspace({})*", t_elem, as_lit);
+        auto v_ptr      = emit(ptr_def);
+        auto v_val      = emit(val_def);
+        auto ptr_ty     = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
+        auto [T, as]    = ptr_ty->args<2>();
+        auto t_elem     = convert(T, false);
+        auto t_ptr      = convert(ptr_ty);
+        auto as_lit     = Lit::expect(as, "an address space");
+        auto arr_ty     = std::format("[4 x {}]", t_elem);
+        auto t_vptr     = std::format("<4 x {}> addrspace({})*", t_elem, as_lit);
         std::string vec = "undef";
         for (int i = 0; i < 4; ++i) {
             auto el = bb.assign(std::format("{}.e{}", name, i), "extractvalue {} {}, {}", arr_ty, v_val, i);
@@ -830,15 +830,15 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
     } else if (auto vstore2 = Axm::isa<gpu::vstore2>(def)) {
         auto [m_def, ptr_def, val_def] = vstore2->args<3>();
         emit_unsafe(m_def);
-        auto v_ptr   = emit(ptr_def);
-        auto v_val   = emit(val_def);
-        auto ptr_ty  = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
-        auto [T, as] = ptr_ty->args<2>();
-        auto t_elem  = convert(T, false);
-        auto t_ptr   = convert(ptr_ty);
-        auto as_lit  = Lit::expect(as, "an address space");
-        auto arr_ty  = std::format("[2 x {}]", t_elem);
-        auto t_vptr  = std::format("<2 x {}> addrspace({})*", t_elem, as_lit);
+        auto v_ptr      = emit(ptr_def);
+        auto v_val      = emit(val_def);
+        auto ptr_ty     = Axm::expect<mem::Ptr>(ptr_def->type(), "a `mem.Ptr`");
+        auto [T, as]    = ptr_ty->args<2>();
+        auto t_elem     = convert(T, false);
+        auto t_ptr      = convert(ptr_ty);
+        auto as_lit     = Lit::expect(as, "an address space");
+        auto arr_ty     = std::format("[2 x {}]", t_elem);
+        auto t_vptr     = std::format("<2 x {}> addrspace({})*", t_elem, as_lit);
         std::string vec = "undef";
         for (int i = 0; i < 2; ++i) {
             auto el = bb.assign(std::format("{}.e{}", name, i), "extractvalue {} {}, {}", arr_ty, v_val, i);
@@ -869,8 +869,8 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto v_dst = emit(dst_def);
         auto t_dst = convert(dst_def->type());
         auto vp    = bb.assign(name + ".vp", "bitcast {} {} to <4 x i32> addrspace(3)*", t_dst, v_dst);
-        std::print(bb.body().emplace_back(),
-                   "store <4 x i32> zeroinitializer, <4 x i32> addrspace(3)* {}, align 16", vp);
+        std::print(bb.body().emplace_back(), "store <4 x i32> zeroinitializer, <4 x i32> addrspace(3)* {}, align 16",
+                   vp);
         return std::string();
     } else if (auto commit = Axm::isa<gpu::cp_async_commit>(def)) {
         emit_unsafe(commit->arg(2, 0));
@@ -898,8 +898,8 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto regs      = count == 1 ? "i32"s : std::format("{{ {} }}", fe::Join(std::vector(count, "i32"s), ", "));
         auto intrinsic = std::format("llvm.nvvm.ldmatrix.sync.aligned.m8n8.x{}{}.b16.p3", count, trans ? ".trans" : "");
         declare("{} @{}(i8 addrspace(3)*)", regs, intrinsic);
-        auto loaded = bb.assign(name + ".r", "call {} @{}(i8 addrspace(3)* {})", regs, intrinsic, p3);
-        auto t_val  = count == 1 ? std::format("[2 x {}]", elem) : std::format("[{} x [2 x {}]]", count, elem);
+        auto loaded       = bb.assign(name + ".r", "call {} @{}(i8 addrspace(3)* {})", regs, intrinsic, p3);
+        auto t_val        = count == 1 ? std::format("[2 x {}]", elem) : std::format("[{} x [2 x {}]]", count, elem);
         std::string value = "undef";
         for (u64 i = 0; i != count; ++i) {
             auto reg  = count == 1
@@ -910,17 +910,17 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
                 auto x   = bb.assign(std::format("{}.e{}_{}", name, i, h), "extractelement <2 x {}> {}, i32 {}", elem,
                                      pair, h);
                 auto dst = std::format("{}.v{}_{}", name, i, h);
-                value = count == 1 ? bb.assign(dst, "insertvalue {} {}, {} {}, {}", t_val, value, elem, x, h)
-                                   : bb.assign(dst, "insertvalue {} {}, {} {}, {}, {}", t_val, value, elem, x, i, h);
+                value    = count == 1 ? bb.assign(dst, "insertvalue {} {}, {} {}, {}", t_val, value, elem, x, h)
+                                      : bb.assign(dst, "insertvalue {} {}, {} {}, {}, {}", t_val, value, elem, x, i, h);
             }
         }
         return bb.assign(name, "insertvalue {{ {} }} undef, {} {}, 0", t_val, t_val, value);
     } else if (Axm::isa<gpu::mma_m16n8k16_f16>(def) || Axm::isa<gpu::mma_m16n8k16_bf16>(def)) {
-        bool bf              = Axm::isa<gpu::mma_m16n8k16_bf16>(def) != nullptr;
+        bool bf                = Axm::isa<gpu::mma_m16n8k16_bf16>(def) != nullptr;
         auto [m1_def, a, b, c] = def->as<App>()->args<4>();
         emit_unsafe(m1_def);
-        auto v_a  = emit(a), v_b = emit(b), v_c = emit(c);
-        auto elem = bf ? "bfloat"s : "half"s;
+        auto v_a = emit(a), v_b = emit(b), v_c = emit(c);
+        auto elem       = bf ? "bfloat"s : "half"s;
         auto pack_pairs = [&](const std::string& v, u64 n, std::string_view tag) {
             std::vector<std::string> res;
             for (u64 i = 0; i != n; ++i) {
@@ -975,9 +975,9 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         emit_unsafe(m1_def);
         emit_unsafe(m3_def);
         auto pred = bb.assign(name + ".p", "zext i1 {} to i32", emit(issue));
-        inline_asm(
-            bb, "{ .reg .pred q; setp.ne.b32 q, $2, 0; @q mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1; }",
-            "r,r,r", {"i32 " + emit(bar), "i32 " + emit(bytes), "i32 " + pred});
+        inline_asm(bb,
+                   "{ .reg .pred q; setp.ne.b32 q, $2, 0; @q mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1; }",
+                   "r,r,r", {"i32 " + emit(bar), "i32 " + emit(bytes), "i32 " + pred});
         return name;
     } else if (auto mw = Axm::isa<gpu::mbar_wait_at>(def)) {
         auto [m1_def, m3_def, bar, parity] = mw->args<4>();
@@ -996,13 +996,19 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto gm    = bb.assign(name + ".gm", "bitcast {} {} to i8 addrspace(1)*", t_map, v_map);
         auto map_i = bb.assign(name + ".map", "ptrtoint i8 addrspace(1)* {} to i64", gm);
         auto pred  = bb.assign(name + ".p", "zext i1 {} to i32", emit(issue));
-        inline_asm(bb,
-                   "{ .reg .pred q; setp.ne.b32 q, $5, 0; @q "
-                   "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [$0], [$1, {$2, $3}], "
-                   "[$4]; }",
-                   "r,l,r,r,r,r",
-                   {"i32 " + emit(dst), "i64 " + map_i, "i32 " + emit(col), "i32 " + emit(row), "i32 " + emit(bar),
-                    "i32 " + pred});
+        inline_asm(
+            bb,
+            "{ .reg .pred q; setp.ne.b32 q, $5, 0; @q "
+            "cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [$0], [$1, {$2, $3}], "
+            "[$4]; }",
+            "r,l,r,r,r,r",
+            {"i32 " + emit(dst), "i64 " + map_i, "i32 " + emit(col), "i32 " + emit(row), "i32 " + emit(bar),
+             "i32 " + pred});
+        return name;
+    } else if (auto fp = Axm::isa<gpu::fence_proxy_async>(def)) {
+        emit_unsafe(fp->arg(2, 0));
+        emit_unsafe(fp->arg(2, 1));
+        inline_asm(bb, "fence.proxy.async.shared::cta;", "", {});
         return name;
     } else if (auto wf = Axm::isa<gpu::wgmma_fence>(def)) {
         emit_unsafe(wf->arg(2, 0));
@@ -1083,10 +1089,9 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
             auto t             = convert(leaf);
             auto reg           = t == "float" ? "f" : t == "double" ? "d" : t == "half" || t == "bfloat" ? "h" : "r";
             auto f             = bb.assign(std::format("{}.w{}", name, i), "extractvalue {} {}{}", t_x, v_x, path);
-            auto g             = bb.assign(std::format("{}.f{}", name, i), "call {} asm sideeffect \"\", \"={},0\"({} {})",
-                                           t, reg, t, f);
-            value              = bb.assign(std::format("{}.x{}", name, i), "insertvalue {} {}, {} {}{}", t_x, value, t, g,
-                                           path);
+            auto g = bb.assign(std::format("{}.f{}", name, i), "call {} asm sideeffect \"\", \"={},0\"({} {})", t, reg,
+                               t, f);
+            value  = bb.assign(std::format("{}.x{}", name, i), "insertvalue {} {}, {} {}{}", t_x, value, t, g, path);
         }
         return bb.assign(name, "insertvalue {{ {} }} undef, {} {}, 0", t_x, t_x, value);
     } else if (auto tri = Axm::isa<math::tri>(def)) {

@@ -417,6 +417,8 @@ const Def* normalize_extrema(const Def* type, const Def* c, const Def* arg) {
     auto lm     = Lit::isa(m);
 
     if (auto lit = fold<extrema, id>(world, type, a, b)) return lit;
+    // IEEE 754 min/max quiet a signaling NaN, so only the libm-style variants return an operand unchanged.
+    if (a == b && (id == extrema::fmin || id == extrema::fmax)) return a;
 
     if (lm && fe::has_flag(static_cast<Mode>(*lm), Mode::nnan | Mode::nsz)) {
         switch (id) {

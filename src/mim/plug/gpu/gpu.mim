@@ -295,6 +295,8 @@ axm wgmma_f16:        [nt: Nat, GlobalM, SharedM, a b: I64, trans_b: Bool, «nt;
 axm wgmma_bf16:       [nt: Nat, GlobalM, SharedM, a b: I64, trans_b: Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»];
 axm wgmma_wait_group: [GlobalM, SharedM, n: Nat] → [GlobalM, SharedM];
 axm wgmma_wait:       {T: *} → [GlobalM, SharedM, n: Nat, x: T] → [GlobalM, SharedM, T];
+/// Orders the generic-proxy shared-memory writes before it ahead of later async-proxy reads such as `wgmma`.
+axm fence_proxy_async: [GlobalM, SharedM] → [GlobalM, SharedM];
 ///
 /// #### synced_scope
 ///
@@ -1344,11 +1346,23 @@ anx lam cu_wgmma_m64nNk16 (BN wait_n: Nat) (b_k_major: Bool)
     let (m1, m3) = sync_work_items (m1, m3);
     (m1, m3, acc);
 
+/// Applies `f` in place to the `BM × 64` shared tile `s`, the `NT` work items `tid` taking 4-wide chunks.
+anx lam simt_map_tile {T: *} (BM NT: Nat) (f: T → T) (m3: SharedM, s: SharedPtr «BM; «64; T»», tid: Nat): SharedM =
+    let trips = core.nat.div (BM * 16, NT);
+    simt_unroll @SharedM trips m3 (λ (i: Idx trips, m3: SharedM): SharedM =
+        let idx = core.nat.add (tid, core.nat.mul (core.idx2nat i, NT));
+        let r   = core.nat.div (idx, 16);
+        let c   = core.nat.mul (core.nat.rem (idx, 16), 4);
+        let p   = mem.lea (mem.lea (s, core.conv.u BM (core.bitcast I64 r)), core.conv.u 64 (core.bitcast I64 c));
+        let (m3, v) = vload4 @(T, addr_space_shared) (m3, p);
+        vstore4 @(T, addr_space_shared) (m3, p, ‹j: 4; f (v#j)›));
+
 /// Multi-stage Hopper `TMA + mbarrier + wgmma.m64nNk16` contraction kernel (`BK = 64`, `SWIZZLE_128B`).
 /// Supports both `NN` (`b_k_major = ff`, `BN/64` TMA boxes) and `NT` (`b_k_major = tt`, 1 TMA box)
 /// with hardware TMA out-of-bounds zero-fill and coalesced `cu_store_mma_c` epilogue.
+/// With `pro = (tt, f)`, each landed A tile is mapped by `f` in shared memory first; the zero-fill requires `f 0 = 0`.
 anx lam tc_wgmma_kernel {T: *}
-    (M N K BM BN Stages: Nat) (b_k_major: Bool)
+    (M N K BM BN Stages: Nat) (b_k_major: Bool) (pro: [Bool, T → T])
     (wgmma_op: [nt: Nat, GlobalM, SharedM, I64, I64, Bool, «nt; «4; math.F32»»]
              → [GlobalM, SharedM, «nt; «4; math.F32»»])
     (map_a map_b: GlobalPtr «16; I64»,
@@ -1386,7 +1400,7 @@ anx lam tc_wgmma_kernel {T: *}
     let tx_bytes = core.conv.u i32 (core.bitcast I64 (core.nat.mul (core.nat.add (BM, BN), 128)));
     let SaTile  = «BM; «64; T»»;
     let SbTile  = «BN; «64; T»»;
-    let Slot    = [I32, I32, I32];
+    let Slot    = [I32, I32, I32, SharedPtr SaTile];
     let Acc     = «NT8; «4; math.F32»»;
     let acc0    = ‹NT8; ‹4; 0:math.F32››;
 
@@ -1399,13 +1413,14 @@ anx lam tc_wgmma_kernel {T: *}
                             let slots: «Stages; Slot» = ‹st: Stages;
                                 (shared_addr @SaTile (sa_slots#st),
                                  shared_addr @SbTile (sb_slots#st),
-                                 shared_addr @I64    (bar_slots#st))›;
+                                 shared_addr @I64    (bar_slots#st),
+                                 sa_slots#st)›;
                             let (m1, m3) = simt_unroll @[GlobalM, SharedM] Stages (m1, m3)
                                 (λ (st: Idx Stages, (m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
-                                    let (_, _, bar_addr) = slots#st;
+                                    let (_, _, bar_addr, _) = slots#st;
                                     mbar_init_if (m1, m3, bar_addr, 1I32, is_t0));
                             let (m1, m3) = sync_work_items (m1, m3);
-                            let issue = λ (kt: Nat, m1: GlobalM, m3: SharedM, (sa_addr sb_addr bar_addr: I32)): [GlobalM, SharedM, []] =
+                            let issue = λ (kt: Nat, m1: GlobalM, m3: SharedM, (sa_addr sb_addr bar_addr: I32, _: SharedPtr SaTile)): [GlobalM, SharedM, []] =
                                 let kb = core.conv.u i32 (core.bitcast I64 (core.nat.mul (kt, 64)));
                                 let (m1, m3) = mbar_expect_tx_if (m1, m3, bar_addr, tx_bytes, is_t0);
                                 let (m1, m3) = tma_load_if (m1, m3, sa_addr, map_a, kb, bm_i32, bar_addr, is_t0);
@@ -1420,11 +1435,18 @@ anx lam tc_wgmma_kernel {T: *}
                                             tma_load_if (m1, m3, dst, map_b, col, kb, bar_addr, is_t0));
                                 let (m1, m3) = (load_b_nn, load_b_nt)#b_k_major (m1, m3);
                                 (m1, m3, ());
-                            let arrive = λ (step_k _: Nat, m1: GlobalM, m3: SharedM, (_ _ bar_addr: I32), _: []): [GlobalM, SharedM] =
+                            let arrive = λ (step_k _: Nat, m1: GlobalM, m3: SharedM, (_ _ bar_addr: I32, _: SharedPtr SaTile), _: []): [GlobalM, SharedM] =
                                 let parity = core.conv.u i32 (core.bitcast I64 (core.nat.rem (core.nat.div (step_k, Stages), 2)));
                                 mbar_wait_at (m1, m3, bar_addr, parity);
                             let wait_n = core.select (1 < Stages, 1, 0);
-                            let compute = λ (m1: GlobalM, m3: SharedM, (sa_addr sb_addr _: I32), acc: Acc): [GlobalM, SharedM, Acc] =
+                            let (use_pro, f) = pro;
+                            let map_a = λ (m1: GlobalM, m3: SharedM, sa: SharedPtr SaTile): [GlobalM, SharedM] =
+                                let m3 = simt_map_tile @T (BM, WGs * 128) f (m3, sa, item_id);
+                                let (m1, m3) = fence_proxy_async (m1, m3);
+                                sync_work_items (m1, m3);
+                            let keep = λ (m1: GlobalM, m3: SharedM, _: SharedPtr SaTile): [GlobalM, SharedM] = (m1, m3);
+                            let compute = λ (m1: GlobalM, m3: SharedM, (sa_addr sb_addr _: I32, sa: SharedPtr SaTile), acc: Acc): [GlobalM, SharedM, Acc] =
+                                let (m1, m3) = ((keep, map_a)#use_pro) (m1, m3, sa);
                                 cu_wgmma_m64nNk16 (BN, wait_n) b_k_major wgmma_op (m1, m3, sa_addr, sb_addr, wg, acc);
                             let (m1, m3, acc) = simt_pipe_n @(Slot, [], Acc) (Stages, k_tiles) ff slots (m1, m3, acc0) (issue, arrive, compute);
                             let (m1, m3, acc) = wgmma_wait @Acc (m1, m3, 0, acc);

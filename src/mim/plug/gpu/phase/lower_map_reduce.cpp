@@ -55,7 +55,8 @@ private:
     Lam* old_lam_;
 };
 
-/// Rebuilds `comb`/`post` as a canonical 2-var `Fn [GlobalM, Tin, extra] → [GlobalM, Tout]` even if scalarize flattened it.
+/// Rebuilds `comb`/`post` as a canonical 2-var `Fn [GlobalM, Tin, extra] → [GlobalM, Tout]` even if scalarize flattened
+/// it.
 Lam* rebuild_lam_global_mem(Lam* lam, const Def* Tout, Sym name) {
     auto& w        = lam->world();
     auto global_ty = w.annex<gpu::GlobalM>();
@@ -71,7 +72,7 @@ Lam* rebuild_lam_global_mem(Lam* lam, const Def* Tout, Sym name) {
         Tin      = lam->var(nv, 1)->type();
         extra_ty = lam->var(nv, 2)->type();
     }
-    auto new_lam = w.mut_con(Defs{w.sigma({global_ty, Tin, extra_ty}), w.cn({global_ty, Tout})})->set(name);
+    auto new_lam    = w.mut_con(Defs{w.sigma({global_ty, Tin, extra_ty}), w.cn({global_ty, Tout})})->set(name);
     const Def* repl = new_lam->var();
     if (nv != 2) {
         auto [m, t, e] = new_lam->var(2, 0)->projs<3>();
@@ -322,6 +323,55 @@ bool is_canonical_f32_mac(Lam* global_comb, const Def* init) {
     return (u0 == in0 && u1 == in1) || (u0 == in1 && u1 == in0);
 }
 
+bool reads_other(const Def* def, const Def* var, DefSet& seen) {
+    if (def == var || !seen.emplace(def).second) return false;
+    if (def->isa<Bot>() || def->isa_mut()) return true;
+    for (auto op : def->ops())
+        if (reads_other(op, var, seen)) return true;
+    return false;
+}
+
+/// The `g` of a combiner `acc + f2f (g a) · f2f b` that reads its first input `a` only through `g`, if any, as a lam
+/// that maps `0` to `0`; `nullptr` for a plain multiply-add, and `std::nullopt` for anything else.
+std::optional<const Def*> mac_prologue_a(World& w, Lam* global_comb, const Def* init, const Def* Ta) {
+    if (is_canonical_f32_mac(global_comb, init)) return nullptr;
+    auto init_bits = Lit::isa<u64>(init);
+    if (!init_bits || (*init_bits != 0 && *init_bits != 0x80000000ULL)) return std::nullopt;
+    auto body = global_comb->body()->isa<App>();
+    if (!body || body->callee() != global_comb->var(2, 1)) return std::nullopt;
+    auto [m_var, acc_var, ins_var] = global_comb->var(2, 0)->projs<3>();
+    auto [res_m, res_val]          = body->arg()->projs<2>();
+    if (res_m != m_var) return std::nullopt;
+    auto add = Axm::isa<math::arith>(res_val);
+    if (!add || add.id() != math::arith::add) return std::nullopt;
+    auto [a0, a1] = add->args<2>();
+    auto prod     = a0 == acc_var ? a1 : a1 == acc_var ? a0 : nullptr;
+    if (!prod) return std::nullopt;
+    auto mul = Axm::isa<math::arith>(prod);
+    if (!mul || mul.id() != math::arith::mul) return std::nullopt;
+    auto peel = [](const Def* d) -> const Def* {
+        if (auto cv = Axm::isa<math::conv>(d); cv && cv.id() == math::conv::f2f) return cv->arg();
+        return d;
+    };
+    auto [p0, p1] = mul->args<2>();
+    auto in1      = ins_var->proj(2, 1);
+    auto ga       = peel(p1) == in1 ? peel(p0) : peel(p0) == in1 ? peel(p1) : nullptr;
+    if (!ga) return std::nullopt;
+
+    auto g            = w.mut_lam(Ta, Ta)->set("prologueA");
+    auto var          = global_comb->var();
+    auto [ms, r]      = var->type()->projs<2>();
+    auto [mt, at, it] = ms->projs<3>();
+    auto sub  = w.tuple({w.tuple({w.bot(mt), w.bot(at), w.tuple({g->var(), w.bot(it->proj(2, 1))})}), w.bot(r)});
+    auto gb   = VarRewriter(var->as<Var>(), sub).rewrite(ga);
+    auto seen = DefSet();
+    if (reads_other(gb, g->var(), seen)) return std::nullopt;
+    g->set(true, gb);
+    auto zero = Lit::isa<u64>(VarRewriter(g->var()->as<Var>(), w.lit(Ta, 0)).rewrite(gb));
+    if (!zero || (*zero != 0 && *zero != 0x8000)) return std::nullopt;
+    return g;
+}
+
 std::optional<TcPlan> plan_tc_contraction(World& w,
                                           const btensor::MapRedPost& mr,
                                           nat_t nis,
@@ -406,13 +456,25 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     nat_t wy, wx;
     if (bm == 0 && bn == 0) {
         if (M >= 128 && N >= 128 && K >= 32 && B * (M / 128) * (N / 128) >= 128) {
-            bm = 128; bn = 128; wy = 2; wx = 4;
+            bm = 128;
+            bn = 128;
+            wy = 2;
+            wx = 4;
         } else if (M >= 64 && N >= 128 && K >= 32) {
-            bm = 64; bn = 128; wy = 2; wx = 4;
+            bm = 64;
+            bn = 128;
+            wy = 2;
+            wx = 4;
         } else if (M >= 64 && N >= 64 && K >= 32) {
-            bm = 64; bn = 64; wy = 2; wx = 2;
+            bm = 64;
+            bn = 64;
+            wy = 2;
+            wx = 2;
         } else {
-            bm = 32; bn = 32; wy = 1; wx = 2;
+            bm = 32;
+            bn = 32;
+            wy = 1;
+            wx = 2;
         }
     } else {
         if (bm == 0) bm = M >= 128 ? 128 : (M >= 64 ? 64 : 32);
@@ -491,7 +553,7 @@ Lam* build_tc_kernel(World& w,
         return w.call(core::conv::u, size, w.call<core::bitcast>(i64_ty, nat_val));
     };
 
-    auto gptr_ty = w.app(w.annex<gpu::GlobalPtr>(), Ta);
+    auto gptr_ty  = w.app(w.annex<gpu::GlobalPtr>(), Ta);
     auto make_ptr = [&](size_t slot, bool is_a, const char* name) -> Lam* {
         auto lam = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
         auto [rm, rbatch, r0, r1] = lam->vars<4>();
@@ -545,15 +607,16 @@ Lam* build_tc_kernel(World& w,
                 = btensor::op_affine_map(post_ins.maps[j], post_ins.rs[j], Ro, So, post_ins.ss[j], write_coords, pcur)
                       ->projs<2>();
             auto [rd_mem, rd_val]
-                = w.call<mem::load>(Defs{pc_mem, mem::op_lea_tuple(k_post_dptrs[j], *Shape(pcoords).fold(post_ins.ss[j]))})
+                = w.call<mem::load>(
+                       Defs{pc_mem, mem::op_lea_tuple(k_post_dptrs[j], *Shape(pcoords).fold(post_ins.ss[j]))})
                       ->projs<2>();
             pcur          = rd_mem;
             post_elems[j] = rd_val;
         }
         auto [post_mem, elem_post]
             = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-        auto stored
-            = w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
+        auto stored = w.call<mem::store>(
+            Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
         write_c->set(true, stored);
     }
 
@@ -569,8 +632,8 @@ Lam* build_tc_kernel(World& w,
         auto vst      = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wbm2, base_ptr, wv2});
         write_c2->set(true, vst);
     } else {
-        auto cm = w.app(write_c, Defs{wm2, wb2, wr2, wc0, wv2->proj(2, 0)});
-        auto c1 = w.call(core::nat::add, Defs{wc0, w.lit_nat_1()});
+        auto cm  = w.app(write_c, Defs{wm2, wb2, wr2, wc0, wv2->proj(2, 0)});
+        auto c1  = w.call(core::nat::add, Defs{wc0, w.lit_nat_1()});
         auto ok1 = w.call(core::ncmp::l, Defs{c1, n_lit});
         if (plan.N % 2 == 0) {
             cm = w.app(write_c, Defs{cm, wb2, wr2, c1, wv2->proj(2, 1)});
@@ -605,6 +668,7 @@ struct WgmmaPlan {
     nat_t M, N, K;
     nat_t BM, BN, Stages;
     bool is_bf16, b_k_major;
+    const Def* pro_a; ///< Applied to each landed A tile, or `nullptr`.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -632,7 +696,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     bool is_bf16  = math::isa_bf16(Ta) && math::isa_bf16(Tb);
     if (!is_f16 && !is_bf16) return reject("input_dtype");
     if (math::isa_f(mr.To) != 32) return reject("acc_dtype");
-    if (!is_canonical_f32_mac(global_comb, mr.init)) return reject("not_mac");
+    auto pro_a = mac_prologue_a(w, global_comb, mr.init, Ta);
+    if (!pro_a) return reject("not_mac");
+    if (*pro_a && !w.driver().arg_nat("gpu", "prologue").value_or(1)) return reject("prologue disabled");
 
     auto k_lit = Lit::isa<nat_t>(mr.Sr->proj(3, 2));
     if (!k_lit || *k_lit < 64 || *k_lit % 8 != 0) return reject("k_lit");
@@ -656,11 +722,11 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     auto [map_a, map_b] = mr.maps->projs<2>();
     if (w.app(map_a, probe->var()) != w.tuple({vars[0], vars[2]})) return reject("a_map");
 
-    auto b_mapped   = w.app(map_b, probe->var());
-    bool b_nn       = (b_mapped == w.tuple({vars[2], vars[1]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == K
-             && Lit::isa<nat_t>(s_b->proj(2, 1)) == N && (N % 8 == 0);
-    bool b_nt       = !b_nn && (b_mapped == w.tuple({vars[1], vars[2]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == N
-             && Lit::isa<nat_t>(s_b->proj(2, 1)) == K;
+    auto b_mapped = w.app(map_b, probe->var());
+    bool b_nn     = (b_mapped == w.tuple({vars[2], vars[1]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == K
+                 && Lit::isa<nat_t>(s_b->proj(2, 1)) == N && (N % 8 == 0);
+    bool b_nt     = !b_nn && (b_mapped == w.tuple({vars[1], vars[2]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == N
+                 && Lit::isa<nat_t>(s_b->proj(2, 1)) == K;
     if (!b_nn && !b_nt) return reject("b_map_or_shape");
 
     nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);
@@ -668,13 +734,17 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t st = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
     if (bm == 0 && bn == 0) {
         if (M >= 128 && N >= 256 && ((M + 127) / 128) * ((N + 255) / 256) >= 256) {
-            bm = 128; bn = 256;
+            bm = 128;
+            bn = 256;
         } else if (M >= 128 && N >= 128 && ((M + 127) / 128) * ((N + 127) / 128) >= 128) {
-            bm = 128; bn = 128;
+            bm = 128;
+            bn = 128;
         } else if (N >= 128) {
-            bm = 64; bn = 128;
+            bm = 64;
+            bn = 128;
         } else {
-            bm = 64; bn = 64;
+            bm = 64;
+            bn = 64;
         }
     } else {
         if (bm == 0) bm = M >= 128 ? 128 : 64;
@@ -687,11 +757,11 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t max_stages      = std::max<nat_t>(1, (224 * 1024) / bytes_per_stage);
     nat_t k_tiles         = (K + 63) / 64;
     // Keep 2-3 CTAs/SM resident in H200's 228 KiB SMEM for <= 128x128 tiles; use 4 stages on 1-CTA/SM tiles.
-    nat_t pref_stages     = (bm + bn <= 256) ? 3 : 4;
+    nat_t pref_stages = (bm + bn <= 256) ? 3 : 4;
     if (st == 0) st = std::min<nat_t>({max_stages, k_tiles, pref_stages});
     if (st == 0 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt};
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -763,24 +833,26 @@ Lam* build_wgmma_kernel(World& w,
                 = btensor::op_affine_map(post_ins.maps[j], post_ins.rs[j], Ro, So, post_ins.ss[j], write_coords, pcur)
                       ->projs<2>();
             auto [rd_mem, rd_val]
-                = w.call<mem::load>(Defs{pc_mem, mem::op_lea_tuple(k_post_dptrs[j], *Shape(pcoords).fold(post_ins.ss[j]))})
+                = w.call<mem::load>(
+                       Defs{pc_mem, mem::op_lea_tuple(k_post_dptrs[j], *Shape(pcoords).fold(post_ins.ss[j]))})
                       ->projs<2>();
             pcur          = rd_mem;
             post_elems[j] = rd_val;
         }
         auto [post_mem, elem_post]
             = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-        auto stored
-            = w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
+        auto stored = w.call<mem::store>(
+            Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
         write_c->set(true, stored);
     }
 
-    auto arr2_o   = w.arr(2, To);
-    auto write_c2 = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, arr2_o}, global_ty)->set("writeC2Wgmma");
+    auto arr2_o               = w.arr(2, To);
+    auto write_c2             = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, arr2_o}, global_ty)->set("writeC2Wgmma");
     auto [wm2, wr2, wc0, wv2] = write_c2->vars<4>();
     if (post_is_id && plan.N % 2 == 0) {
-        auto base_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple({to_idx(m_lit, wr2), to_idx(n_lit, wc0)})).fold(So));
-        auto vst      = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wm2, base_ptr, wv2});
+        auto base_ptr
+            = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple({to_idx(m_lit, wr2), to_idx(n_lit, wc0)})).fold(So));
+        auto vst = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wm2, base_ptr, wv2});
         write_c2->set(true, vst);
     } else {
         auto cm  = w.app(write_c, Defs{wm2, wr2, wc0, wv2->proj(2, 0)});
@@ -804,10 +876,16 @@ Lam* build_wgmma_kernel(World& w,
     const Def* wgmma_op = plan.is_bf16 ? w.annex<gpu::wgmma_bf16>() : w.annex<gpu::wgmma_f16>();
     const Def* wg       = w.annex<gpu::tc_wgmma_kernel>();
     wg                  = w.app(wg, Ta);
-    wg = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
-    wg = w.app(wg, w.lit_bool(plan.b_k_major));
-    wg = w.app(wg, wgmma_op);
-    wg = w.app(wg, {k_map_a, k_map_b, write_c2});
+    wg       = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
+    wg       = w.app(wg, w.lit_bool(plan.b_k_major));
+    auto pro = plan.pro_a;
+    if (!pro) {
+        auto id = w.mut_lam(Ta, Ta)->set("prologueId");
+        pro     = id->set(true, id->var());
+    }
+    wg                            = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
+    wg                            = w.app(wg, wgmma_op);
+    wg                            = w.app(wg, {k_map_a, k_map_b, write_c2});
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -915,8 +993,8 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     auto bb       = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), Tb));
     nat_t nt      = (bm / tm) * (bn / tn);
     bool vec4     = want_v4 && bytes == 4 && ba == 4 && bb == 4 && (bm % 4 == 0) && (bn % 4 == 0) && (bk % 4 == 0)
-             && (tm % 4 == 0) && (tn % 4 == 0) && (N % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0)
-             && ((bk * (bn / 4)) % nt == 0);
+                 && (tm % 4 == 0) && (tn % 4 == 0) && (N % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0)
+                 && ((bk * (bn / 4)) % nt == 0);
 
     auto is_inner_contig = [&](size_t slot, size_t ax, nat_t ext) -> bool {
         if (ext % 4 != 0) return false;
@@ -1057,8 +1135,8 @@ Lam* build_simt_kernel(World& w,
     const Def* fin_pair;
     if (plan.vec4) {
         auto global_as = w.annex<gpu::addr_space_global>();
-        auto make_reader4 = [&](size_t slot, const Def* elem_ty, bool is_a, bool contig, Lam* scalar_rd,
-                                const char* name) -> Lam* {
+        auto make_reader4
+            = [&](size_t slot, const Def* elem_ty, bool is_a, bool contig, Lam* scalar_rd, const char* name) -> Lam* {
             auto arr4 = w.arr(4, elem_ty);
             auto lam  = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, arr4}))->set(name);
             auto [rm, rbatch, r0, r1] = lam->vars<4>();
@@ -1129,17 +1207,17 @@ Lam* build_simt_kernel(World& w,
 
         const Def* simt = w.annex<gpu::simt_tiled_kernel_v4>();
         simt            = w.app(simt, {Ta, Tb, To});
-        simt = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
-                            w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad),
-                            w.lit_nat(plan.Dbuf)});
-        simt = w.app(simt, {init, global_comb});
-        simt = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4});
-        fin_pair = w.app(simt, {k_global, k_shared, group_nat, item_nat});
+        simt            = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
+                                       w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad),
+                                       w.lit_nat(plan.Dbuf)});
+        simt            = w.app(simt, {init, global_comb});
+        simt            = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4});
+        fin_pair        = w.app(simt, {k_global, k_shared, group_nat, item_nat});
     } else {
         const Def* simt = w.annex<gpu::simt_tiled_kernel>();
         simt            = w.app(simt, {Ta, Tb, To});
-        simt = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
-                            w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad)});
+        simt     = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
+                                w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad)});
         simt     = w.app(simt, {init, global_comb});
         simt     = w.app(simt, {read_a, read_b, write_c});
         fin_pair = w.app(simt, {k_global, k_shared, group_nat, item_nat});
@@ -1169,7 +1247,7 @@ Lam* extract_merge_fn(World& w, Lam* global_comb, const Def* To, const Def* init
 
     auto op_app = res_val->isa<App>();
     if (!op_app || op_app->arg()->num_projs() != 2) return nullptr;
-    auto [lhs, rhs] = op_app->arg()->projs<2>();
+    auto [lhs, rhs]  = op_app->arg()->projs<2>();
     const Def* other = nullptr;
     if (lhs == acc_var)
         other = rhs;
@@ -1215,9 +1293,9 @@ Lam* extract_merge_fn(World& w, Lam* global_comb, const Def* To, const Def* init
     }
     if (!ok) return nullptr;
 
-    auto global_ty     = w.annex<gpu::GlobalM>();
-    auto merge         = w.mut_con(Defs{w.sigma({global_ty, To, To}), w.cn({global_ty, To})})->set("mergeGlobal");
-    auto [mm, ma, mb]  = merge->var(2, 0)->projs<3>();
+    auto global_ty    = w.annex<gpu::GlobalM>();
+    auto merge        = w.mut_con(Defs{w.sigma({global_ty, To, To}), w.cn({global_ty, To})})->set("mergeGlobal");
+    auto [mm, ma, mb] = merge->var(2, 0)->projs<3>();
     merge->app(true, merge->var(2, 1), Defs{mm, w.app(op_app->callee(), Defs{ma, mb})});
     return merge;
 }
@@ -1327,7 +1405,7 @@ Lam* build_simt_reduce_kernel(World& w,
 
     auto step_elem = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, w.sigma({global_ty, To}))->set("stepElem");
     auto [sm, sout_nat, sred_nat, sacc] = step_elem->vars<4>();
-    auto [om, ocoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, sout_nat), out_dims, sm);
+    auto [om, ocoords]                  = unflatten_index(w, w.call<core::bitcast>(i64_ty, sout_nat), out_dims, sm);
     auto [rm, rcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, sred_nat), plan.red_dims, om);
     DefVec iters_v     = ocoords;
     iters_v.insert(iters_v.end(), rcoords.begin(), rcoords.end());
@@ -1347,7 +1425,7 @@ Lam* build_simt_reduce_kernel(World& w,
     auto comb_res = w.app(cps::op_cps2ds_dep(global_comb), w.tuple({cur, sacc, w.tuple(input_elems)}));
     step_elem->set(true, comb_res);
 
-    auto write_out = w.mut_lam(Defs{global_ty, nat_ty, To}, global_ty)->set("writeOut");
+    auto write_out            = w.mut_lam(Defs{global_ty, nat_ty, To}, global_ty)->set("writeOut");
     auto [wm, wout_nat, wval] = write_out->vars<3>();
     auto [wom, wocoords]      = unflatten_index(w, w.call<core::bitcast>(i64_ty, wout_nat), out_dims, wm);
     DefVec wb_idx             = wocoords;
@@ -1376,11 +1454,11 @@ Lam* build_simt_reduce_kernel(World& w,
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
 
-    const Def* red = w.annex<gpu::simt_reduce_kernel>();
-    red            = w.app(red, To);
-    red            = w.app(red, {w.lit_nat(plan.OutN), w.lit_nat(plan.RedK), w.lit_nat(plan.NT)});
-    red            = w.app(red, {init, plan.merge});
-    red            = w.app(red, {step_elem, write_out});
+    const Def* red                = w.annex<gpu::simt_reduce_kernel>();
+    red                           = w.app(red, To);
+    red                           = w.app(red, {w.lit_nat(plan.OutN), w.lit_nat(plan.RedK), w.lit_nat(plan.NT)});
+    red                           = w.app(red, {init, plan.merge});
+    red                           = w.app(red, {step_elem, write_out});
     auto [fin_global, fin_shared] = w.app(red, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -1500,17 +1578,17 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     DefVec kernel_in_args = inputs.dptrs;
     DefVec free_dptrs     = inputs.dptrs;
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
-        log().i("tile the {} contraction over {} on GPU with gpu.tc_wgmma_kernel (BM={}, BN={}, BK=64, Stages={}, b_k_major={})",
+        log().i("tile the {} contraction over {} on GPU with gpu.tc_wgmma_kernel (BM={}, BN={}, BK=64, Stages={}, "
+                "b_k_major={}{})",
                 wg_plan->is_bf16 ? "bf16" : "f16", Sr, wg_plan->BM, wg_plan->BN, wg_plan->Stages,
-                wg_plan->b_k_major ? 1 : 0);
-        auto Ta      = mr.Tis->proj(2, 0);
-        auto a_point = Axm::expect<mem::Ptr>(inputs.dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
-        auto b_point = Axm::expect<mem::Ptr>(inputs.dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
-        auto [g1, map_a]
-            = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), a_point),
-                    {out_global, inputs.dptrs[0], w.lit_nat(wg_plan->M), w.lit_nat(wg_plan->K), w.lit_nat(wg_plan->BM),
-                     w.lit_nat(64)})
-                  ->projs<2>();
+                wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "");
+        auto Ta          = mr.Tis->proj(2, 0);
+        auto a_point     = Axm::expect<mem::Ptr>(inputs.dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
+        auto b_point     = Axm::expect<mem::Ptr>(inputs.dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
+        auto [g1, map_a] = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), a_point),
+                                 {out_global, inputs.dptrs[0], w.lit_nat(wg_plan->M), w.lit_nat(wg_plan->K),
+                                  w.lit_nat(wg_plan->BM), w.lit_nat(64)})
+                               ->projs<2>();
         nat_t b_rows     = wg_plan->b_k_major ? wg_plan->N : wg_plan->K;
         nat_t b_cols     = wg_plan->b_k_major ? wg_plan->K : wg_plan->N;
         nat_t b_box_rows = wg_plan->b_k_major ? wg_plan->BN : 64;
@@ -1527,16 +1605,17 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                                     Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps}, global_post,
                                     out_dptr, grid);
     } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
-        log().i("tile the {} contraction over {} on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, b_k_major={})",
+        log().i("tile the {} contraction over {} on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM={}, BN={}, BK={}, WY={}, "
+                "WX={}, Stages={}, b_k_major={})",
                 tc_plan->is_bf16 ? "bf16" : "f16", Sr, tc_plan->BM, tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX,
                 tc_plan->Stages, tc_plan->b_k_major ? 1 : 0);
         grid   = tc_plan->grid();
-        kernel = build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So,
-                                 Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.Tis, mr.To,
-                                 Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps}, global_post,
-                                 out_dptr, grid);
+        kernel = build_tc_kernel(
+            w, *tc_plan, mr.Ro, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.Tis, mr.To,
+            Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps}, global_post, out_dptr, grid);
     } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims)) {
-        log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, dbuf={})",
+        log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, "
+                "dbuf={})",
                 Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf);
         grid   = plan->grid();
         kernel = build_simt_kernel(w, *plan, mr.Ro, Sr, mr.So,
@@ -1547,11 +1626,10 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);
         grid   = rplan->grid();
-        kernel = build_simt_reduce_kernel(w, *rplan, mr.Ro, out_dims, Sr, mr.So,
-                                          Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.To, mr.map_out,
-                                          mr.init, global_comb,
-                                          Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
-                                          global_post, out_dptr, grid);
+        kernel = build_simt_reduce_kernel(
+            w, *rplan, mr.Ro, out_dims, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.To,
+            mr.map_out, mr.init, global_comb, Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
+            global_post, out_dptr, grid);
     } else {
         grid   = grid_layout(out_dims);
         kernel = build_kernel(w, mr.Ro, rr, out_dims, Sr, mr.So,
@@ -1571,9 +1649,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     launch      = w.app(launch, kernel);
     launch      = w.app(launch, kernel_args);
 
-    auto after_launch
-        = build_teardown(w, mr.Ro, mr.So, mr.Tp, free_dptrs, post_inputs.dptrs, out_dptr, host_buf, cont);
-    auto launch_call = w.app(launch, Defs{w.tuple({post_inputs.mem, out_global, h_const}), after_launch});
+    auto after_launch = build_teardown(w, mr.Ro, mr.So, mr.Tp, free_dptrs, post_inputs.dptrs, out_dptr, host_buf, cont);
+    auto launch_call  = w.app(launch, Defs{w.tuple({post_inputs.mem, out_global, h_const}), after_launch});
     fun->set(true, launch_call);
 
     return call;
