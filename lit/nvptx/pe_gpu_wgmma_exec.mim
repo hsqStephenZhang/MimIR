@@ -16,6 +16,8 @@
 // A combiner that reads A through `g` with `g 0 = 0` maps each landed A tile in shared memory; `max (a, 1)` does not qualify.
 // CHECK-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A)
 // CHECK-DAG: tile the contraction over (130, 128, 136) on GPU with gpu.simt_tiled_kernel
+// A separate pointwise producer of A is fused into the product when its own pass would cost more than the tile map.
+// CHECK-DAG: tile the f16 contraction over (768, 128, 128) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=0, prologue on A)
 
 // WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
@@ -42,6 +44,7 @@
 // 5. Fused bias epilogue (128x128x128 F16xF16 + bias -> F32)
 // 6. relu(A)·B with the relu applied to each shared A tile (141x152x136, so TMA zero-fills the M and K tails)
 // 7. max(A, 1)·B, which must not use the A prologue since the zero fill would read as 1
+// 8. relu as its own map_reduce before the product, fused by `tensor.fuse_tensor` into the prologue
 plugin tensor;
 plugin core;
 plugin math;
@@ -62,6 +65,9 @@ fun mac_relu (acc: F32, (a b: F16))@tt: F32 =
 
 fun mac_max1 (acc: F32, (a b: F16))@tt: F32 =
     return (math.arith.add 0 (acc, math.arith.mul 0 (math.conv.f2f math.f32 (math.extrema.fmax 0 (a, core.bitcast F16 15360I16)), math.conv.f2f math.f32 b)));
+
+fun relu (_: F16, x: F16)@tt: F16 = return (math.extrema.fmax 0 (x, 0:F16));
+lam id_2d (i j: affine.Index): «2; affine.Index» = (i, j);
 
 fun add_bias (acc: F32, b: F32)@tt: F32 =
     return (math.arith.add 0 (acc, b));
@@ -93,3 +99,7 @@ extern fun wg_f16_relu (a: tensor.Tensor 2 (141, 136) F16, b: tensor.Tensor 2 (1
 
 extern fun wg_f16_max1 (a: tensor.Tensor 2 (130, 136) F16, b: tensor.Tensor 2 (136, 128) F16): tensor.Tensor 2 (130, 128) F32 =
     return (tensor.map_reduce ((130, 128), (130, 128, 136)) (mac_max1, 0:F32) map_o_2d (map_a_2d, map_b_nn) (a, b));
+
+extern fun wg_f16_relu_op (a: tensor.Tensor 2 (768, 128) F16, b: tensor.Tensor 2 (128, 128) F16): tensor.Tensor 2 (768, 128) F32 =
+    let r = tensor.map_reduce ((768, 128), (768, 128)) (relu, 0:F16) id_2d (id_2d,) a;
+    return (tensor.map_reduce ((768, 128), (768, 128, 128)) (mac_f16, 0:F32) map_o_2d (map_a_2d, map_b_nn) (r, b));

@@ -65,6 +65,7 @@ void* wg_f16_odd(const uint16_t* a, const uint16_t* b);
 void* wg_f16_bias(const uint16_t* a, const uint16_t* b, const float* bias);
 void* wg_f16_relu(const uint16_t* a, const uint16_t* b);
 void* wg_f16_max1(const uint16_t* a, const uint16_t* b);
+void* wg_f16_relu_op(const uint16_t* a, const uint16_t* b);
 }
 
 static void check_gemm(const char* name,
@@ -158,6 +159,13 @@ int main() {
         auto* out = static_cast<float*>(wg_f16_max1(a.data(), b.data()));
         check_gemm("wg_f16_max1", 130, 128, 136, false, false, a.data(), b.data(), nullptr, out,
                    [](float x) { return x > 1.0f ? x : 1.0f; });
+        std::free(out);
+    }
+    {
+        auto a = fill_f16(768 * 128, 23), b = fill_f16(128 * 128, 25);
+        auto* out = static_cast<float*>(wg_f16_relu_op(a.data(), b.data()));
+        check_gemm("wg_f16_relu_op", 768, 128, 128, false, false, a.data(), b.data(), nullptr, out,
+                   [](float x) { return x > 0.0f ? x : 0.0f; });
         std::free(out);
     }
     return 0;
