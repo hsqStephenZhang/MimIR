@@ -674,6 +674,7 @@ struct WgmmaPlan {
     nat_t regs;       ///< The cap on registers per work-item, or `0`.
     nat_t up, down;   ///< What the consumers raise and the producer lowers their registers to, or `0`.
     nat_t ctas;       ///< The work-groups of a persistent kernel, or `0`.
+    nat_t group;      ///< The tile rows the tiles are numbered down.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -794,7 +795,16 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (auto cap = w.driver().arg_nat("gpu", "maxnreg")) regs = *cap;
     nat_t tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
     nat_t ctas  = persistent ? std::min<nat_t>(tiles, w.driver().arg_nat("gpu", "sms").value_or(132)) : 0;
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws, regs, up, down, ctas};
+    // The tiles a persistent kernel's work-groups run at the same time share panels in L2 best when they make one group
+    // of rows (measured on an H200).
+    nat_t group = 8;
+    if (ctas) {
+        group = 1;
+        while (group * 2 <= std::min<nat_t>(16, ctas / ((N + bn - 1) / bn)))
+            group *= 2;
+    }
+    if (auto g = w.driver().arg_nat("gpu", "swizzle")) group = *g;
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws, regs, up, down, ctas, group};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -918,7 +928,7 @@ Lam* build_wgmma_kernel(World& w,
     }
     wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
     wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down),
-                    w.lit_nat(plan.ctas)});
+                    w.lit_nat(plan.ctas), w.lit_nat(plan.group)});
     wg = w.app(wg, wgmma_op);
     wg = w.app(wg, {k_map_a, k_map_b, write_c2});
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();

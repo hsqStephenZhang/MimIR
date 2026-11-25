@@ -1039,6 +1039,12 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         emit_unsafe(m1);
         emit_unsafe(m3);
         return name;
+    } else if (auto named = Axm::isa<gpu::arrive_named>(def)) {
+        auto [m1, m3, id, count] = named->args<4>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
+        inline_asm(bb, "bar.arrive $0, $1;", "r,r", {"i32 " + emit(id), "i32 " + emit(count)});
+        return name;
     } else if (auto named = Axm::isa<gpu::sync_named>(def)) {
         auto [m1, m3, id, count] = named->args<4>();
         emit_unsafe(m1);

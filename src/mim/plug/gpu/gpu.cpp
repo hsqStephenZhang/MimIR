@@ -76,6 +76,7 @@ static constexpr PluginArg known_args[] = {
     {"maxnreg=<n>", "Cap the registers per work-item of the Hopper wgmma kernel (default: only a warp-specialized 128×256 tile, at what its warps fit)."},
     {"persistent=<n>", "Run the warp-specialized Hopper wgmma kernel persistently, one work-group per SM over its tiles (`1`; default `0`)."},
     {"sms=<n>", "The SMs a persistent kernel spreads its work-groups over (default `132`)."},
+    {"swizzle=<n>", "Number the Hopper wgmma kernel's tiles down columns of `n` tile rows (default `8`, or what one round of a persistent kernel fills)."},
     {"ws=<n>", "Give the Hopper wgmma kernel a producer warp that issues the TMA copies (`1`; default `0`)."},
     {"bn=<n>", "Override GPU block column tile BN (`0` uses automatic selection)."},
     {"bk=<n>", "Override GPU shared-memory reduction tile BK (`0` uses automatic selection)."},
