@@ -1005,6 +1005,30 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
             {"i32 " + emit(dst), "i64 " + map_i, "i32 " + emit(col), "i32 " + emit(row), "i32 " + emit(bar),
              "i32 " + pred});
         return name;
+    } else if (auto arrive = Axm::isa<gpu::mbar_arrive_if>(def)) {
+        auto [m1, m3, bar, issue] = arrive->args<4>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
+        auto pred = bb.assign(name + ".p", "zext i1 {} to i32", emit(issue));
+        inline_asm(bb, "{ .reg .pred q; setp.ne.b32 q, $1, 0; @q mbarrier.arrive.shared::cta.b64 _, [$0]; }", "r,r",
+                   {"i32 " + emit(bar), "i32 " + pred});
+        return name;
+    } else if (auto wait = Axm::isa<gpu::mbar_wait_if>(def)) {
+        auto [m1, m3, bar, parity, issue] = wait->args<5>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
+        auto pred = bb.assign(name + ".p", "zext i1 {} to i32", emit(issue));
+        inline_asm(bb,
+                   "{ .reg .pred p, q; setp.ne.b32 q, $2, 0; @!q bra D${:uid}; W${:uid}: "
+                   "mbarrier.try_wait.parity.shared::cta.b64 p, [$0], $1; @!p bra W${:uid}; D${:uid}: }",
+                   "r,r,r", {"i32 " + emit(bar), "i32 " + emit(parity), "i32 " + pred});
+        return name;
+    } else if (auto named = Axm::isa<gpu::sync_named>(def)) {
+        auto [m1, m3, id, count] = named->args<4>();
+        emit_unsafe(m1);
+        emit_unsafe(m3);
+        inline_asm(bb, "bar.sync $0, $1;", "r,r", {"i32 " + emit(id), "i32 " + emit(count)});
+        return name;
     } else if (auto fp = Axm::isa<gpu::fence_proxy_async>(def)) {
         emit_unsafe(fp->arg(2, 0));
         emit_unsafe(fp->arg(2, 1));

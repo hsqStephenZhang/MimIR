@@ -1,4 +1,4 @@
-// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
 // RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
@@ -6,6 +6,9 @@
 // RUN: %mim -VVV -p opt -p gpu -X gpu:bm=128 -X gpu:bn=128 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=WG2
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=WS
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 %}
 
 // CHECK-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
 // CHECK-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
@@ -18,6 +21,10 @@
 // CHECK-DAG: tile the contraction over (130, 128, 136) on GPU with gpu.simt_tiled_kernel
 // A separate pointwise producer of A is fused into the product when its own pass would cost more than the tile map.
 // CHECK-DAG: tile the f16 contraction over (768, 128, 128) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=0, prologue on A)
+
+// With a producer warp, the copies and the MMAs meet only at the slots' full and empty mbarriers (`gpu.ws_fold`).
+// WS-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A, warp-specialized)
+// WS-DAG: tile the f16 contraction over ‹3; 128› on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=1, warp-specialized)
 
 // WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)

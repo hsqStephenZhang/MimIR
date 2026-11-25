@@ -670,11 +670,12 @@ struct WgmmaPlan {
     nat_t BM, BN, Stages;
     bool is_bf16, b_k_major;
     const Def* pro_a; ///< Applied to each landed A tile, or `nullptr`.
+    bool ws;          ///< A producer warp issues the copies.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
-        return {gm * gn, (BM / 64) * 128, M * N};
+        return {gm * gn, (BM / 64) * 128 + (ws ? 32 : 0), M * N};
     }
 };
 
@@ -763,7 +764,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
     if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a};
+    bool ws = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
+    if (ws && (bm / 64) * 128 + 32 > 1024) return reject("ws_threads");
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, b_nt, *pro_a, ws};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -886,6 +889,7 @@ Lam* build_wgmma_kernel(World& w,
         pro     = id->set(true, id->var());
     }
     wg                            = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
+    wg                            = w.app(wg, w.lit_bool(plan.ws));
     wg                            = w.app(wg, wgmma_op);
     wg                            = w.app(wg, {k_map_a, k_map_b, write_c2});
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -1581,9 +1585,10 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     DefVec free_dptrs     = inputs.dptrs;
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
         log().i("tile the {} contraction over {} on GPU with gpu.tc_wgmma_kernel (BM={}, BN={}, BK=64, Stages={}, "
-                "b_k_major={}{})",
+                "b_k_major={}{}{})",
                 wg_plan->is_bf16 ? "bf16" : "f16", Sr, wg_plan->BM, wg_plan->BN, wg_plan->Stages,
-                wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "");
+                wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "",
+                wg_plan->ws ? ", warp-specialized" : "");
         auto Ta          = mr.Tis->proj(2, 0);
         auto a_point     = Axm::expect<mem::Ptr>(inputs.dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
         auto b_point     = Axm::expect<mem::Ptr>(inputs.dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
