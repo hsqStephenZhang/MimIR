@@ -1206,7 +1206,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                 out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
             auto t = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn)),
                            {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
-                            w.lit_nat(p.Split), w.lit_nat(p.K), w.lit_bool(p.Dbuf != 0)});
+                            w.lit_nat(p.Split), w.lit_nat(p.K), w.lit_bool(p.Dbuf != 0 && p.vec4)});
             grid   = p.grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
                                        nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1);

@@ -1069,7 +1069,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     // and `part` that the work-group sums only a part of the reduction.
     // Below a `Piped` split of loop `pd` into tiles of `pts`, `phase` is 1 while staging its first tile and 2 while running one from buffer `buf`,
     // after which `next` says whether a next tile follows; it is 0 elsewhere.
-    let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Regs, dirty synced part: Bool, phase buf: Nat, next: Bool, pd pts: Nat];
+    // `pend` holds the commits of the next tile the `Stage`s above have loaded, which the last of them runs, in the order of their loads.
+    let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Regs, dirty synced part: Bool, phase buf: Nat, next: Bool, pd pts: Nat,
+                 pend: SharedM → SharedM];
     let Out   = [GlobalM, SharedM, Regs];
     let Body  = State → Out;
     let out_d = ‹e: Rn; core.idx2nat e < Ro›;
@@ -1108,7 +1110,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         nest (0, m1);
 
     let exec_leaf = λ (st: State): Out =
-        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _) = st;
+        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _) = st;
         let moved = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool =
             vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
                 core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, acc)) (‹i: N; i›, ff);
@@ -1321,7 +1323,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 cps.cps2ds body (st#gm, st#sm, st#acc);
             ((held, λ (k: Body): Out = k st)#(n == 0)) k;
 
-    let exec_stage = λ (slot: Idx N, k: Body): Body =
+    let exec_stage = λ (slot: Idx N, sub: tensor.SchedTree (N, Rn), k: Body): Body =
         λ (st: State): Out =
             let v    = st#views#slot;
             let T    = Ts#slot;
@@ -1335,8 +1337,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             let (str, total) = simt_box @Rn (v#dep, bext, pad, fast);
             let str  = refly.check (core.nat.mul (total, (1, 2)#(st#phase == 2)) <= v#sn, str, "SchedTree: a GPU Stage needs more than its Alloc holds");
             // Runs of 4 along the loop the slot is contiguous along are one global load, and one shared store if that loop is also contiguous in the box.
-            let w    = core.select (core.select (vw == 4, (v#dep)#inn, ff),
-                           core.select (core.nat.rem (bext#inn, 4) == 0, core.select ((blk#inn)#exact, tt, core.nat.rem (Sr#inn, 4) == 0), ff), ff);
+            // A run that may cross the extent loads its elements one by one, those past it not at all.
+            let w    = core.select (core.select (vw == 4, (v#dep)#inn, ff), core.nat.rem (bext#inn, 4) == 0, ff);
+            let edge = core.select ((blk#inn)#exact, ff, core.nat.rem (Sr#inn, 4) != 0);
             let lane = (1, 4)#w;
             let gext = ‹e: Rn; core.select (core.icmp.e (e, inn), core.nat.div (bext#e, lane), bext#e)›;
             let cells = simt_prod @Rn (gext, v#dep);
@@ -1353,28 +1356,43 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 let ok = vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
                     core.select (core.select ((v#dep)#e, (blk#e)#exact, tt), acc, core.select (x#e < Sr#e, acc, ff))) (‹e: Rn; e›, core.select (whole, tt, core.ncmp.l (c, cells)));
                 (j, x, ok);
+            let load = λ (x: «Rn; Nat», m1: GlobalM): [GlobalM, «4; T»] =
+                let get = λ (_: []): [GlobalM, «4; T»] =
+                    ((λ (_: []): [GlobalM, «4; T»] = (reads4#slot) (m1, x),
+                      λ (_: []): [GlobalM, «4; T»] = simt_unroll @[GlobalM, «4; T»] 4 (m1, ‹4; ⊥:T›) (λ (l: Idx 4, (m1: GlobalM, r: «4; T»)): [GlobalM, «4; T»] =
+                          let xl = ‹e: Rn; core.select (core.icmp.e (e, inn), core.nat.add (x#e, core.idx2nat l), x#e)›;
+                          simt_when @[GlobalM, «4; T»] (xl#inn < Sr#inn, (m1, r), λ (m1: GlobalM, r: «4; T»): [GlobalM, «4; T»] =
+                              let (m1, y) = (reads#slot) (m1, xl);
+                              (m1, r#l ← y))))#edge) ();
+                let one = λ (_: []): [GlobalM, «4; T»] = let (m1, x1) = (reads#slot) (m1, x); (m1, ‹4; x1›);
+                ((one, get)#w) ();
+            let store = λ (j: «Rn; Nat», off: Nat, m3: SharedM, v4: «4; T»): SharedM =
+                let put = λ (m3: SharedM, p: Nat, val: T): SharedM = mem.store (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) p), val);
+                let p   = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat = core.nat.add (acc, core.nat.mul (str#e, j#e))) (‹e: Rn; e›, off);
+                let four = λ (_: []): SharedM =
+                    ((λ (_: []): SharedM = simt_unroll @SharedM 4 m3 (λ (l: Idx 4, m3: SharedM): SharedM =
+                            put (m3, core.nat.add (p, core.nat.mul (core.idx2nat l, str#inn)), v4#l)),
+                      λ (_: []): SharedM = vstore4 @(T, addr_space_shared) (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) p), v4))
+                     #(core.icmp.e (inn, core.idx 0 Rn fast))) ();
+                ((λ (_: []): SharedM = put (m3, p, v4#0₄), four)#w) ();
             let fetch = λ (blo: «Rn; Nat», m1: GlobalM): [GlobalM, Vals] =
                 simt_unroll @[GlobalM, Vals] trips (m1, ‹trips; ‹4; ⊥:T››) (λ (s: Idx trips, (m1: GlobalM, vals: Vals)): [GlobalM, Vals] =
                     let (_, x, ok) = cell (blo, core.idx2nat s);
                     simt_when @[GlobalM, Vals] (ok, (m1, vals), λ (m1: GlobalM, vals: Vals): [GlobalM, Vals] =
-                        let get = λ (_: []): [GlobalM, «4; T»] = (reads4#slot) (m1, x);
-                        let one = λ (_: []): [GlobalM, «4; T»] = let (m1, x1) = (reads#slot) (m1, x); (m1, ‹4; x1›);
-                        let (m1, l) = ((one, get)#w) ();
+                        let (m1, l) = load (x, m1);
                         (m1, vals#s ← l)));
-            let put = λ (m3: SharedM, p: Nat, val: T): SharedM = mem.store (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) p), val);
             let commit = λ (blo: «Rn; Nat», off: Nat, m3: SharedM, vals: Vals): SharedM =
                 simt_unroll @SharedM trips m3 (λ (s: Idx trips, m3: SharedM): SharedM =
                     let (j, _, ok) = cell (blo, core.idx2nat s);
-                    simt_when @SharedM (ok, m3, λ (m3: SharedM): SharedM =
-                        let p = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat = core.nat.add (acc, core.nat.mul (str#e, j#e))) (‹e: Rn; e›, off);
-                        let one  = λ (_: []): SharedM = put (m3, p, (vals#s)#0₄);
-                        let four = λ (_: []): SharedM =
-                            let v4: «4; T» = vals#s;
-                            ((λ (_: []): SharedM = simt_unroll @SharedM 4 m3 (λ (l: Idx 4, m3: SharedM): SharedM =
-                                    put (m3, core.nat.add (p, core.nat.mul (core.idx2nat l, str#inn)), v4#l)),
-                              λ (_: []): SharedM = vstore4 @(T, addr_space_shared) (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) p), v4))
-                             #(core.icmp.e (inn, core.idx 0 Rn fast))) ();
-                        ((one, four)#w) ()));
+                    simt_when @SharedM (ok, m3, λ (m3: SharedM): SharedM = store (j, off, m3, vals#s)));
+            // Without a next tile to overlap, each element goes to shared memory as soon as it arrives, which keeps fewer registers live;
+            // runs of 4 load all first, which measured faster on H200.
+            let move = λ (blo: «Rn; Nat», m1: GlobalM, m3: SharedM): [GlobalM, SharedM] =
+                simt_unroll @[GlobalM, SharedM] trips (m1, m3) (λ (s: Idx trips, (m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
+                    let (j, x, ok) = cell (blo, core.idx2nat s);
+                    simt_when @[GlobalM, SharedM] (ok, (m1, m3), λ (m1: GlobalM, m3: SharedM): [GlobalM, SharedM] =
+                        let (m1, l) = load (x, m1);
+                        (m1, store (j, 0, m3, l))));
             let here = lo blk;
             let view = λ (b: Nat): SimtView (Rn, T) =
                 (v#dep, v#inner, v#sn, v#store, tt, here, bstp, bext, ‹e: Rn; (blk#e)#epoch›, fast, core.nat.mul (b, total)) inj SimtView (Rn, T);
@@ -1382,16 +1400,25 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             let into = λ (b: Nat, k: Body, m1: GlobalM, m3: SharedM, acc: Regs, dirty: Bool): Out =
                 k (((mems (st#views ← (vs#slot ← view b), m1, m3, acc))#dirty ← dirty)#synced ← tt);
             // In a `Piped` step the box is already in buffer `buf`; the next tile's box loads before the step runs and lands in the other buffer after.
+            // The last `Stage` of a chain commits for all of them once the step ran, in the order they loaded.
             let stepped = λ (k: Body): Out =
                 let nxt = λ (_: []): «Rn; Nat» = lo (set (blk, core.idx 0 Rn (st#pd), (let a = blk#(core.idx 0 Rn (st#pd));
                               (core.nat.add (a#lo, core.nat.mul (st#pts, a#step)), a#step, a#ext, a#exact, a#bound, a#rel, a#epoch, a#run, a#ustep))));
                 let (m1, vals) = ((λ (_: []): [GlobalM, Vals] = (st#gm, ‹trips; ‹4; ⊥:T››), λ (_: []): [GlobalM, Vals] = fetch (nxt (), st#gm))#(st#next)) ();
-                let (m1, m3, acc) = into (st#buf, k, m1, st#sm, st#acc, ff);
-                let m3 = ((λ (_: []): SharedM = m3, λ (_: []): SharedM = commit (nxt (), core.nat.mul (core.nat.sub (1, st#buf), total), m3, vals))#(st#next)) ();
-                (m1, m3, acc);
+                let mine = λ (h: SharedM): SharedM =
+                    ((λ (_: []): SharedM = h, λ (_: []): SharedM = commit (nxt (), core.nat.mul (core.nat.sub (1, st#buf), total), h, vals))#(st#next)) ();
+                let pend = st#pend;
+                let all  = λ (h: SharedM): SharedM = mine (pend h);
+                let last = match sub with
+                    | Stage _ => ff | Leaf _ => tt | Split _ => tt | Reduce _ => tt | Pack _ => tt | Alloc _ => tt | Switch _ => tt;
+                let chain = λ (_: []): Out = into (st#buf, λ (s: State): Out = k (s#pend ← all), m1, st#sm, st#acc, ff);
+                let close = λ (_: []): Out =
+                    let (m1, m3, acc) = into (st#buf, λ (s: State): Out = k (s#pend ← λ (h: SharedM): SharedM = h), m1, st#sm, st#acc, ff);
+                    (m1, all m3, acc);
+                ((chain, close)#last) ();
             let direct = λ (k: Body): Out =
-                let (m1, vals) = fetch (here, st#gm);
-                let m3 = commit (here, 0, st#sm, vals);
+                let runs = λ (_: []): [GlobalM, SharedM] = let (m1, vals) = fetch (here, st#gm); (m1, commit (here, 0, st#sm, vals));
+                let (m1, m3) = ((λ (_: []): [GlobalM, SharedM] = move (here, st#gm, st#sm), runs)#w) ();
                 into (0, k, m1, m3, st#acc, tt);
             let (m1, m3, acc) = ((direct, stepped)#(st#phase == 2)) k;
             // The outermost Stage waits for every read before a later fill overwrites the box.
@@ -1410,13 +1437,13 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             | Reduce n => exec_reduce (n#d, n#w, n#body, eval (n#body))
             // A GPU tree reads through `Stage`s, so a `Pack` leaves its slot as it is.
             | Pack n   => eval (n#body)
-            | Stage n  => exec_stage (n#slot, eval (n#body))
+            | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
             | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
             | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big));
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
-    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0);
+    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0, λ (h: SharedM): SharedM = h);
     let (m1, m3, _) = scope (sched, eval sched, st0);
     (m1, m3);
 
