@@ -971,7 +971,8 @@ Lam* build_tree_kernel(World& w,
                        const Def* merge,
                        const Mapped& post_ins,
                        Lam* global_post,
-                       const Def* out_dptr) {
+                       const Def* out_dptr,
+                       bool accum_ok) {
     auto nis       = ins.n();
     auto nps       = post_ins.n();
     auto ro        = *Lit::isa<nat_t>(Ro);
@@ -1048,16 +1049,24 @@ Lam* build_tree_kernel(World& w,
     write->set(true,
                w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(arg(nis + nps), *Shape(wcoords).fold(So)), elem}));
 
+    // Partial sums add into the output atomically, which only a float sum without epilogue allows.
+    auto accum        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("accumAt");
+    auto [am, ao, av] = accum->vars<3>();
+    auto acoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), ao->proj(ro, d)); }));
+    auto global_as    = w.annex<gpu::addr_space_global>();
+    accum->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}),
+                           {am, mem::op_lea_tuple(arg(nis + nps), *Shape(acoords).fold(So)), av}));
+
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
     if (!merge) merge = w.app(w.annex<gpu::simt_take>(), To);
 
-    const Def* run                = w.annex<gpu::simt_run>();
-    run                           = w.app(run, {w.lit_nat(nis), To, Ro, n, Tis});
-    run                           = w.app(run, {Sr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1))});
-    run                           = w.app(run, {global_comb, init, merge});
-    run                           = w.app(run, {w.tuple(reads), w.tuple(deps), w.tuple(inner), write});
-    run                           = w.app(run, tree);
+    const Def* run = w.annex<gpu::simt_run>();
+    run            = w.app(run, {w.lit_nat(nis), To, Ro, n, Tis});
+    run            = w.app(run, {Sr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1))});
+    run            = w.app(run, {global_comb, init, merge});
+    run            = w.app(run, {w.tuple(reads), w.tuple(deps), w.tuple(inner), write, accum, w.lit_bool(accum_ok)});
+    run            = w.app(run, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
     return kernel;
@@ -1129,21 +1138,24 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto rn       = ro + rr;
     if (tree) {
         if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n))) {
-            auto p  = *plan;
-            p.Split = 1;
-            log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={})", Sr,
-                    p.BM, p.BN, p.BK, p.TM, p.TN);
+            auto p = *plan;
+            log().i(
+                "tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, split={})",
+                Sr, p.BM, p.BN, p.BK, p.TM, p.TN, p.Split);
+            if (p.Split > 1)
+                out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
             auto t = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn)),
-                           {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN)});
+                           {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
+                            w.lit_nat(p.Split), w.lit_nat(p.K)});
             grid   = p.grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       nullptr, post_map, global_post, out_dptr);
+                                       nullptr, post_map, global_post, out_dptr, p.Split > 1);
         } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb)) {
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       rplan->merge, post_map, global_post, out_dptr);
+                                       rplan->merge, post_map, global_post, out_dptr, false);
         }
     }
     if (kernel) {

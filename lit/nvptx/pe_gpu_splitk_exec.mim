@@ -5,6 +5,10 @@
 // RUN: %mim -p opt -p gpu -X gpu:split-k=2 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=TREEDEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
 
 // Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue keeps one split.
 
@@ -29,3 +33,8 @@ extern fun gemm_m64 (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048
 extern fun gemm_m64_bias (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048, 256) F32, bias: tensor.Tensor 1 256 F32): tensor.Tensor 2 (64, 256) F32 =
     let p = tensor.product_2d R (a, b);
     return (tensor.binary (math.arith.add math.mode.contract) (p, tensor.broadcast ((1, 256), (64, 256), tensor.reshape 256 (1, 256) bias)));
+
+// A `Grid` split of the reduction loop: the work-groups add their parts of the sum atomically into a cleared output.
+// TREE: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_run ({{.*}}, split=16)
+// TREEDEV: define ptx_kernel void @mapReduceTreeKernel
+// TREEDEV: atomicrmw fadd
