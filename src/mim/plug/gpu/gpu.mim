@@ -2429,3 +2429,325 @@ anx lam tc_wgmma_kernel {T: *}
                               λ (): KMem = ws_fold @(Acc, Panel, Stages)
                                     (sync, core.bitcast I64 k_tiles, core.bitcast I64 rounds, producer, wait_n) ((m1, m3), acc0, ring) (fill_round, step_round)
                                     (regs_to (ff, down), regs_to (tt, up), store))#ws) ()))));
+
+///
+/// ## Tensor Core SchedTree Interpreter
+///
+/// `tc_run` runs the `tensor.SchedTree` of a contraction over the loops `(batch…, m, n | k)` as the body of a Tensor Core kernel.
+/// PE unfolds it, so only the loops, copies, and MMAs it asks for remain.
+/// - A `Grid` `Split` picks the work-group's tile; the work-groups go down columns of `swizzle` tile rows of `m`, so that those running together share panels in L2.
+/// - A `Threads` `Split` picks the tile of a warp, whose lanes the MMAs of the `Leaf` use together; the innermost one holds the warp's accumulators and writes them out at its end.
+/// - `Alloc` reserves a slot's shared tile once, `stages` of them if a `Piped` `Split` lies below; a tile holds rows of 16-byte chunks along the slot's `inner` loop, XOR-swizzled.
+/// - `Stage` fills the tile with the work-group's box of its slot by `cp.async`, with zeros past the extents.
+/// - A `Piped` `Split` runs its tiles through `ring_fold`: the `Stage`s below fill a ring slot ahead, and the `Leaf` computes from the slot of its tile; any other serial `Split` fills and computes each tile in turn.
+/// - `Leaf` multiplies the staged tile of slot 0, along `k`, by that of slot 1, along `n` or `k`, with `mma.sync.m16n8k16`.
+/// The first `Ro` loops are the output's coordinates; a work-group's tile past their extent is computed but not written.
+
+/// A loop of a Tensor Core tile: the elements `lo .. lo + ext`.
+let TcAxis = [lo ext: Nat];
+
+/// A slot as the nodes below an `Alloc` see it: `depth` tiles of `rows × cols8` chunks, of which a `Stage` filled `slot`, with rows along loop `outer` and chunks along `inner`.
+nom TcView (T: *) = [
+    rows:  Nat,
+    cols8: Nat,
+    depth: Nat,
+    ring:  «depth; SharedPtr «rows; «cols8; «8; T»»»»,
+    slot:  Nat,
+    outer: Nat,
+    inner: Nat,
+];
+
+/// The work-groups, warps per work-group, and extents of the `Leaf`'s loops of `t` over loops of extents `caps`.
+lam tc_shape {N Rn: Nat} (caps: «Rn; Nat», t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): [Nat, Nat, «Rn; Nat»] =
+    let go  = λ (caps: «Rn; Nat», b: tensor.SchedTree (N, Rn)): [Nat, Nat, «Rn; Nat»] = tc_shape @(N, Rn) (caps, b);
+    let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
+    let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
+    match t with
+        | Leaf _   => (1, 1, caps)
+        | Split n  =>
+            let c = cap (n#d);
+            let (g, w, l) = go (at (n#d, (simt_min (c, n#ts), n#ts)#((simt_binding (n#mode))#0₂)), n#body);
+            let res = match n#mode with
+                | Grid _    => (core.nat.mul (g, simt_up (c, n#ts)), w, l)
+                | Threads _ => (g, core.nat.mul (w, simt_up (c, n#ts)), l)
+                | Fixed _   => (g, w, l) | Loop _ => (g, w, l) | Peel _ => (g, w, l)
+                | Strided _ => (g, w, l) | Chunked _ => (g, w, l) | Piped _ => (g, w, l);
+            res
+        | Reduce n => go (caps, n#body)
+        | Pack n   => go (caps, n#body)
+        | Stage n  => go (caps, n#body)
+        | Alloc n  => go (caps, n#body)
+        | Switch n => go (caps, n#big);
+
+/// The extents of the work-group's box at the `Stage` of `want` in `t`, and whether a `Piped` `Split` lies above it.
+lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», piped: Bool, t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): [«Rn; Nat», Bool] =
+    let go  = λ (caps: «Rn; Nat», piped: Bool, b: tensor.SchedTree (N, Rn)): [«Rn; Nat», Bool] = tc_box @(N, Rn) want (caps, piped, b);
+    let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
+    let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
+    match t with
+        | Leaf _   => (caps, piped)
+        | Split n  =>
+            let cut = at (n#d, simt_min (cap (n#d), n#ts));
+            let res = match n#mode with
+                | Grid _    => go (at (n#d, n#ts), piped, n#body)
+                | Threads _ => go (caps, piped, n#body)
+                | Piped _   => go (cut, tt, n#body)
+                | Fixed _   => go (cut, piped, n#body) | Loop _ => go (cut, piped, n#body) | Peel _ => go (cut, piped, n#body)
+                | Strided _ => go (caps, piped, n#body) | Chunked _ => go (caps, piped, n#body);
+            res
+        | Reduce n => go (caps, piped, n#body)
+        | Pack n   => go (caps, piped, n#body)
+        | Stage n  => (go (caps, piped, n#body), (caps, piped))#(core.icmp.e (n#slot, want))
+        | Alloc n  => go (caps, piped, n#body)
+        | Switch n => go (caps, piped, n#big);
+
+/// Runs `sched` as the work-item `item` of the work-group `group` of a Tensor Core kernel over the loops of extents `Sr`.
+/// `ptrs#i` points at slot `i` at loop coordinates, `deps#i` are the loops it reads and `inner#i` the one it is contiguous along.
+/// `write2` stores two cells along the last output loop, the second only within the extent.
+anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
+    (Sr: «Rn; Nat», stages swizzle: Nat)
+    (mma_op: [GlobalM, «4; «2; T»», «2; «2; T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
+    (ptrs: «N; [GlobalM, «Rn; Nat»] → [GlobalM, GlobalPtr T]», deps: «N; «Rn; Bool»», inner: «N; Nat»,
+     write2: [GlobalM, «Ro; Nat», «2; math.F32»] → GlobalM)
+    (sched: tensor.SchedTree (N, Rn))
+    (m1: GlobalM, m3: SharedM, group item: Nat)
+    : [GlobalM, SharedM] =
+    let mi    = core.idx 0 Rn (core.nat.sub (Ro, 2));
+    let ni    = core.idx 0 Rn (core.nat.sub (Ro, 1));
+    let ki    = core.idx 0 Rn Ro;
+    let (G, W, leaf) = tc_shape @(N, Rn) (Sr, sched);
+    let wtm   = refly.check (core.nat.rem (leaf#mi, 16) == 0, leaf#mi, "SchedTree: a Tensor Core Leaf takes whole 16-row MMA tiles of m");
+    let wtn   = refly.check (core.nat.rem (leaf#ni, 16) == 0, leaf#ni, "SchedTree: a Tensor Core Leaf takes whole pairs of 8-column MMA tiles of n");
+    let WM    = core.nat.div (wtm, 16);
+    let WN    = core.nat.div (wtn, 8);
+    let NT    = core.nat.mul (W, 32);
+    let warp  = core.nat.div (item, 32);
+    let lane  = core.nat.rem (item, 32);
+    let Acc   = «WM; «WN; «4; math.F32»»»;
+    let acc0  = ‹WM; ‹WN; ‹4; 0:math.F32›››;
+    let Axes  = «Rn; TcAxis»;
+    let Views = «N; TcView T»;
+    // `phase` is 1 while a ring slot `slot` fills, 2 while the `Leaf` computes from it, and 0 where a tile fills and computes in turn.
+    let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Acc, phase slot: Nat];
+    let Out   = [GlobalM, SharedM, Acc];
+    let Body  = State → Out;
+    let exts  = λ (ax: Axes): «Rn; Nat» = ‹e: Rn; (ax#e)#ext›;
+    let mems  = λ (st: State, g: GlobalM, h: SharedM, r: Acc): State = ((st#gm ← g)#sm ← h)#acc ← r;
+    let set   = λ (ax: Axes, d: Idx Rn, a: TcAxis): Axes = ax#d ← a;
+    let view  = λ (v: TcView T, s: Nat): TcView T = (v#rows, v#cols8, v#depth, v#ring, s, v#outer, v#inner) inj TcView T;
+    let chunk = λ (v: TcView T, r c8: Nat): SharedPtr «8; T» =
+        mem.lea (mem.lea (v#ring#(core.idx 0 (v#depth) (v#slot)), core.idx 0 (v#rows) r), core.idx 0 (v#cols8) (cu_swizzle_chunk (v#cols8) (r, c8)));
+
+    // Work-group tiles go down columns of `swizzle` tile rows of `m`, a permutation of each batch's tiles.
+    let (bx, _) = tc_box @(N, Rn) (core.idx 0 N 0) (Sr, ff, sched);
+    let gm_blks = simt_up (Sr#mi, bx#mi);
+    let gn_blks = simt_up (Sr#ni, bx#ni);
+    let mn_blks = core.nat.mul (gm_blks, gn_blks);
+    let blk_rem = core.nat.rem (group, mn_blks);
+    let sw_m    = simt_min (gm_blks, swizzle);
+    let grp_sz  = core.nat.mul (sw_m, gn_blks);
+    let first_m = core.nat.mul (core.nat.div (blk_rem, grp_sz), sw_m);
+    let grp_m   = simt_min (core.nat.sub (gm_blks, first_m), sw_m);
+    let in_grp  = core.nat.rem (blk_rem, grp_sz);
+    let swz     = core.nat.add (core.nat.mul (core.nat.add (first_m, core.nat.rem (in_grp, grp_m)), gn_blks), core.nat.div (in_grp, grp_m));
+    let group   = core.select (swizzle == 0, group, core.nat.add (core.nat.sub (group, blk_rem), swz));
+
+    // The warp's accumulators, where the coordinates of both output loops are in range.
+    let flush = λ (ax: Axes, blk: Axes, m1: GlobalM, acc: Acc): GlobalM =
+        let m_div = core.nat.rem (Sr#mi, (blk#mi)#ext) == 0;
+        let n_div = core.nat.rem (Sr#ni, (blk#ni)#ext) == 0;
+        let (dr0, dc0) = cu_mma_m16n8k16_c_coord (lane, core.idx 0 4 0);
+        let (dr1, _)   = cu_mma_m16n8k16_c_coord (lane, core.idx 0 4 2);
+        let at = λ (r c: Nat): «Ro; Nat» = ‹d: Ro; let e = core.idx 0 Rn (core.idx2nat d);
+            core.select (core.icmp.e (e, mi), r, core.select (core.icmp.e (e, ni), c, (ax#e)#lo))›;
+        simt_unroll @GlobalM WM m1 (λ (i: Idx WM, m1: GlobalM): GlobalM =
+            let mb  = core.nat.add ((ax#mi)#lo, core.nat.mul (core.idx2nat i, 16));
+            let gm0 = core.nat.add (mb, dr0);
+            let gm1 = core.nat.add (mb, dr1);
+            simt_unroll @GlobalM WN m1 (λ (j: Idx WN, m1: GlobalM): GlobalM =
+                let gn  = core.nat.add ((ax#ni)#lo, core.nat.add (core.nat.mul (core.idx2nat j, 8), dc0));
+                let okn = core.select (n_div, tt, core.ncmp.l (gn, Sr#ni));
+                let c   = acc#i#j;
+                let m1  = simt_when @GlobalM (core.bit2.and 2 (core.select (m_div, tt, core.ncmp.l (gm0, Sr#mi)), okn), m1,
+                              λ (m1: GlobalM): GlobalM = write2 (m1, at (gm0, gn), (c#(core.idx 0 4 0), c#(core.idx 0 4 1))));
+                simt_when @GlobalM (core.bit2.and 2 (core.select (m_div, tt, core.ncmp.l (gm1, Sr#mi)), okn), m1,
+                    λ (m1: GlobalM): GlobalM = write2 (m1, at (gm1, gn), (c#(core.idx 0 4 2), c#(core.idx 0 4 3))))));
+
+    let exec_leaf = λ (st: State): Out =
+        let (ax, blk, vs, m1, m3, acc, phase, _) = st;
+        let a   = vs#(core.idx 0 N 0);
+        let b   = vs#(core.idx 0 N 1);
+        let a   = refly.check (core.select (0 < a#depth, core.select (a#inner == Ro, a#outer == core.nat.sub (Ro, 2), ff), ff), a,
+            "SchedTree: a Tensor Core Leaf reads slot 0 staged along k with rows along m");
+        let bkm = b#inner == Ro;
+        let b   = refly.check (core.select (0 < b#depth, core.select (bkm, b#outer == core.nat.sub (Ro, 1), core.select (b#inner == core.nat.sub (Ro, 1), b#outer == Ro, ff)), ff), b,
+            "SchedTree: a Tensor Core Leaf reads slot 1 staged along n or k");
+        let BK  = refly.check (core.nat.rem ((ax#ki)#ext, 16) == 0, (ax#ki)#ext, "SchedTree: a Tensor Core Leaf takes whole 16-deep MMA steps of k");
+        let KS  = core.nat.div (BK, 16);
+        let WN2 = core.nat.div (WN, 2);
+        let wm  = core.nat.sub ((ax#mi)#lo, (blk#mi)#lo);
+        let wn  = core.nat.sub ((ax#ni)#lo, (blk#ni)#lo);
+        let (da_r, da_k8)  = cu_mma_m16n8k16_a_addr lane;
+        let (db_kr, db_n8) = cu_mma_m16n8k16_b_addr_rn lane;
+        let (db_nr, db_k8) = cu_mma_m16n8k16_b_addr_rk lane;
+        let FragA = «4; «2; T»»;
+        let FragB = «2; «2; T»»;
+        let run = λ (_: []): Out = simt_unroll @Out KS (m1, m3, acc) (λ (ks: Idx KS, (m1: GlobalM, m3: SharedM, acc: Acc)): Out =
+            let k0  = core.nat.mul (core.idx2nat ks, 16);
+            let k8  = core.nat.mul (core.idx2nat ks, 2);
+            let (m1, m3, af) = simt_unroll @[GlobalM, SharedM, «WM; FragA»] WM (m1, m3, ‹WM; ⊥:FragA›)
+                (λ (i: Idx WM, (m1: GlobalM, m3: SharedM, af: «WM; FragA»)): [GlobalM, SharedM, «WM; FragA»] =
+                    let r = core.nat.add (wm, core.nat.add (core.nat.mul (core.idx2nat i, 16), da_r));
+                    let (m1, m3, x) = ldmatrix_b16 @(T, «8; T») (4, ff, m1, m3, chunk (a, r, core.nat.add (k8, da_k8)));
+                    (m1, m3, af#i ← x));
+            let (m1, m3, bf) = simt_unroll @[GlobalM, SharedM, «WN; FragB»] WN2 (m1, m3, ‹WN; ⊥:FragB›)
+                (λ (j: Idx WN2, (m1: GlobalM, m3: SharedM, bf: «WN; FragB»)): [GlobalM, SharedM, «WN; FragB»] =
+                    let p  = core.nat.mul (core.idx2nat j, 2);
+                    let r  = core.select (bkm, core.nat.add (wn, core.nat.add (core.nat.mul (p, 8), db_nr)), core.nat.add (k0, db_kr));
+                    let c8 = core.select (bkm, core.nat.add (k8, db_k8), core.nat.add (core.nat.div (wn, 8), core.nat.add (p, db_n8)));
+                    let (m1, m3, x) = ldmatrix_b16 @(T, «8; T») (4, core.select (bkm, ff, tt), m1, m3, chunk (b, r, c8));
+                    let bf = bf#(core.idx 0 WN p) ← (x#(core.idx 0 4 0), x#(core.idx 0 4 1));
+                    (m1, m3, bf#(core.idx 0 WN (core.nat.add (p, 1))) ← (x#(core.idx 0 4 2), x#(core.idx 0 4 3))));
+            let (m1, acc) = simt_unroll @[GlobalM, Acc] WM (m1, acc) (λ (i: Idx WM, (m1: GlobalM, acc: Acc)): [GlobalM, Acc] =
+                simt_unroll @[GlobalM, Acc] WN (m1, acc) (λ (j: Idx WN, (m1: GlobalM, acc: Acc)): [GlobalM, Acc] =
+                    let row = acc#i;
+                    let (m1, d) = mma_op (m1, af#i, bf#j, row#j);
+                    (m1, acc#i ← (row#j ← d))));
+            (m1, m3, acc));
+        ((run, λ (_: []): Out = (m1, m3, acc))#(phase == 1)) ();
+
+    // The innermost binding holds the warp's accumulators.
+    let scope = λ (sub: tensor.SchedTree (N, Rn), k: Body, st: State): Out =
+        let held = λ (k: Body): Out =
+            let (m1, m3, acc) = k (st#acc ← acc0);
+            (flush (st#ax, st#blk, m1, acc), m3, acc);
+        ((held, λ (k: Body): Out = k st)#(simt_binds @(N, Rn) sub)) k;
+
+    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        let d  = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Split needs an axis below Rn");
+        let ts = refly.check (0 < ts, ts, "SchedTree: a Split needs a positive tile size");
+        let ok = match mode with
+            | Strided _ => ff | Chunked _ => ff | Grid _ => tt | Threads _ => tt | Piped _ => tt | Fixed _ => tt | Loop _ => tt | Peel _ => tt;
+        λ (st: State): Out =
+            let st   = refly.check (ok, st, "SchedTree: a Tensor Core tree binds no Strided or Chunked Split");
+            let a    = st#ax#d;
+            let c    = a#ext;
+            let caps = ‹e: Rn; core.select (core.icmp.e (e, d), ts, (st#ax#e)#ext)›;
+            let (g_in, w_in, _) = tc_shape @(N, Rn) (caps, sub);
+            let tile = λ (t: Nat): TcAxis = (core.nat.add (a#lo, core.nat.mul (t, ts)), ts);
+            let box  = λ (t: Nat): State = let a2 = tile t; (st#ax ← set (st#ax, d, a2))#blk ← set (st#blk, d, a2);
+            let grid = λ (_: []): Out = scope (sub, k, box (core.nat.rem (core.nat.div (group, g_in), simt_up (c, ts))));
+            let threads = λ (_: []): Out =
+                let st = refly.check (core.nat.rem (c, ts) == 0, st, "SchedTree: a Tensor Core Threads Split must cut its loop evenly");
+                scope (sub, k, st#ax ← set (st#ax, d, tile (core.nat.rem (core.nat.div (warp, w_in), core.nat.div (c, ts)))));
+            // The last tile is whole as well: its `Stage`s fill zeros past the extent, which add nothing.
+            let serial = λ (_: []): Out =
+                simt_k_loop @Acc (simt_up (c, ts)) (st#gm, st#sm, st#acc) (λ (t: Nat, m1: GlobalM, m3: SharedM, acc: Acc): Out =
+                    k (mems (box t, m1, m3, acc)));
+            let piped = λ (_: []): Out =
+                fun fill ((m1: GlobalM, m3: SharedM), t: Nat, _: Nat, s: Nat)@tt: KMem =
+                    let (m1, m3, _) = k (((mems (box t, m1, m3, st#acc))#phase ← 1)#slot ← s);
+                    return (m1, m3);
+                fun step ((m1: GlobalM, m3: SharedM), acc: Acc, t: Nat, s: Nat)@tt: [KMem, Acc] =
+                    let (m1, m3, acc) = k (((mems (box t, m1, m3, acc))#phase ← 2)#slot ← s);
+                    return ((m1, m3), acc);
+                let ((m1, m3), acc) = ring_fold @(Acc, Nat, stages)
+                    (async_ring @stages (core.nat.sub (stages, 2), ff), core.bitcast I64 (simt_up (c, ts)),
+                     λ (b: Nat): Nat = core.nat.add (b, core.nat.sub (stages, 1)), 0, ff, tt, ff)
+                    ((st#gm, st#sm), st#acc, ‹s: stages; core.idx2nat s›) (fill, step);
+                (m1, m3, acc);
+            let run = match mode with
+                | Grid _ => grid | Threads _ => threads | Piped _ => piped
+                | Fixed _ => serial | Loop _ => serial | Peel _ => serial | Strided _ => threads | Chunked _ => threads;
+            run ();
+
+    let exec_alloc = λ (slot: Idx N, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        λ (st: State): Out =
+            let v     = st#views#slot;
+            let (bx, piped) = tc_box @(N, Rn) slot (exts (st#blk), ff, sub);
+            let rows  = bx#(core.idx 0 Rn (v#outer));
+            let cols  = refly.check (core.nat.rem (bx#(core.idx 0 Rn (v#inner)), 8) == 0, bx#(core.idx 0 Rn (v#inner)),
+                "SchedTree: a Tensor Core Stage moves whole 16-byte chunks along its slot's inner loop");
+            let c8    = core.nat.div (cols, 8);
+            let depth = core.select (piped, stages, 1);
+            simt_with_shared_ring @(«rows; «c8; «8; T»»», Out) depth (st#sm) (λ (m3: SharedM, ring: «depth; SharedPtr «rows; «c8; «8; T»»»»): Out =
+                let v2 = (rows, c8, depth, ring, 0, v#outer, v#inner) inj TcView T;
+                let vs = st#views;
+                k ((st#views ← (vs#slot ← v2))#sm ← m3));
+
+    let exec_stage = λ (slot: Idx N, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        λ (st: State): Out =
+            let v  = st#views#slot;
+            let o  = core.idx 0 Rn (v#outer);
+            let i  = core.idx 0 Rn (v#inner);
+            let bo = st#blk#o;
+            let bi = st#blk#i;
+            let v  = refly.check (core.select (0 < v#depth, core.select (bo#ext == v#rows, bi#ext == core.nat.mul (v#cols8, 8), ff), ff), v,
+                "SchedTree: a Tensor Core Stage needs an Alloc above it that holds its box");
+            let trips = refly.check (core.nat.rem (core.nat.mul (v#rows, v#cols8), NT) == 0, core.nat.div (core.nat.mul (v#rows, v#cols8), NT), "SchedTree: the warps must share a Tensor Core Stage's chunks evenly");
+            let r_div = core.nat.rem (Sr#o, v#rows) == 0;
+            let c_div = core.nat.rem (Sr#i, core.nat.mul (v#cols8, 8)) == 0;
+            let copy  = λ (s: Nat, m: KMem): KMem =
+                let w = view (v, s);
+                simt_unroll @KMem trips m (λ (q: Idx trips, (m1: GlobalM, m3: SharedM)): KMem =
+                    let x  = core.nat.add (item, core.nat.mul (core.idx2nat q, NT));
+                    let r  = core.nat.div (x, v#cols8);
+                    let c8 = core.nat.rem (x, v#cols8);
+                    let gr = core.nat.add (bo#lo, r);
+                    let gc = core.nat.add (bi#lo, core.nat.mul (c8, 8));
+                    let ok = core.bit2.and 2 (core.select (r_div, tt, core.ncmp.l (gr, Sr#o)), core.select (c_div, tt, core.ncmp.l (gc, Sr#i)));
+                    let sp = chunk (w, r, c8);
+                    simt_if_else @KMem (ok, (m1, m3),
+                        λ ((m1: GlobalM, m3: SharedM)): KMem =
+                            let at = ‹e: Rn; core.select (core.icmp.e (e, o), gr, core.select (core.icmp.e (e, i), gc, (st#blk#e)#lo))›;
+                            let (m1, g) = (ptrs#slot) (m1, at);
+                            cp_async_cg_16 @(«8; T», T) (m1, m3, sp, g),
+                        λ ((m1: GlobalM, m3: SharedM)): KMem = (m1, cp_async_zero_16 @«8; T» (m3, sp))));
+            let vs   = st#views;
+            let into = λ (s: Nat, m1: GlobalM, m3: SharedM): Out = k (mems (st#views ← (vs#slot ← view (v, s)), m1, m3, st#acc));
+            let filling = λ (_: []): Out =
+                let (m1, m3) = copy (st#slot, (st#gm, st#sm));
+                into (st#slot, m1, m3);
+            let reading = λ (_: []): Out = into (st#slot, st#gm, st#sm);
+            // A tile that fills and computes in turn waits for its copies, and its reads end before the next tile's copies start.
+            let direct = λ (_: []): Out =
+                let (m1, m3) = copy (0, (st#gm, st#sm));
+                let (m1, m3) = sync_work_items (cp_async_wait_group 0 (cp_async_commit (m1, m3)));
+                let (m1, m3, acc) = into (0, m1, m3);
+                let (m1, m3) = sync_work_items (m1, m3);
+                (m1, m3, acc);
+            ((direct, filling, reading)#(core.idx 0 3 (st#phase))) ();
+
+    lam eval (node: tensor.SchedTree (N, Rn))@(core.pe.is_closed node): Body =
+        match node with
+            | Leaf _   => exec_leaf
+            | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
+            | Reduce n => refly.check (n#w == 0, exec_leaf, "SchedTree: a Tensor Core tree has no Reduce")
+            // A Tensor Core tree reads through `Stage`s, so a `Pack` leaves its slot as it is.
+            | Pack n   => eval (n#body)
+            | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
+            | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
+            | Switch n => refly.check (n#c == 0, eval (n#big), "SchedTree: a Tensor Core tree has no Switch");
+
+    let outer = ‹i: N; vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
+        core.select (core.select ((deps#i)#e, core.select (core.idx2nat e != inner#i, core.nat.sub (Ro, 2) < core.idx2nat e + 1, ff), ff), core.idx2nat e, acc)) (‹e: Rn; e›, inner#i)›;
+    let whole = ‹e: Rn; (0, Sr#e)›;
+    let none  = ‹i: N; (0, 0, 0, ⊥:«0; SharedPtr «0; «0; «8; T»»»», 0, outer#i, inner#i) inj TcView T›;
+    let st0   = refly.check (core.select (N == 2, Rn == Ro + 1, ff), (whole, whole, none, m1, m3, acc0, 0, 0),
+        "gpu.tc_run: a Tensor Core tree multiplies two slots over one reduction loop");
+    let (m1, m3, _) = scope (sched, eval sched, st0);
+    (m1, m3);
+
+/// The Tensor Core tree of a contraction over the loops `(batch…, m, n | k)`: `BM × BN` work-group tiles of `WY × WX` warp tiles, and `BK`-deep steps
+/// that stage both slots in shared memory, through a ring if `piped`.
+anx lam tc_gemm_tree (Rn: Nat) (BM BN BK WY WX: Nat, piped: Bool): tensor.SchedTree (2, Rn) =
+    let T  = tensor.SchedTree (2, Rn);
+    let m  = core.nat.sub (Rn, 3);
+    let n  = core.nat.sub (Rn, 2);
+    let k  = core.nat.sub (Rn, 1);
+    let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(2, Rn) (d, ts, mode, b);
+    let t  = sp (k, BK, (tensor.SplitMode#Fixed, tensor.SplitMode#Piped)#piped, tensor.sched_stage @(2, Rn) (0₂, tensor.sched_stage @(2, Rn) (1₂, tensor.sched_leaf @(2, Rn) Rn)));
+    let t  = sp (m, core.nat.div (BM, WY), tensor.SplitMode#Threads, sp (n, core.nat.div (BN, WX), tensor.SplitMode#Threads, t));
+    let t  = tensor.sched_alloc @(2, Rn) (0₂, tensor.sched_alloc @(2, Rn) (1₂, t));
+    let t  = sp (m, BM, tensor.SplitMode#Grid, sp (n, BN, tensor.SplitMode#Grid, t));
+    vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (core.idx2nat d, 1, tensor.SplitMode#Grid, t))#(core.idx2nat d < m)) (‹d: Rn; d›, t);
