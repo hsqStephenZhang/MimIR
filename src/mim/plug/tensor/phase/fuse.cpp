@@ -1,10 +1,13 @@
 #include "mim/plug/tensor/phase/fuse.h"
 
+#include <cmath>
+
 #include <optional>
 
 #include <fe/bitset.h>
 
 #include <mim/def.h>
+#include <mim/driver.h>
 #include <mim/lam.h>
 #include <mim/tuple.h>
 
@@ -157,6 +160,38 @@ static std::optional<PureRead> read_through(World& w, const Def* value, const De
     return {};
 }
 
+/// Is @p T `math.F16` or `math.BF16`, the inputs the GPU's Tensor Core kernels take?
+static bool half_float(const Def* T) {
+    if (auto app = T->isa<App>(); app && app->callee()->isa<Axm>() && app->callee()->sym() == "math.F") {
+        auto [p, e] = app->arg()->projs<2>([](const Def* op) { return Lit::isa(op); });
+        return p && e && ((*p == 10 && *e == 5) || (*p == 7 && *e == 8));
+    }
+    return false;
+}
+
+/// On a GPU, a pointwise producer of a half-float contraction's first input `(i, k)` is mapped tile by tile inside the
+/// Tensor Core kernel (`gpu.tc_wgmma_kernel`'s prologue), so it is fused although the product reads it `N` times.
+/// `-X gpu:prologue=2` always fuses; the default `1` fuses only where the producer's own pass would cost more than the
+/// kernel's per-tile map, both fitted on an H200 (3.6 µs per million elements, 0.15 µs per K step and wave of 128×128
+/// tiles at 2 per SM).
+static bool gpu_prologue(World& w, const btensor::MapRedPost& mr, u64 nis, u64 k, const btensor::MapRedPost& im) {
+    auto mode = w.driver().arg_nat("gpu", "prologue").value_or(1);
+    if (!w.driver().is_loaded("gpu") || mode == 0 || nis != 2 || k != 0) return false;
+    if (Lit::isa<u64>(mr.Ro) != 2 || Lit::isa<u64>(mr.Rn) != 3 || Lit::isa<u64>(im.nis) != 1) return false;
+    if (!is_identity_map(im.maps) || !half_float(mr.Tis->proj(2, 0)) || im.To != im.Tis) return false;
+    auto domain     = w.arr(mr.Rn, w.annex<affine::Index>());
+    auto probe      = w.mut_lam(domain, domain);
+    auto [i, _, kk] = probe->var()->projs<3>();
+    if (w.app(mr.maps->proj(2, 0), probe->var()) != w.tuple({i, kk})) return false;
+    if (mode == 2) return true;
+    auto [M, N, K] = mr.Sr->projs<3>([](const Def* d) { return Lit::isa<u64>(d); });
+    if (!M || !N || !K) return false;
+    double tiles = double((*M + 127) / 128 * ((*N + 127) / 128));
+    double waves = std::ceil(tiles / 264.0);
+    double steps = double((*K + 63) / 64);
+    return double(*M) * double(*K) * 3.6e-6 > waves * steps * 0.15;
+}
+
 // Fuses an outer `tensor.map_reduce` with any number of its inputs — and, recursively, any
 // fusible inputs of those inputs — whenever each such input is itself a `tensor.map_reduce`
 // without reduction loops (`Rr = 0`) that writes its full loop domain through the identity output
@@ -242,7 +277,7 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
         // for every iteration of each loop its access map ignores — e.g. a matrix product reads
         // its first input at `(i, k)`, so a fused producer would be recomputed for every `j`.
         // In that case keep the producer materialized instead.
-        if (!reads_injectively(mr.maps->proj(nis_nat, k))) continue;
+        if (!reads_injectively(mr.maps->proj(nis_nat, k)) && !gpu_prologue(w, mr, nis_nat, k, im)) continue;
 
         infos[k] = InnerInfo{.comb = im.comb,
                              .init = im.init,

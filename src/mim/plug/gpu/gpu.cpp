@@ -75,7 +75,11 @@ static constexpr PluginArg known_args[] = {
     {"pe-simt=<n>", "Lower static GPU contractions through the compositional SIMT PE combinators (`1` on by default, `0` to fall back to the 1-thread-per-output kernel)."},
     {"bm=<n>", "Override GPU block row tile BM (`0` uses automatic selection)."},
     {"split-k=<n>", "Split the K tiles of a 4-wide SIMT contraction without epilogue across `n` work-groups that add into the output (default: as many as fill the SMs)."},
-    {"sms=<n>", "Streaming multiprocessors of the target GPU, which the automatic tile selection fills in whole waves (default `132`, an H200)."},
+    {"sms=<n>", "Streaming multiprocessors of the target GPU, which the automatic SIMT tile selection fills in whole waves and a persistent kernel spreads its work-groups over (default `132`, an H200)."},
+    {"maxnreg=<n>", "Cap the registers per work-item of the Hopper wgmma kernel (default: only a warp-specialized 128×256 tile, at what its warps fit)."},
+    {"persistent=<n>", "Run the warp-specialized Hopper wgmma kernel persistently, one work-group per SM over its tiles (`1`; default `0`)."},
+    {"swizzle=<n>", "Number the Hopper wgmma kernel's tiles down columns of `n` tile rows (default `8`, or what one round of a persistent kernel fills)."},
+    {"ws=<n>", "Give the Hopper wgmma kernel a producer warp that issues the TMA copies (`1`; default `0`)."},
     {"bn=<n>", "Override GPU block column tile BN (`0` uses automatic selection)."},
     {"bk=<n>", "Override GPU shared-memory reduction tile BK (`0` uses automatic selection)."},
     {"tm=<n>", "Override GPU thread register row tile TM (`0` uses automatic selection)."},
@@ -83,6 +87,10 @@ static constexpr PluginArg known_args[] = {
     {"pad=<n>", "Shared-memory row padding elements for bank-conflict avoidance (default `1`)."},
     {"vec4=<n>", "Enable 128-bit vectorized loads/stores and transposed shared A tile (`1` on by default, `0` off)."},
     {"dbuf=<n>", "Enable register-prefetch shared-memory double buffering on vectorized contractions (`1` on by default, `0` off)."},
+    {"pe-tc=<n>", "Lower static F16/BF16 GPU contractions through Tensor Core mma.sync + cp.async PE combinators (`1` on by default, `0` off)."},
+    {"tc-stages=<n>", "Override Tensor Core cp.async pipeline stages (`0` uses automatic selection)."},
+    {"pe-wgmma=<n>", "Lower large static F16/BF16 GPU contractions through Hopper TMA + mbarrier + wgmma PE combinators (`1` on by default, `0` off)."},
+    {"wgmma-stages=<n>", "Override Hopper TMA + wgmma pipeline stages (`0` uses automatic selection)."},
     {"reduce-nt=<n>", "Override GPU parallel reduction block thread count (multiple of 32 in 32..1024; `0` uses automatic selection)."},
 };
 // clang-format on
