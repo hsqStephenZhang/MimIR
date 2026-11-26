@@ -1795,10 +1795,18 @@ Lam* build_tree_kernel(World& w,
     return kernel;
 }
 
-/// Builds a Tensor Core kernel that runs the tree of @p plan through `gpu.tc_run`: each input is pointed at by loop
-/// coordinates, and two output cells are written at a time through the epilogue.
+/// The tiling of a Tensor Core tree: `kind` 0 is `mma.sync` from `cp.async` copies, 1 `wgmma` from TMA copies.
+struct TcTree {
+    nat_t kind, BM, BN, BK, WY, WX, Stages, N, swizzle;
+    bool is_bf16;
+};
+
+/// Builds a Tensor Core kernel that runs the tree of @p t through `gpu.tc_run` over the kernel arguments @p in_tys: each
+/// input is pointed at by loop coordinates, or copied through the TMA map it gets, and two output cells are written at
+/// a time through the epilogue.
 Lam* build_tc_tree_kernel(World& w,
-                          const TcPlan& plan,
+                          const TcTree& t,
+                          Defs in_tys,
                           const Def* Ro,
                           const Def* Sr,
                           const Def* So,
@@ -1825,7 +1833,7 @@ Lam* build_tc_tree_kernel(World& w,
 
     DefVec arg_tys(nis + nps + 1);
     for (size_t i = 0; i != nis; ++i)
-        arg_tys[i] = ins.dptrs[i]->type();
+        arg_tys[i] = in_tys[i];
     for (size_t j = 0; j != nps; ++j)
         arg_tys[nis + j] = post_ins.dptrs[j]->type();
     arg_tys[nis + nps] = out_dptr->type();
@@ -1833,7 +1841,7 @@ Lam* build_tc_tree_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("mapReduceTcTreeKernel");
+              ->set(t.kind ? "mapReduceWgmmaTreeKernel" : "mapReduceTcTreeKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
     auto arg = [&](size_t i) { return k_args->proj(nis + nps + 1, i); };
 
@@ -1842,17 +1850,25 @@ Lam* build_tc_tree_kernel(World& w,
     auto coords_ty = w.arr(n, nat_ty);
     auto gptr_ty   = w.app(w.annex<gpu::GlobalPtr>(), Ta);
 
-    DefVec ptrs(nis), deps(nis), inner(nis);
+    auto ptr_ty = w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}));
+    auto map_ty = w.app(w.annex<gpu::GlobalPtr>(), w.arr(16, i64_ty));
+    DefVec ptrs(nis), maps(nis), deps(nis), inner(nis);
     auto domain = w.arr(n, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
     auto vars   = probe->var()->projs(rn);
     for (size_t i = 0; i != nis; ++i) {
-        auto lam     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrAt");
-        auto [m, x]  = lam->vars<2>();
-        auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x->proj(rn, d)); }));
-        auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], iters, m)->projs<2>();
-        lam->set(true, w.tuple({mm, mem::op_lea_tuple(arg(i), *Shape(c).fold(ins.ss[i]))}));
-        ptrs[i] = lam;
+        if (t.kind == 0) {
+            auto lam     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrAt");
+            auto [m, x]  = lam->vars<2>();
+            auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x->proj(rn, d)); }));
+            auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], iters, m)->projs<2>();
+            lam->set(true, w.tuple({mm, mem::op_lea_tuple(arg(i), *Shape(c).fold(ins.ss[i]))}));
+            ptrs[i] = lam;
+            maps[i] = w.bot(map_ty);
+        } else {
+            ptrs[i] = w.bot(ptr_ty);
+            maps[i] = arg(i);
+        }
 
         auto base = w.app(ins.maps[i], probe->var());
         deps[i]   = w.tuple(DefVec(rn, [&](size_t d) {
@@ -1894,11 +1910,11 @@ Lam* build_tc_tree_kernel(World& w,
         auto od = w2o->proj(ro, d);
         return d == ro - 1 ? w.call(core::nat::add, Defs{od, w.lit_nat_1()}) : od;
     }));
-    if (nps == 0 && is_identity_post(global_post, nps) && plan.N % 2 == 0) {
+    if (nps == 0 && is_identity_post(global_post, nps) && t.N % 2 == 0) {
         auto c2 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w2o->proj(ro, d)); }));
         write2->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}),
                                 {w2m, mem::op_lea_tuple(arg(nis + nps), *Shape(c2).fold(So)), w2v}));
-    } else if (plan.N % 2 == 0) {
+    } else if (t.N % 2 == 0) {
         write2->set(true, w.app(write, Defs{w.app(write, Defs{w2m, w2o, w2v->proj(2, 0)}), c1, w2v->proj(2, 1)}));
     } else {
         auto cm   = w.app(write, Defs{w2m, w2o, w2v->proj(2, 0)});
@@ -1906,21 +1922,22 @@ Lam* build_tc_tree_kernel(World& w,
         more->set(true, w.app(write, Defs{more->var(), c1, w2v->proj(2, 1)}));
         auto skip = w.mut_lam(global_ty, global_ty)->set("write2Skip");
         skip->set(true, skip->var());
-        auto ok = w.call(core::ncmp::l, Defs{c1->proj(ro, ro - 1), w.lit_nat(plan.N)});
+        auto ok = w.call(core::ncmp::l, Defs{c1->proj(ro, ro - 1), w.lit_nat(t.N)});
         write2->set(true, w.app(w.extract(w.tuple({skip, more}), ok), cm));
     }
 
-    auto tree = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n), {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
-                                                               w.lit_nat(plan.WY), w.lit_nat(plan.WX), w.lit_tt()});
-    auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
-    auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
-    const Def* mma = plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
+    auto tree = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n), {w.lit_nat(t.BM), w.lit_nat(t.BN), w.lit_nat(t.BK),
+                                                               w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_tt()});
+    auto group_nat   = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
+    auto item_nat    = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
+    const Def* mma   = t.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
+    const Def* wgmma = t.is_bf16 ? w.annex<gpu::wgmma_bf16>() : w.annex<gpu::wgmma_f16>();
 
     const Def* run = w.annex<gpu::tc_run>();
     run            = w.app(run, {w.lit_nat(nis), Ta, Ro, n});
-    run            = w.app(run, {Sr, w.lit_nat(plan.Stages), w.lit_nat(8)});
-    run            = w.app(run, mma);
-    run            = w.app(run, {w.tuple(ptrs), w.tuple(deps), w.tuple(inner), write2});
+    run            = w.app(run, {Sr, w.lit_nat(t.kind), w.lit_nat(t.Stages), w.lit_nat(t.swizzle)});
+    run            = w.app(run, {mma, wgmma});
+    run            = w.app(run, {w.tuple(ptrs), w.tuple(maps), w.tuple(deps), w.tuple(inner), write2});
     run            = w.app(run, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -1994,9 +2011,11 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto post_map = Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps};
     auto rn       = ro + rr;
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
-        log().i("tile the {} contraction over {} on GPU with gpu.tc_wgmma_kernel (BM={}, BN={}, BK=64, Stages={}, "
-                "b_k_major={}{}{}{})",
-                wg_plan->is_bf16 ? "bf16" : "f16", Sr, wg_plan->BM, wg_plan->BN, wg_plan->Stages,
+        // A tree runs one tile per work-group with every warpgroup computing.
+        bool wg_tree = tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas;
+        log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK=64, Stages={}, b_k_major={}{}{}{})",
+                wg_plan->is_bf16 ? "bf16" : "f16", Sr, wg_tree ? "tc_run" : "tc_wgmma_kernel", wg_plan->BM, wg_plan->BN,
+                wg_plan->Stages,
                 wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "",
                 wg_plan->ws ? ", warp-specialized" : "",
                 wg_plan->ctas ? std::format(", persistent over {} CTAs", wg_plan->ctas) : std::string());
@@ -2018,17 +2037,26 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         kernel_in_args = {map_a, map_b};
         free_dptrs.push_back(map_a);
         free_dptrs.push_back(map_b);
-        grid   = wg_plan->grid();
-        kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To,
-                                    Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps}, global_post,
-                                    out_dptr, grid);
+        grid = wg_plan->grid();
+        if (wg_tree) {
+            auto tt = TcTree{1, wg_plan->BM, wg_plan->BN, 64, wg_plan->BM / 64, 1, wg_plan->Stages, wg_plan->N,
+                             wg_plan->group, wg_plan->is_bf16};
+            kernel = build_tc_tree_kernel(w, tt, Defs{map_a->type(), map_b->type()}, mr.Ro, Sr, mr.So, in_map, mr.Tis,
+                                          mr.To, post_map, global_post, out_dptr, grid);
+        } else {
+            kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
+                                        global_post, out_dptr, grid);
+        }
     } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
         log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
                 "b_k_major={})",
                 tc_plan->is_bf16 ? "bf16" : "f16", Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX,
                 tc_plan->Stages, tc_plan->b_k_major ? 1 : 0);
         grid   = tc_plan->grid();
-        kernel = tree ? build_tc_tree_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
+        auto tt = TcTree{0,       tc_plan->BM, tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages,
+                         tc_plan->N, 8, tc_plan->is_bf16};
+        DefVec in_tys(inputs.dptrs.size(), [&](size_t i) { return inputs.dptrs[i]->type(); });
+        kernel = tree ? build_tc_tree_kernel(w, tt, in_tys, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
                                              out_dptr, grid)
                       : build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
                                         out_dptr, grid);

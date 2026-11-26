@@ -1,4 +1,4 @@
-// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3 %t4.ll %t4_dev.ll %t4
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3 %t4.ll %t4_dev.ll %t4 %t5.ll %t5_dev.ll %t5 %t6.ll %t6_dev.ll %t6
 // RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
@@ -12,6 +12,12 @@
 // RUN: %mim -VVV -p opt -p gpu -X gpu:persistent=1 -X gpu:sms=1 %s -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll 2>&1 | %FileCheck %s --check-prefix=PERSIST
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t4.ll -lcuda -o %t4 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t4 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t5.ll -X nvptx:o-dev=%t5_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t5.ll -lcuda -o %t5 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t5 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=128 -X gpu:bn=128 %s -p nvptx -X nvptx:o=%t6.ll -X nvptx:o-dev=%t6_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE2
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t6.ll -lcuda -o %t6 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t6 %}
 
 // CHECK-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
 // CHECK-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
@@ -36,6 +42,11 @@
 
 // WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.tc_wgmma_kernel (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
+
+// A tree runs each tile on one work-group of computing warpgroups; a prologue on A stays with gpu.tc_wgmma_kernel.
+// TREE-COUNT-5: on GPU with gpu.tc_run (BM=64, BN=128, BK=64
+// TREE: gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A)
+// TREE2-COUNT-5: on GPU with gpu.tc_run (BM=128, BN=128, BK=64
 
 // DEV-DAG: define ptx_kernel void @mapReduceWgmmaKernel
 // DEV-DAG: external addrspace(3) global [0 x i8], align 1024
