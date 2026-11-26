@@ -359,10 +359,11 @@ private:
 
 } // namespace
 
-const Def* pe_cpu_plan(const App* callee, PeCpu* plan) {
-    auto& w = callee->world();
-    // `run_levels` tiles for a CPU; a GPU pipeline launches the contraction as a kernel instead.
-    if (!w.driver().arg_nat("tensor", "pe-cpu").value_or(1) || w.driver().is_loaded("gpu")) return w.lit_ff();
+namespace {
+
+/// The structural facts of a contraction that both the CPU and the GPU tilings need.
+const Def* contraction_plan(const App* callee, PeCpu* plan) {
+    auto& w    = callee->world();
     auto mr    = btensor::MapRedPost::of(callee);
     auto ranks = mr.ranks();
     if (!ranks) return nullptr;
@@ -426,6 +427,15 @@ const Def* pe_cpu_plan(const App* callee, PeCpu* plan) {
         = w.app(w.app(w.annex<tensor::aff_unit>(), {mr.Rn, mr.Ris->proj(2, b)}), {affs[b], w.lit_idx(rn, ro - 1)});
     if (plan) *plan = {*bytes, a, dep, unit_b, w.tuple(affs)};
     return w.lit_tt();
+}
+
+} // namespace
+
+const Def* pe_cpu_plan(const App* callee, PeCpu* plan) {
+    auto& w = callee->world();
+    // `run_levels` tiles for a CPU; a GPU pipeline launches the contraction as a kernel instead.
+    if (w.driver().is_loaded("gpu") || !w.driver().arg_nat("tensor", "pe-cpu").value_or(1)) return w.lit_ff();
+    return contraction_plan(callee, plan);
 }
 
 namespace {
@@ -560,8 +570,14 @@ bool pe_generic_plan(const App* callee, PeGeneric* plan) {
 }
 
 const Def* normalize_pe_cpu_candidate(const Def*, const Def*, const Def* producer) {
-    if (auto app = Axm::isa<tensor::map_reduce_post>(producer)) return pe_cpu_plan(app->callee()->as<App>());
-    return nullptr;
+    auto app = Axm::isa<tensor::map_reduce_post>(producer);
+    if (!app) return nullptr;
+    auto& w     = producer->world();
+    auto callee = app->callee()->as<App>();
+    // A GPU pipeline keeps the canonical contraction for `gpu.simt_tiled_kernel` instead.
+    if (w.driver().is_loaded("gpu"))
+        return w.driver().arg_nat("gpu", "pe-simt").value_or(1) ? contraction_plan(callee, nullptr) : w.lit_ff();
+    return pe_cpu_plan(callee);
 }
 
 const Def* normalize_cpu_knobs(const Def*, const Def* c, const Def*) {
