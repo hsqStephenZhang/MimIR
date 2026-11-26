@@ -972,7 +972,8 @@ Lam* build_tree_kernel(World& w,
                        const Mapped& post_ins,
                        Lam* global_post,
                        const Def* out_dptr,
-                       bool accum_ok) {
+                       bool accum_ok,
+                       nat_t vw) {
     auto nis       = ins.n();
     auto nps       = post_ins.n();
     auto ro        = *Lit::isa<nat_t>(Ro);
@@ -1002,7 +1003,8 @@ Lam* build_tree_kernel(World& w,
         = [&](const Def* size, const Def* x) { return w.call(core::conv::u, size, w.call<core::bitcast>(i64_ty, x)); };
     auto coords_ty = w.arr(n, nat_ty);
 
-    DefVec reads(nis), deps(nis), inner(nis);
+    auto global_as = w.annex<gpu::addr_space_global>();
+    DefVec reads(nis), reads4(nis), v4(nis), deps(nis), inner(nis);
     auto domain = w.arr(n, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
     auto vars   = probe->var()->projs(rn);
@@ -1025,7 +1027,43 @@ Lam* build_tree_kernel(World& w,
         auto r    = *Lit::isa<nat_t>(ins.rs[i]);
         auto last = r == 0 ? nullptr : base->proj(r, r - 1);
         auto it   = std::ranges::find(vars, last);
-        inner[i]  = w.lit_nat(it == vars.end() ? rn - 1 : nat_t(it - vars.begin()));
+        auto inn  = it == vars.end() ? rn - 1 : nat_t(it - vars.begin());
+        inner[i]  = w.lit_nat(inn);
+
+        // 4 elements along `inner` are one aligned access if that loop is the input's last coordinate alone and the
+        // rows hold whole runs of 4.
+        bool contig = vw == 4 && it != vars.end() && Lit::isa<nat_t>(ins.ss[i]->proj(r, r - 1)).value_or(1) % 4 == 0;
+        if (contig) {
+            auto sub = vars;
+            sub[inn] = w.call<affine::lit>(w.lit_nat_0());
+            auto m0  = w.app(ins.maps[i], w.tuple(sub));
+            for (nat_t d = 0; d + 1 < r; ++d)
+                contig &= Check::test_alpha(base->proj(r, d), m0->proj(r, d));
+        }
+        auto arr4     = w.arr(4, Ti);
+        auto lam4     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))->set("read4At");
+        auto [m4, x4] = lam4->vars<2>();
+        if (contig) {
+            auto it4       = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x4->proj(rn, d)); }));
+            auto [mm4, c4] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], it4, m4)->projs<2>();
+            lam4->set(true, w.app(w.app(w.annex<gpu::vload4>(), {Ti, global_as}),
+                                  {mm4, mem::op_lea_tuple(arg(i), *Shape(c4).fold(ins.ss[i]))}));
+        } else {
+            const Def* cm = m4;
+            DefVec vals(4);
+            for (nat_t l = 0; l != 4; ++l) {
+                auto xl        = w.tuple(DefVec(rn, [&](size_t d) {
+                    auto xd = x4->proj(rn, d);
+                    return d == inn && l != 0 ? w.call(core::nat::add, Defs{xd, w.lit_nat(l)}) : xd;
+                }));
+                auto [nm, val] = w.app(lam, Defs{cm, xl})->projs<2>();
+                cm             = nm;
+                vals[l]        = val;
+            }
+            lam4->set(true, w.tuple({cm, w.tuple(vals)}));
+        }
+        reads4[i] = lam4;
+        v4[i]     = w.lit_bool(contig);
     }
 
     auto out_ty       = w.arr(Ro, nat_ty);
@@ -1049,11 +1087,32 @@ Lam* build_tree_kernel(World& w,
     write->set(true,
                w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(arg(nis + nps), *Shape(wcoords).fold(So)), elem}));
 
+    // Without an epilogue, 4 cells along the last output loop are one aligned store; `w4ok` keeps a run within a row.
+    auto So_last         = Lit::isa<nat_t>(So->proj(ro, ro - 1)).value_or(1);
+    bool w4ok            = vw == 4 && So_last % 4 == 0;
+    auto arr4o           = w.arr(4, To);
+    auto write4          = w.mut_lam(Defs{global_ty, out_ty, arr4o}, global_ty)->set("write4At");
+    auto [w4m, w4o, w4v] = write4->vars<3>();
+    if (nps == 0 && is_identity_post(global_post, nps)) {
+        auto c4 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w4o->proj(ro, d)); }));
+        write4->set(true, w.app(w.app(w.annex<gpu::vstore4>(), {To, global_as}),
+                                {w4m, mem::op_lea_tuple(arg(nis + nps), *Shape(c4).fold(So)), w4v}));
+    } else {
+        const Def* cm = w4m;
+        for (nat_t l = 0; l != 4; ++l) {
+            auto ol = w.tuple(DefVec(ro, [&](size_t d) {
+                auto od = w4o->proj(ro, d);
+                return d == ro - 1 && l != 0 ? w.call(core::nat::add, Defs{od, w.lit_nat(l)}) : od;
+            }));
+            cm      = w.app(write, Defs{cm, ol, w4v->proj(4, l)});
+        }
+        write4->set(true, cm);
+    }
+
     // Partial sums add into the output atomically, which only a float sum without epilogue allows.
     auto accum        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("accumAt");
     auto [am, ao, av] = accum->vars<3>();
     auto acoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), ao->proj(ro, d)); }));
-    auto global_as    = w.annex<gpu::addr_space_global>();
     accum->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}),
                            {am, mem::op_lea_tuple(arg(nis + nps), *Shape(acoords).fold(So)), av}));
 
@@ -1063,10 +1122,11 @@ Lam* build_tree_kernel(World& w,
 
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat(nis), To, Ro, n, Tis});
-    run            = w.app(run, {Sr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1))});
+    run            = w.app(run, {Sr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw)});
     run            = w.app(run, {global_comb, init, merge});
-    run            = w.app(run, {w.tuple(reads), w.tuple(deps), w.tuple(inner), write, accum, w.lit_bool(accum_ok)});
-    run            = w.app(run, tree);
+    run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
+                      w.lit_bool(accum_ok), w.lit_bool(w4ok)});
+    run = w.app(run, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
     return kernel;
@@ -1149,13 +1209,13 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                             w.lit_nat(p.Split), w.lit_nat(p.K)});
             grid   = p.grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       nullptr, post_map, global_post, out_dptr, p.Split > 1);
+                                       nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1);
         } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb)) {
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       rplan->merge, post_map, global_post, out_dptr, false);
+                                       rplan->merge, post_map, global_post, out_dptr, false, 1);
         }
     }
     if (kernel) {

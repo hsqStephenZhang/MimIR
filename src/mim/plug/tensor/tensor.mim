@@ -1914,14 +1914,16 @@ lam levels_pack_one {T: *, Rn: Nat} (r: Nat) (s: «r; Nat»)
 /// How a `Split` runs the tail of its axis.
 /// `Fixed` needs a static extent and peels its tail statically; `Loop` counts the tiles at run time, so its body is unfolded once;
 /// `Peel` is `Fixed` on a static extent, and on a run-time one a loop over whole tiles followed by one edge tile, which may be empty.
-/// `Grid`, `Threads` and `Strided` bind the tiles to GPU work-groups, to work-items, and to work-items that each take every `n`-th element, for the GPU interpreter (`gpu.simt_run`).
+/// `Grid`, `Threads` and `Strided` bind the tiles to GPU work-groups, to work-items, and to work-items that each take every `n`-th element, for the GPU interpreter (`gpu.simt_run`);
+/// `Chunked` is `Strided` over runs of the interpreter's vector width.
 anx nom SplitMode =
     | Fixed:   []
     | Loop:    []
     | Peel:    []
     | Grid:    []
     | Threads: []
-    | Strided: [];
+    | Strided: []
+    | Chunked: [];
 
 anx nom SchedTree (N Rn: Nat) =
     | Leaf:   Nat
@@ -2058,7 +2060,7 @@ lam levels_need {N Rn: Nat} (want: Idx N, box: «Rn; Nat» → Nat, fills: Bool)
         | Split n  =>
             let caps = at (n#d, core.select (dyn#(core.idx 0 Rn (n#d)), n#ts, min (cap (n#d), n#ts)));
             // A `Loop` counts its tiles at run time, so they are run-time extents even of a static axis.
-            let dyn = (dyn, dyn_at (n#d))#(match n#mode with | Loop _ => tt | Fixed _ => ff | Peel _ => ff | Grid _ => ff | Threads _ => ff | Strided _ => ff);
+            let dyn = (dyn, dyn_at (n#d))#(match n#mode with | Loop _ => tt | Fixed _ => ff | Peel _ => ff | Grid _ => ff | Threads _ => ff | Strided _ => ff | Chunked _ => ff);
             levels_need @(N, Rn) (want, box, fills) (caps, dyn, n#body)
         | Reduce n => go (caps, n#body)
         | Pack n   =>
@@ -2267,7 +2269,8 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             | Peel _    => (ff, tt, tt)
             | Grid _    => (ff, ff, ff)
             | Threads _ => (ff, ff, ff)
-            | Strided _ => (ff, ff, ff);
+            | Strided _ => (ff, ff, ff)
+            | Chunked _ => (ff, ff, ff);
         let ax = refly.check (cpu, ax, "SchedTree: a CPU Split cannot bind its tiles to GPU work-groups or work-items");
         split_axis (rt_tail, peel, ax, ts, k);
 

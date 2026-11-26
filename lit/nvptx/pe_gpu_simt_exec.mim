@@ -34,7 +34,9 @@
 // TREE-NOT: gpu.simt_tiled_kernel
 // TREEDEV: internal addrspace(3) global
 // TREEDEV: define ptx_kernel void @mapReduceTreeKernel
+// TREEDEV: load <4 x float>, <4 x float> addrspace(1)*
 // TREEDEV: call void @llvm.nvvm.barrier0()
+// TREEDEV: load <4 x float>, <4 x float> addrspace(3)*
 
 // DEV: internal addrspace(3) global {{.*}} align 16
 // DEV: internal addrspace(3) global {{.*}} align 16
