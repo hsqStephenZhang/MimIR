@@ -13,6 +13,7 @@ plugin affine;
 plugin cps;
 plugin refly;
 plugin vec;
+plugin tensor;
 import compile;
 
 use core.ops.n;
@@ -898,3 +899,392 @@ anx lam simt_tiled_kernel_v4 {Ta Tb To: *}
     let comp: CompFn = λ (m1: GlobalM, m3: SharedM, sa: SaPtr, sb: SbPtr, acc: Regs): [GlobalM, SharedM, Regs] =
         simt_reg_mma_v4 @(Ta, Tb, To) (BK, BMpad, BNpad, TY, TX, TM, TN, BK) comb (m1, m3, sa, sb, ty, tx, acc);
     (run_single, run_dbuf)#use_db comp;
+
+///
+/// ## SIMT SchedTree Interpreter
+///
+/// `simt_run` runs a `tensor.SchedTree` as the body of a SIMT kernel.
+/// PE unfolds it, so only the loops, guards, and shared and register storage it asks for remain.
+/// - A `Split` that binds its tiles (`Grid`, `Threads`, `Strided`) picks the tile of the work-group or work-item; any other `Split` is a serial loop every work-item runs.
+/// - The innermost binding holds the work-item's results in registers, starting from `init`, and writes them out at its end.
+/// - `Alloc` reserves shared memory for a slot once; `Stage` fills it with the work-group's box of the slot cooperatively, and the next `Leaf` waits for the fill.
+/// - `Reduce d w` gives each of `w` work-items every `w`-th element of loop `d` and merges their results by `merge`.
+/// - `Leaf` runs the reduction loops of its tile: per step one fragment per slot of the elements the work-item's registers read, then `comb` per register.
+/// The first `Ro` loops are the output's coordinates; only they may be cut unevenly, and their elements past the extent are computed but neither read nor written.
+
+/// A loop of a GPU tile, the elements `lo + i·step` for `i < ext`.
+/// `exact` says that none of them lies past the loop's extent, `bound` that the tile is a work-item's rather than the work-group's.
+/// `rel` is `lo` less the work-group box's start, which `epoch` counts the moves of.
+let SimtAxis = [lo step ext: Nat, exact bound: Bool, rel epoch: Nat];
+
+/// A slot as the loops below a node see it.
+/// `inner` is the loop along which it is contiguous in global memory; `store` holds `sn` elements an `Alloc` above provides, if `sn` is not 0.
+/// A staged slot is read from `store`, where a `Stage` put the elements `blo + j·bstep` (`j < bext`) of the loops it reads.
+nom SimtView (Rn: Nat, T: *) = [
+    dep:    «Rn; Bool»,
+    inner:  Nat,
+    sn:     Nat,
+    store:  SharedPtr «sn; T»,
+    staged: Bool,
+    blo:    «Rn; Nat»,
+    bstep:  «Rn; Nat»,
+    bext:   «Rn; Nat»,
+    bepoch: «Rn; Nat»,
+];
+
+/// The strides of a box over the loops `dep` with extents `ext`, row-major in loop order, and its size; the last loop's rows are padded by `pad`.
+lam simt_box {Rn: Nat} (dep: «Rn; Bool», ext: «Rn; Nat», pad: Nat): [«Rn; Nat», Nat] =
+    let (str, total, _) = vec.fold.r @([«Rn; Nat», Nat, Bool], Idx Rn) @Rn
+        (λ (d: Idx Rn, (str: «Rn; Nat», total: Nat, seen: Bool)): [«Rn; Nat», Nat, Bool] =
+            ((str, total, seen),
+             ((str#d ← 1, core.nat.add (ext#d, pad), tt), (str#d ← total, core.nat.mul (total, ext#d), tt))#seen)#(dep#d))
+        (‹d: Rn; d›, (‹Rn; 0›, 1, ff));
+    (str, total);
+
+/// Digit `d` of `x` in the mixed radix of the extents `ext` of the loops `sel`, where `after d e` orders the less significant loops.
+lam simt_digit {Rn: Nat} (ext: «Rn; Nat», sel: «Rn; Bool», after: [Idx Rn, Idx Rn] → Bool) (x: Nat, d: Idx Rn): Nat =
+    let below = vec.fold.r @(Nat, Idx Rn) @Rn
+        (λ (e: Idx Rn, acc: Nat): Nat = core.select (core.select (sel#e, after (d, e), ff), core.nat.mul (acc, ext#e), acc))
+        (‹e: Rn; e›, 1);
+    core.nat.rem (core.nat.div (x, below), ext#d);
+
+lam simt_prod {Rn: Nat} (ext: «Rn; Nat», sel: «Rn; Bool»): Nat =
+    vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat = core.select (sel#e, core.nat.mul (acc, ext#e), acc)) (‹e: Rn; e›, 1);
+
+lam simt_up (a b: Nat): Nat = core.nat.div (core.nat.add (a, core.nat.sub (b, 1)), b);
+lam simt_min (a b: Nat): Nat = core.select (a < b, a, b);
+lam simt_max (a b: Nat): Nat = core.select (a < b, b, a);
+
+/// Whether `t` binds any tile to work-groups or work-items.
+lam simt_binds {N Rn: Nat} (t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): Bool =
+    let go = λ (b: tensor.SchedTree (N, Rn)): Bool = simt_binds @(N, Rn) b;
+    match t with
+        | Leaf _   => ff
+        | Split n  =>
+            let here = match n#mode with
+                | Fixed _ => ff | Loop _ => ff | Peel _ => ff | Grid _ => tt | Threads _ => tt | Strided _ => tt;
+            core.select (here, tt, go (n#body))
+        | Reduce _ => tt
+        | Pack n   => go (n#body)
+        | Stage n  => go (n#body)
+        | Alloc n  => go (n#body)
+        | Switch n => core.select (go (n#small), tt, go (n#big));
+
+/// The work-groups, work-items per group, and registers per work-item `t` uses over loops of extents `caps`.
+lam simt_shape {N Rn: Nat} (Ro: Nat) (caps: «Rn; Nat», t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): «3; Nat» =
+    let go  = λ (caps: «Rn; Nat», b: tensor.SchedTree (N, Rn)): «3; Nat» = simt_shape @(N, Rn) Ro (caps, b);
+    let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
+    let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
+    match t with
+        | Leaf _   => (1, 1, simt_prod @Rn (caps, ‹e: Rn; core.idx2nat e < Ro›))
+        | Split n  =>
+            let c = cap (n#d);
+            let bind = match n#mode with
+                | Fixed _ => ff | Loop _ => ff | Peel _ => ff | Grid _ => tt | Threads _ => tt | Strided _ => ff;
+            // A work-group's or work-item's tile is whole even past the extent, so every tile has the same shape.
+            let (g, i, r) = go (at (n#d, (simt_min (c, n#ts), n#ts)#bind), n#body);
+            let res = match n#mode with
+                | Fixed _   => (g, i, r)
+                | Loop _    => (g, i, r)
+                | Peel _    => (g, i, r)
+                | Grid _    => (core.nat.mul (g, simt_up (c, n#ts)), i, r)
+                | Threads _ => (g, core.nat.mul (i, simt_up (c, n#ts)), r)
+                | Strided _ => (g, core.nat.mul (i, core.nat.div (c, n#ts)), r);
+            res
+        | Reduce n =>
+            let (g, i, r) = go (at (n#d, simt_up (cap (n#d), n#w)), n#body);
+            (g, core.nat.mul (i, n#w), r)
+        | Pack n   => go (caps, n#body)
+        | Stage n  => go (caps, n#body)
+        | Alloc n  => go (caps, n#body)
+        | Switch n => (go (caps, n#big), go (at (n#d, cap (n#d)), n#small))#(cap (n#d) < n#c);
+
+/// The elements the outermost `Stage`s of `want` in `t` put in shared memory at most, for work-group tiles of extents `caps`.
+lam simt_need {N Rn: Nat} (want: Idx N, dep: «Rn; Bool», pad: Nat) (caps: «Rn; Nat», bound: «Rn; Bool», t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): Nat =
+    let go  = λ (caps: «Rn; Nat», bound: «Rn; Bool», b: tensor.SchedTree (N, Rn)): Nat = simt_need @(N, Rn) (want, dep, pad) (caps, bound, b);
+    let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
+    let bd  = λ (d: Nat): «Rn; Bool» = ‹e: Rn; core.select (core.idx2nat e == d, tt, bound#e)›;
+    let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
+    let own = λ (s: Idx N, other mine: Nat): Nat = (other, mine)#(core.icmp.e (s, want));
+    match t with
+        | Leaf _   => 0
+        | Split n  =>
+            let cut = at (n#d, simt_min (cap (n#d), n#ts));
+            let seq = (cut, caps)#(bound#(core.idx 0 Rn (n#d)));
+            let res = match n#mode with
+                | Fixed _   => go (seq, bound, n#body)
+                | Loop _    => go (seq, bound, n#body)
+                | Peel _    => go (seq, bound, n#body)
+                | Grid _    => go (at (n#d, n#ts), bound, n#body)
+                | Threads _ => go (caps, bd (n#d), n#body)
+                | Strided _ => go (caps, bd (n#d), n#body);
+            res
+        | Reduce n => go (caps, bd (n#d), n#body)
+        | Pack n   => go (caps, bound, n#body)
+        | Stage n  => own (n#slot, go (caps, bound, n#body), (simt_box @Rn (dep, caps, pad))#1₂)
+        | Alloc n  => own (n#slot, go (caps, bound, n#body), 0)
+        | Switch n => (go (caps, bound, n#big), go (caps, bound, n#small))#(cap (n#d) < n#c);
+
+/// Runs `sched` over the loops of extents `Sr` as the work-item `item` of the work-group `group` of a SIMT kernel.
+/// `reads#i` loads slot `i` at loop coordinates, `deps#i` are the loops it reads, `inner#i` the one it is contiguous along, and `write` stores an output cell.
+/// Shared boxes pad their last loop's rows by `pad` to spread the reads over the banks.
+anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
+    (Sr: «Rn; Nat», pad: Nat)
+    (comb: Fn [GlobalM, To, «i: N; Ts#i»] → [GlobalM, To], init: To, merge: Fn [GlobalM, To, To] → [GlobalM, To])
+    (reads: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, Ts#i]», deps: «N; «Rn; Bool»», inner: «N; Nat»,
+     write: [GlobalM, «Ro; Nat», To] → GlobalM)
+    (sched: tensor.SchedTree (N, Rn))
+    (m1: GlobalM, m3: SharedM, group item: Nat)
+    : [GlobalM, SharedM] =
+    let (G, NT, R) = simt_shape @(N, Rn) Ro (Sr, sched);
+    let Regs  = «R; To»;
+    let Views = «i: N; SimtView (Rn, Ts#i)»;
+    let Axes  = «Rn; SimtAxis»;
+    // `dirty` says that a `Stage` filled shared memory since the last barrier, `synced` that an enclosing `Stage` waits for the reads below it.
+    let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Regs, dirty synced: Bool];
+    let Out   = [GlobalM, SharedM, Regs];
+    let Body  = State → Out;
+    let out_d = ‹e: Rn; core.idx2nat e < Ro›;
+    let row   = λ (d e: Idx Rn): Bool = core.idx2nat d < core.idx2nat e;
+    let exts  = λ (ax: Axes): «Rn; Nat» = ‹e: Rn; (ax#e)#ext›;
+    let coord = λ (a: SimtAxis, i: Nat): Nat = core.nat.add (a#lo, core.nat.mul (i, a#step));
+
+    // The registers of the work-item's output tile, where the coordinates of every loop are in range.
+    let flush = λ (ax: Axes, m1: GlobalM, acc: Regs): GlobalM =
+        simt_unroll @GlobalM R m1 (λ (r: Idx R, m1: GlobalM): GlobalM =
+            let o  = ‹d: Ro; let e = core.idx 0 Rn (core.idx2nat d);
+                     coord (ax#e, simt_digit @Rn (exts ax, out_d, row) (core.idx2nat r, e))›;
+            let ok = vec.fold.r @(Bool, Idx Ro) @Ro (λ (d: Idx Ro, acc: Bool): Bool =
+                let e = core.idx 0 Rn (core.idx2nat d);
+                core.select ((ax#e)#exact, acc, core.select (o#d < Sr#e, acc, ff))) (‹d: Ro; d›, tt);
+            simt_when @GlobalM (ok, m1, λ (m1: GlobalM): GlobalM = write (m1, o, acc#r)));
+
+    let exec_leaf = λ (st: State): Out =
+        let (ax, _, vs, m1, m3, acc, dirty, _) = st;
+        let moved = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool =
+            vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
+                core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, acc)) (‹i: N; i›, ff);
+        let vs = refly.check (core.select (moved, ff, tt), vs, "SchedTree: a Split between a GPU Stage and its Leaf moves the work-group box it staged");
+        let (m1, m3) = ((m1, m3), sync_work_items (m1, m3))#dirty;
+        let ex   = exts ax;
+        let red  = ‹e: Rn; core.select (core.idx2nat e < Ro, ff, tt)›;
+        let K    = simt_prod @Rn (ex, red);
+        let Rs   = ‹i: N; simt_prod @Rn (ex, ‹e: Rn; core.select ((deps#i)#e, out_d#e, ff)›)›;
+        let Frags = «i: N; «Rs#i; Ts#i»»;
+        simt_k_loop @Regs K (m1, m3, acc) (λ (kk: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out =
+            let rc = λ (e: Idx Rn): Nat = coord (ax#e, simt_digit @Rn (ex, red, row) (kk, e));
+            // One fragment per slot: the values at the output coordinates it reads.
+            let load = λ (i: Idx N) (s: [GlobalM, SharedM, Frags]): [GlobalM, SharedM, Frags] =
+                let (m1, m3, fr) = s;
+                let v   = vs#i;
+                let sel = ‹e: Rn; core.select ((deps#i)#e, out_d#e, ff)›;
+                let Ri  = Rs#i;
+                let (m1, m3, a) = simt_unroll @[GlobalM, SharedM, «Ri; Ts#i»] Ri (m1, m3, ‹Ri; ⊥:(Ts#i)›)
+                    (λ (q: Idx Ri, (m1: GlobalM, m3: SharedM, a: «Ri; Ts#i»)): [GlobalM, SharedM, «Ri; Ts#i»] =
+                        let x = ‹e: Rn; core.select (out_d#e,
+                                    core.select (sel#e, coord (ax#e, simt_digit @Rn (ex, sel, row) (core.idx2nat q, e)), 0), rc e)›;
+                        let global = λ (_: []): [GlobalM, SharedM, Ts#i] =
+                            // An output loop cut unevenly reads its last element in place of those past its extent.
+                            let xc = ‹e: Rn; core.select (core.select (out_d#e, (ax#e)#exact, tt), x#e, simt_min (x#e, core.nat.sub (Sr#e, 1)))›;
+                            let (m1, val) = (reads#i) (m1, xc);
+                            (m1, m3, val);
+                        // The offsets within the box come from `rel`, whose range the work-item's id bounds, so the addresses keep constant parts.
+                        let shared = λ (_: []): [GlobalM, SharedM, Ts#i] =
+                            let (str, _) = simt_box @Rn (v#dep, v#bext, pad);
+                            let off = λ (e: Idx Rn): Nat = core.select (out_d#e,
+                                core.select (sel#e, core.nat.add ((ax#e)#rel, core.nat.mul ((ax#e)#step, simt_digit @Rn (ex, sel, row) (core.idx2nat q, e))), 0),
+                                core.nat.add ((ax#e)#rel, core.nat.mul ((ax#e)#step, simt_digit @Rn (ex, red, row) (kk, e))));
+                            let at = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
+                                core.select ((v#dep)#e, core.nat.add (acc, core.nat.mul (str#e, core.nat.div (off e, (v#bstep)#e))), acc)) (‹e: Rn; e›, 0);
+                            let (m3, val) = mem.load (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) at));
+                            (m1, m3, val);
+                        let (m1, m3, val) = ((global, shared)#(v#staged)) ();
+                        (m1, m3, a#q ← val));
+                (m1, m3, fr#i ← a);
+            let (m1, m3, fr) = vec.fold.l @([GlobalM, SharedM, Frags], Idx N) @N
+                (λ (s: [GlobalM, SharedM, Frags], i: Idx N): [GlobalM, SharedM, Frags] = load i s)
+                ((m1, m3, ‹i: N; ‹Rs#i; ⊥:(Ts#i)››), ‹i: N; i›);
+            let (m1, acc) = simt_unroll @[GlobalM, Regs] R (m1, acc) (λ (r: Idx R, (m1: GlobalM, acc: Regs)): [GlobalM, Regs] =
+                let ins = ‹i: N; let sel = ‹e: Rn; core.select ((deps#i)#e, out_d#e, ff)›;
+                    let q = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
+                        core.select (sel#e, core.nat.add (core.nat.mul (acc, ex#e), simt_digit @Rn (ex, out_d, row) (core.idx2nat r, e)), acc))
+                        (‹e: Rn; core.idx 0 Rn (core.nat.sub (core.nat.sub (Rn, 1), core.idx2nat e))›, 0);
+                    (fr#i)#(core.idx 0 (Rs#i) q)›;
+                let (m1, nv) = cps.cps2ds comb (m1, acc#r, ins);
+                (m1, acc#r ← nv));
+            (m1, m3, acc));
+
+    let set = λ (ax: Axes, d: Idx Rn, a: SimtAxis): Axes = ax#d ← a;
+    // The innermost binding holds the work-item's registers.
+    let scope = λ (sub: tensor.SchedTree (N, Rn), k: Body, st: State): Out =
+        let inner = simt_binds @(N, Rn) sub;
+        let st    = refly.check (core.select (inner, tt, simt_prod @Rn (exts (st#ax), out_d) == R), st,
+            "SchedTree: a GPU tile is cut along an output loop below the work-item's binding");
+        let held = λ (k: Body): Out =
+            let (m1, m3, acc) = k (st#acc ← ‹R; init›);
+            (flush (st#ax, m1, acc), m3, acc);
+        ((held, λ (k: Body): Out = k st)#inner) k;
+
+    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        let d  = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Split needs an axis below Rn");
+        let ts = refly.check (0 < ts, ts, "SchedTree: a Split needs a positive tile size");
+        λ (st: State): Out =
+            let a    = st#ax#d;
+            let c    = a#ext;
+            let bind = match mode with
+                | Fixed _ => ff | Loop _ => ff | Peel _ => ff | Grid _ => tt | Threads _ => tt | Strided _ => ff;
+            let caps = ‹e: Rn; core.select (core.icmp.e (e, d), (simt_min (c, ts), ts)#bind, (st#ax#e)#ext)›;
+            let (g_in, i_in, _) = simt_shape @(N, Rn) Ro (caps, sub);
+            let even = core.select (a#exact, core.nat.rem (c, ts) == 0, ff);
+            let ok   = match mode with
+                | Strided _ => core.nat.rem (c, ts) == 0 | Fixed _ => tt | Loop _ => tt | Peel _ => tt | Grid _ => tt | Threads _ => tt;
+            let st   = refly.check (ok, st, "SchedTree: a Strided Split must cut its loop evenly");
+            let grid = λ (_: []): Out =
+                let t  = core.nat.rem (core.nat.div (group, g_in), simt_up (c, ts));
+                let a2 = (coord (a, core.nat.mul (t, ts)), a#step, ts, even, ff, 0, core.nat.add (a#epoch, 1));
+                scope (sub, k, (st#ax ← set (st#ax, d, a2))#blk ← set (st#blk, d, a2));
+            let threads = λ (_: []): Out =
+                let t  = core.nat.rem (core.nat.div (item, i_in), simt_up (c, ts));
+                let o  = core.nat.mul (core.nat.mul (t, ts), a#step);
+                scope (sub, k, st#ax ← set (st#ax, d, (core.nat.add (a#lo, o), a#step, ts, even, tt, core.nat.add (a#rel, o), a#epoch)));
+            let strided = λ (_: []): Out =
+                let n  = core.nat.div (c, ts);
+                let t  = core.nat.rem (core.nat.div (item, i_in), n);
+                let o  = core.nat.mul (t, a#step);
+                scope (sub, k, st#ax ← set (st#ax, d, (core.nat.add (a#lo, o), core.nat.mul (a#step, n), ts, a#exact, tt, core.nat.add (a#rel, o), a#epoch)));
+            // A serial loop over whole tiles, then a static tail; a work-item's own loop leaves the work-group's box alone.
+            let serial = λ (_: []): Out =
+                let full = core.nat.div (c, ts);
+                let tail = core.nat.rem (c, ts);
+                let tile = λ (t ext: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out =
+                    let o   = core.nat.mul (core.nat.mul (t, ts), a#step);
+                    let a2  = (core.nat.add (a#lo, o), a#step, ext, a#exact, a#bound,
+                               (0, core.nat.add (a#rel, o))#(a#bound), (core.nat.add (a#epoch, 1), a#epoch)#(a#bound));
+                    let blk = (set (st#blk, d, a2), st#blk)#(a#bound);
+                    k (set (st#ax, d, a2), blk, st#views, m1, m3, acc, st#dirty, st#synced);
+                let (m1, m3, acc) = ((λ (_: []): Out = (st#gm, st#sm, st#acc),
+                                      λ (_: []): Out = simt_k_loop @Regs full (st#gm, st#sm, st#acc)
+                                          (λ (t: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out = tile (t, ts, m1, m3, acc)))#(core.ncmp.ne (full, 0))) ();
+                ((λ (_: []): Out = (m1, m3, acc), λ (_: []): Out = tile (full, tail, m1, m3, acc))#(core.ncmp.ne (tail, 0))) ();
+            let run = match mode with
+                | Fixed _ => serial | Loop _ => serial | Peel _ => serial | Grid _ => grid | Threads _ => threads | Strided _ => strided;
+            run ();
+
+    let exec_reduce = λ (d w: Nat, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        let d = refly.check (core.select (Ro < d + 1, d < Rn, ff), core.idx 0 Rn d, "SchedTree: a Reduce needs a reduction loop");
+        let w = refly.check (core.select (core.select (1 < w, w == NT, ff), core.select (simt_binds @(N, Rn) sub, ff, tt), ff), w,
+            "SchedTree: a GPU Reduce must be the only binding of the work-items, below every other");
+        λ (st: State): Out =
+            let a    = st#ax#d;
+            let t    = core.nat.rem (item, w);
+            let full = core.nat.div (a#ext, w);
+            let tail = core.nat.rem (a#ext, w);
+            let st   = st#acc ← ‹R; init›;
+            let run  = λ (a2: SimtAxis, m1: GlobalM, m3: SharedM, acc: Regs): Out =
+                k (set (st#ax, d, a2), st#blk, st#views, m1, m3, acc, st#dirty, st#synced);
+            let (m1, m3, acc) = ((λ (_: []): Out = (st#gm, st#sm, st#acc),
+                                  λ (_: []): Out = run ((coord (a, t), core.nat.mul (a#step, w), full, a#exact, tt, core.nat.add (a#rel, core.nat.mul (t, a#step)), a#epoch), st#gm, st#sm, st#acc))#(core.ncmp.ne (full, 0))) ();
+            let (m1, m3, acc) = ((λ (_: []): Out = (m1, m3, acc),
+                                  λ (_: []): Out = simt_when @Out (core.ncmp.l (t, tail), (m1, m3, acc), λ (m1: GlobalM, m3: SharedM, acc: Regs): Out =
+                                      let o = core.nat.mul (core.nat.add (core.nat.mul (full, w), t), a#step);
+                                      run ((core.nat.add (a#lo, o), a#step, 1, a#exact, tt, core.nat.add (a#rel, o), a#epoch), m1, m3, acc)))#(core.ncmp.ne (tail, 0))) ();
+            let (m1, m3, acc) = simt_unroll @Out R (m1, m3, acc) (λ (r: Idx R, (m1: GlobalM, m3: SharedM, acc: Regs)): Out =
+                let (m1, m3, v) = simt_group_reduce @To w (init, merge) (m1, m3, item, acc#r);
+                (m1, m3, acc#r ← v));
+            (simt_when @GlobalM (core.ncmp.e (t, 0), m1, λ (m1: GlobalM): GlobalM = flush (st#ax, m1, acc)), m3, acc);
+
+    let exec_alloc = λ (slot: Idx N, sub: tensor.SchedTree (N, Rn), k: Body): Body =
+        λ (st: State): Out =
+            let v = st#views#slot;
+            let n = simt_need @(N, Rn) (slot, v#dep, pad) (exts (st#blk), ‹e: Rn; (st#ax#e)#bound›, sub);
+            let T = Ts#slot;
+            let held = λ (k: Body): Out =
+                fun body (m1: GlobalM, m3: SharedM, acc: Regs)@tt: Out =
+                    ret (m3, sp) = mem.slot («n; T», addr_space_shared) $ m3;
+                    let v2 = (v#dep, v#inner, n, sp, ff, v#blo, v#bstep, v#bext, v#bepoch) inj SimtView (Rn, T);
+                    let vs = st#views;
+                    return (k (st#ax, st#blk, vs#slot ← v2, m1, m3, acc, st#dirty, st#synced));
+                cps.cps2ds body (st#gm, st#sm, st#acc);
+            ((held, λ (k: Body): Out = k st)#(n == 0)) k;
+
+    let exec_stage = λ (slot: Idx N, k: Body): Body =
+        λ (st: State): Out =
+            let v    = st#views#slot;
+            let T    = Ts#slot;
+            let blk  = refly.check (core.select (0 < v#sn, core.select (v#staged, ff, tt), ff), st#blk,
+                "SchedTree: a GPU Stage needs an Alloc above it and stages its slot once");
+            let bext = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#ext, 1)›;
+            let blo  = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#lo, 0)›;
+            let bstp = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#step, 1)›;
+            let (str, total) = simt_box @Rn (v#dep, bext, pad);
+            let str  = refly.check (total <= v#sn, str, "SchedTree: a GPU Stage needs more than its Alloc holds");
+            let cells = simt_prod @Rn (bext, v#dep);
+            let trips = simt_up (cells, NT);
+            let whole = core.nat.rem (cells, NT) == 0;
+            // The loop the slot is contiguous along varies fastest, so consecutive work-items read consecutive elements.
+            let fill = λ (d e: Idx Rn): Bool = core.select (core.icmp.e (d, core.idx 0 Rn (v#inner)), ff,
+                           core.select (core.icmp.e (e, core.idx 0 Rn (v#inner)), tt, core.idx2nat d < core.idx2nat e));
+            let (m1, m3) = simt_unroll @[GlobalM, SharedM] trips (st#gm, st#sm) (λ (s: Idx trips, (m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
+                let c = core.nat.add (item, core.nat.mul (core.idx2nat s, NT));
+                simt_when @[GlobalM, SharedM] (core.select (whole, tt, core.ncmp.l (c, cells)), (m1, m3), λ (m1: GlobalM, m3: SharedM): [GlobalM, SharedM] =
+                    let j  = ‹e: Rn; core.select ((v#dep)#e, simt_digit @Rn (bext, v#dep, fill) (c, e), 0)›;
+                    let x  = ‹e: Rn; core.select ((v#dep)#e, core.nat.add (blo#e, core.nat.mul (j#e, bstp#e)), 0)›;
+                    let ok = vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
+                        core.select (core.select ((v#dep)#e, (blk#e)#exact, tt), acc, core.select (x#e < Sr#e, acc, ff))) (‹e: Rn; e›, tt);
+                    simt_when @[GlobalM, SharedM] (ok, (m1, m3), λ (m1: GlobalM, m3: SharedM): [GlobalM, SharedM] =
+                        let (m1, val) = (reads#slot) (m1, x);
+                        let at = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat = core.nat.add (acc, core.nat.mul (str#e, j#e))) (‹e: Rn; e›, 0);
+                        (m1, mem.store (m3, mem.lea (v#store, core.idx core.mode.nuw (v#sn) at), val)))));
+            let v2 = (v#dep, v#inner, v#sn, v#store, tt, blo, bstp, bext, ‹e: Rn; (blk#e)#epoch›) inj SimtView (Rn, T);
+            let vs = st#views;
+            let (m1, m3, acc) = k (st#ax, st#blk, vs#slot ← v2, m1, m3, st#acc, tt, tt);
+            // The outermost Stage waits for every read before a later fill overwrites the box.
+            let (m1, m3) = (sync_work_items (m1, m3), (m1, m3))#(st#synced);
+            (m1, m3, acc);
+
+    // Every GPU extent is static, so a `Switch` picks its tree while PE unfolds it.
+    let exec_switch = λ (d c: Nat, small big: Body): Body =
+        let d = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Switch needs an axis below Rn");
+        λ (st: State): Out = ((big, small)#((st#ax#d)#ext < c)) st;
+
+    lam eval (node: tensor.SchedTree (N, Rn))@(core.pe.is_closed node): Body =
+        match node with
+            | Leaf _   => exec_leaf
+            | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
+            | Reduce n => exec_reduce (n#d, n#w, n#body, eval (n#body))
+            // A GPU tree reads through `Stage`s, so a `Pack` leaves its slot as it is.
+            | Pack n   => eval (n#body)
+            | Stage n  => exec_stage (n#slot, eval (n#body))
+            | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
+            | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big));
+
+    let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0)›;
+    let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›) inj SimtView (Rn, Ts#i)›;
+    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff);
+    let (m1, m3, _) = scope (sched, eval sched, st0);
+    (m1, m3);
+
+/// The merge of a tree without `Reduce`, which never runs.
+anx fun simt_take {T: *} (m: GlobalM, _: T, x: T)@tt: [GlobalM, T] = return (m, x);
+
+/// The SIMT tree of a contraction over the loops `(batch…, m, n | k)`: `BM × BN` work-group tiles, each work-item `TM × TN` cells spread
+/// `BM/TM` and `BN/TN` apart, and `BK`-deep steps that stage both slots in shared memory.
+anx lam simt_gemm_tree (Rn: Nat) (BM BN BK TM TN: Nat): tensor.SchedTree (2, Rn) =
+    let T  = tensor.SchedTree (2, Rn);
+    let m  = core.nat.sub (Rn, 3);
+    let n  = core.nat.sub (Rn, 2);
+    let k  = core.nat.sub (Rn, 1);
+    let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(2, Rn) (d, ts, mode, b);
+    let t  = sp (k, BK, tensor.SplitMode#Fixed, tensor.sched_stage @(2, Rn) (0₂, tensor.sched_stage @(2, Rn) (1₂, tensor.sched_leaf @(2, Rn) Rn)));
+    let t  = sp (m, TM, tensor.SplitMode#Strided, sp (n, TN, tensor.SplitMode#Strided, t));
+    let t  = tensor.sched_alloc @(2, Rn) (0₂, tensor.sched_alloc @(2, Rn) (1₂, t));
+    let t  = sp (m, BM, tensor.SplitMode#Grid, sp (n, BN, tensor.SplitMode#Grid, t));
+    vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (core.idx2nat d, 1, tensor.SplitMode#Grid, t))#(core.idx2nat d < m)) (‹d: Rn; d›, t);
+
+/// The SIMT tree of a reduction over the loops `(out… | k)`: one work-group per output cell, whose `NT` work-items split `k`.
+anx lam simt_reduce_tree {N: Nat} (Rn: Nat) (NT: Nat): tensor.SchedTree (N, Rn) =
+    let T = tensor.SchedTree (N, Rn);
+    let k = core.nat.sub (Rn, 1);
+    let t = tensor.sched_reduce @(N, Rn) (k, NT, tensor.sched_leaf @(N, Rn) Rn);
+    vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T =
+        (t, tensor.sched_split @(N, Rn) (core.idx2nat d, 1, tensor.SplitMode#Grid, t))#(core.idx2nat d < k)) (‹d: Rn; d›, t);
