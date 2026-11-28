@@ -14,9 +14,16 @@ bool is_mem(const Def* def) { return def->type() && isa_mem(def); } // Level has
 
 bool has_mem(const Pi* pi) { return has_mem_ty(pi->dom()) || std::ranges::any_of(pi->doms(), has_mem_ty); }
 
+/// Whether @p type holds a memory of an address space other than 0, the only one threading follows.
+bool foreign(const Def* type) {
+    if (auto m = Axm::isa<core::M>(type)) return Lit::isa(m->arg()) != 0;
+    if (auto sigma = type->isa<Sigma>()) return std::ranges::any_of(sigma->ops(), foreign);
+    return false;
+}
+
 /// Whether threading memory leaves @p type as it is: each continuation in it already takes a memory.
 bool keeps(const Def* type) {
-    if (auto pi = Pi::isa_cn(type)) return has_mem(pi) && std::ranges::all_of(pi->doms(), keeps);
+    if (auto pi = Pi::isa_cn(type)) return has_mem(pi) && !foreign(pi->dom()) && std::ranges::all_of(pi->doms(), keeps);
     if (auto sigma = type->isa<Sigma>()) return std::ranges::all_of(sigma->ops(), keeps);
     return true;
 }

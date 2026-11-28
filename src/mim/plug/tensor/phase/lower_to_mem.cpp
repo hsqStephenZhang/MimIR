@@ -973,7 +973,8 @@ const Def* LowerToMem::apply_post(const App* app, const Def* m, const Def* out) 
 
 const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto& w = new_world();
-    if (!w.driver().arg_nat("tensor", "pe-generic").value_or(1)) return nullptr;
+    // `run_levels` tiles for a CPU; a GPU pipeline launches the map-reduce as a kernel instead.
+    if (w.driver().is_loaded("gpu") || !w.driver().arg_nat("tensor", "pe-generic").value_or(1)) return nullptr;
     auto ranks = map_red(app->callee()->as<App>()).ranks();
     if (!ranks) return nullptr;
     auto c    = rewrite(app->callee())->as<App>();

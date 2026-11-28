@@ -1,0 +1,56 @@
+// RUN: %mim %s -o - 2>&1 | %FileCheck %s
+
+// Invalid SIMT tiling configurations are rejected at PE time by refly.check.
+plugin gpu;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+fun mac (m: gpu.GlobalM, acc: F32, (x y: F32))@tt: [gpu.GlobalM, F32] =
+    return (m, math.arith.add 0 (acc, math.arith.mul 0 (x, y)));
+lam rd (m: gpu.GlobalM, _ _ _: Nat): [gpu.GlobalM, F32] = (m, 0:F32);
+lam wr (m: gpu.GlobalM, _ _ _: Nat, _: F32): gpu.GlobalM = m;
+
+// CHECK: gpu.simt_tiled_kernel: BM must be > 1
+lam probe_bm (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.simt_tiled_kernel @(F32, F32, F32) (1, 16, 16, 16, 1, 16, 8, 1, 2, 1) (0:F32, mac) (rd, rd, wr) (m1, m3, g, t);
+
+// CHECK: gpu.simt_tiled_kernel: TM must divide BM
+lam probe_tm (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.simt_tiled_kernel @(F32, F32, F32) (1, 16, 16, 16, 16, 16, 8, 3, 2, 1) (0:F32, mac) (rd, rd, wr) (m1, m3, g, t);
+
+// CHECK: gpu.simt_tiled_kernel: block thread count (BM/TM)*(BN/TN) exceeds 1024
+lam probe_nt (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.simt_tiled_kernel @(F32, F32, F32) (1, 64, 64, 16, 64, 64, 8, 1, 1, 1) (0:F32, mac) (rd, rd, wr) (m1, m3, g, t);
+
+fun add_f32 (m: gpu.GlobalM, a b: F32)@tt: [gpu.GlobalM, F32] = return (m, math.arith.add 0 (a, b));
+
+// CHECK: gpu.simt_group_reduce: NT must be a multiple of 32 in 32..1024
+lam probe_red_nt (m1: gpu.GlobalM, m3: gpu.SharedM, t: Nat, v: F32): [gpu.GlobalM, gpu.SharedM, F32] =
+    gpu.simt_group_reduce @F32 48 (0:F32, add_f32) (m1, m3, t, v);
+
+lam rd4 (m: gpu.GlobalM, _ _ _: Nat): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›);
+lam wr4 (m: gpu.GlobalM, _ _ _: Nat, _: «4; F32»): gpu.GlobalM = m;
+
+// CHECK: gpu.simt_tiled_kernel_v4: TM must be a positive multiple of 4 that divides BM
+lam probe_v4_tm (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.simt_tiled_kernel_v4 @(F32, F32, F32) (1, 16, 30, 16, 16, 16, 8, 3, 4, 1, 1, 1) (0:F32, mac) (rd4, rd4, rd, rd, wr4, wr) (m1, m3, g, t);
+
+// CHECK: gpu.simt_prefetch_v4: 4 must divide W
+lam probe_pf_w (m1: gpu.GlobalM, t: Nat): [gpu.GlobalM, «4; «4; F32»»] =
+    gpu.simt_prefetch_v4 @F32 (8, 6, 2) (tt, tt) (m1, t, 0, 8, 0, 6, lm (m: gpu.GlobalM, _ _: Nat): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›));
+
+// CHECK: gpu.simt_pipe_n: Stages must be > 0
+lam probe_pipe0 (m1: gpu.GlobalM, m3: gpu.SharedM): [gpu.GlobalM, gpu.SharedM, F32] =
+    gpu.simt_pipe_n @([], [], F32) (0, 4) tt () (m1, m3, 0:F32)
+        (λ (_: Nat, m1: gpu.GlobalM, m3: gpu.SharedM, _: []): [gpu.GlobalM, gpu.SharedM, []] = (m1, m3, ()),
+         λ (_ _: Nat, m1: gpu.GlobalM, m3: gpu.SharedM, _: [], _: []): [gpu.GlobalM, gpu.SharedM] = (m1, m3),
+         λ (m1: gpu.GlobalM, m3: gpu.SharedM, _: [], a: F32): [gpu.GlobalM, gpu.SharedM, F32] = (m1, m3, a));
+
+let F16 = math.F16;
+lam ptr16 (m: gpu.GlobalM, _ _ _: Nat): [gpu.GlobalM, gpu.GlobalPtr F16] = (m, ⊥:(gpu.GlobalPtr F16));
+lam wr2 (m: gpu.GlobalM, _ _ _: Nat, _: «2; F32»): gpu.GlobalM = m;
+
+// CHECK: gpu.tc_tiled_kernel_m16n8k16: BK must be a positive multiple of 16
+lam probe_tc_bk (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
+    gpu.tc_tiled_kernel_m16n8k16 @F16 (1, 32, 32, 32, 32, 32, 12, 1, 2, 2) ff gpu.mma_m16n8k16_f16 (ptr16, ptr16, wr2) (m1, m3, g, t);

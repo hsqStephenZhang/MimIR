@@ -440,7 +440,8 @@ struct Selection {
 };
 
 // C++ only gathers the literal facts; `tensor.pe_select` decides on them.
-Selection pick_rule(const App* callee, bool final, bool bounded) {
+// @p kernel asks whether a GPU pipeline tiles the map-reduce in a kernel, which takes what a CPU contraction takes.
+Selection pick_rule(const App* callee, bool final, bool bounded, bool kernel = false) {
     auto& w    = callee->world();
     auto mr    = map_red(callee);
     auto raw   = btensor::MapRedPost::of(callee);
@@ -463,7 +464,9 @@ Selection pick_rule(const App* callee, bool final, bool bounded) {
     };
 
     auto size    = Lit::isa(w.app(w.annex(core::trait::size), mr.To));
-    auto cpu     = w.driver().arg_nat("tensor", "pe-cpu").value_or(1) && !w.driver().is_loaded("gpu");
+    auto gpu     = w.driver().is_loaded("gpu");
+    auto cpu     = gpu ? kernel && w.driver().arg_nat("gpu", "pe-simt").value_or(1)
+                       : w.driver().arg_nat("tensor", "pe-cpu").value_or(1) != 0;
     auto typed   = check(Check::test_alpha(mr.init->type(), mr.To), {mr.init->type(), mr.To});
     auto sched   = w.app(w.annex<btensor::mk_sched>(), {mr.Rn, w.lit_nat_0()});
     auto dflt    = check(Check::test_alpha(mr.TSched, w.annex<btensor::SchedT>()) && Check::test_alpha(mr.sched, sched),
@@ -657,8 +660,11 @@ const Def* normalize_fold_of(const Def*, const Def* c, const Def* arg) {
 }
 
 const Def* normalize_pe_cpu_candidate(const Def*, const Def*, const Def* producer) {
-    if (auto app = Axm::isa<tensor::map_reduce_post>(producer)) return pe_cpu_plan(app->callee()->as<App>());
-    return nullptr;
+    auto app = Axm::isa<tensor::map_reduce_post>(producer);
+    if (!app) return nullptr;
+    // A GPU pipeline keeps the canonical contraction for its kernels.
+    auto sel = pick_rule(app->callee()->as<App>(), false, false, true);
+    return sel.decided ? producer->world().lit_bool(sel.as(PeRule_ctor::Cpu)) : nullptr;
 }
 
 const Def* normalize_cpu_knobs(const Def*, const Def* c, const Def*) {
@@ -680,8 +686,8 @@ std::string show_elems(const Def* def, size_t n) {
 /// A `tensor.SchedTree` as one indented node per line, e.g. `Split 0, 8, Fixed` above `Stage 0` above `Leaf 1`.
 void show_tree(std::string& out, const Def* tree, size_t depth) {
     static constexpr std::array names = {"Leaf", "Split", "Reduce", "Pack", "Stage", "Alloc", "Switch"};
-    static constexpr std::array modes = {"Fixed", "Loop", "Peel"};
-    static_assert(names.size() == SchedTree_ctor::Switch + 1 && modes.size() == SplitMode_ctor::Peel + 1);
+    static constexpr std::array modes = {"Fixed", "Loop", "Peel", "Grid", "Threads", "Strided", "Chunked", "Piped"};
+    static_assert(names.size() == SchedTree_ctor::Switch + 1 && modes.size() == SplitMode_ctor::Piped + 1);
     auto indent = std::string(2 * depth, ' ');
     auto name   = tree->isa<Name>();
     auto inj    = name ? name->op()->isa<Inj>() : nullptr;

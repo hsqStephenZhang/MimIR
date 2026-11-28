@@ -1,0 +1,48 @@
+// RUN: rm -f %t.ll %t_dev.ll %t_ov.ll %t_ov_dev.ll %t_off.ll %t_off_dev.ll %t %t2
+// RUN: %mim -VVV -p opt -p gpu %S/../tensor/pe_cpu_tiling_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_tiling_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -p opt -p gpu -X gpu:bm=16 -X gpu:bn=16 -X gpu:bk=8 -X gpu:tm=2 -X gpu:tn=2 -X gpu:pad=0 %S/../tensor/pe_cpu_tiling_exec.mim -p nvptx -X nvptx:o=%t_ov.ll -X nvptx:o-dev=%t_ov_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_tiling_aux.cpp %t_ov.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %S/../tensor/pe_cpu_tiling_exec.mim -p nvptx -X nvptx:o=%t_tree.ll -X nvptx:o-dev=%t_tree_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %FileCheck %s --input-file=%t_tree_dev.ll --check-prefix=TREEDEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_tiling_aux.cpp %t_tree.ll -lcuda -o %t_tree -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t_tree %}
+// RUN: %mim -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=16 -X gpu:bn=16 -X gpu:bk=8 -X gpu:tm=2 -X gpu:tn=2 -X gpu:pad=0 %S/../tensor/pe_cpu_tiling_exec.mim -p nvptx -X nvptx:o=%t_tree2.ll -X nvptx:o-dev=%t_tree2_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_tiling_aux.cpp %t_tree2.ll -lcuda -o %t_tree2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t_tree2 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-simt=0 %S/../tensor/pe_cpu_tiling_exec.mim -p nvptx -X nvptx:o=%t_off.ll -X nvptx:o-dev=%t_off_dev.ll 2>&1 | %FileCheck %s --check-prefix=OFF
+
+// CHECK-DAG: tile the contraction over ‹3; 32› on GPU with gpu.simt_tiled_kernel_v4
+// CHECK-DAG: tile the contraction over (19, 37, 29) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (1, 35, 23) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (13, 1, 23) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (3, 13, 21, 19) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (15, 21, 25) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (17, 19, 23) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (18, 22, 20) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (18, 17, 22) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (29, 19, 31) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (19, 35, 17) on GPU with gpu.simt_tiled_kernel
+// OFF-NOT: gpu.simt_tiled_kernel
+
+// Through `gpu.simt_run`, every contraction is a `tensor.SchedTree` whose stages share an Alloc'd box in shared memory.
+// TREE-DAG: tile the contraction over (19, 37, 29) on GPU with gpu.simt_run
+// TREE-DAG: tile the contraction over (3, 13, 21, 19) on GPU with gpu.simt_run
+// TREE-NOT: gpu.simt_tiled_kernel
+// TREEDEV: internal addrspace(3) global
+// TREEDEV: define ptx_kernel void @mapReduceTreeKernel
+// TREEDEV: load <4 x float>, <4 x float> addrspace(1)*
+// TREEDEV: call void @llvm.nvvm.barrier0()
+// TREEDEV: load <4 x float>, <4 x float> addrspace(3)*
+
+// DEV: internal addrspace(3) global {{.*}} align 16
+// DEV: internal addrspace(3) global {{.*}} align 16
+// DEV: define ptx_kernel void @mapReduceSimtKernel
+// DEV: load <4 x float>, <4 x float> addrspace(1)* {{.*}}, align 16
+// DEV: store <4 x float> {{.*}}, <4 x float> addrspace(3)* {{.*}}, align 16
+// DEV: call void @llvm.nvvm.barrier0()
+// DEV: load <4 x float>, <4 x float> addrspace(3)* {{.*}}, align 16
+// DEV: store <4 x float> {{.*}}, <4 x float> addrspace(1)* {{.*}}, align 16

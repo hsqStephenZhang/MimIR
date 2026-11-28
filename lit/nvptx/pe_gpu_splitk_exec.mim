@@ -1,0 +1,40 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -p opt -p gpu -X gpu:split-k=2 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=TREEDEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
+
+// Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue keeps one split.
+
+// CHECK-DAG: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
+// CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=1)
+// EXEC: all split-K shapes passed
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun gemm_m49 (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_m64 (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048, 256) F32): tensor.Tensor 2 (64, 256) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_m64_bias (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048, 256) F32, bias: tensor.Tensor 1 256 F32): tensor.Tensor 2 (64, 256) F32 =
+    let p = tensor.product_2d R (a, b);
+    return (tensor.binary (math.arith.add math.mode.contract) (p, tensor.broadcast ((1, 256), (64, 256), tensor.reshape 256 (1, 256) bias)));
+
+// A `Grid` split of the reduction loop: the work-groups add their parts of the sum atomically into a cleared output.
+// TREE: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_run ({{.*}}, split=16)
+// TREEDEV: define ptx_kernel void @mapReduceTreeKernel
+// TREEDEV: atomicrmw fadd
