@@ -179,20 +179,19 @@ void LowerToMem::start() {
     validate();
     if (!tensors_seen_) return;
     // A tuple of arguments that several consumers share charges each of them.
-    uses_   = count_consumers(old_world(), [](const Def* d) {
-        return Axm::isa<tensor::map_reduce_post>(d) || Axm::isa<tensor::gather>(d) || Axm::isa<tensor::pad>(d);
+    auto counted = [&](const Def* d) {
+        if (Axm::isa<tensor::map_reduce_post>(d)) return true;
+        auto app = d->isa<App>();
+        return app && tileable(app);
+    };
+    visit_consumers(old_world(), counted, [&](const Def* consumer, const Def* d) {
+        // A query about a tensor computes nothing from it.
+        if (Axm::isa<tensor::pe_cpu_candidate>(consumer) || Axm::isa<tensor::fastest_axis>(consumer)) return;
+        ++uses_[d];
+        auto app = Axm::isa<tensor::map_reduce_post>(consumer);
+        if (app && Axm::isa<tensor::map_reduce_post>(d) && std::ranges::contains(app->arg()->proj(2, 0)->projs(), d))
+            consumers_[d].emplace_back(app);
     });
-    auto wl = fe::BFSWorklist<DefSet>();
-    wl.push(old_world().externals().muts());
-    while (!wl.empty()) {
-        auto def = wl.pop();
-        if (auto app = Axm::isa<tensor::map_reduce_post>(def))
-            for (auto input : app->arg()->proj(2, 0)->projs())
-                if (Axm::isa<tensor::map_reduce_post>(input)) consumers_[input].emplace_back(app);
-        for (auto op : def->ops())
-            if (op) wl.push(op);
-        if (def->type()) wl.push(def->type());
-    }
     for (auto& [_, consumers] : consumers_)
         std::ranges::sort(consumers, GIDLt<const Def*>());
     RWPhase::start();
@@ -346,7 +345,11 @@ const Def* LowerToMem::rewrite_imm_Extract(const Extract* extract) {
 const Def* LowerToMem::rewrite_imm_App(const App* app) {
     auto& w = new_world();
     if (Axm::isa<tensor::if_static>(app)) return rewrite(app->arg(3, 2));
-    if (Axm::isa<tensor::pe_cpu_candidate>(app)) return w.lit_ff();
+    // A candidate still open by now waits on run-time values only.
+    if (Axm::isa<tensor::pe_cpu_candidate>(app)) {
+        auto producer = Axm::isa<tensor::map_reduce_post>(app->arg());
+        return w.lit_bool(producer && pe_cpu_plan(rewrite(producer->callee())->as<App>(), nullptr, true) == w.lit_tt());
+    }
     if (Axm::isa<tensor::from_array>(app)) return lower_from_array(app);
     if (Axm::isa<tensor::get>(app)) return lower_get(app);
     if (Axm::isa<tensor::set>(app)) return lower_set(app);
@@ -502,47 +505,80 @@ std::pair<const Def*, u64> LowerToMem::cpu_levels(u64 rn) {
     return {w.tuple(levels), levels.size()};
 }
 
-bool LowerToMem::wants(u64 producer, u64 consumer) {
+bool LowerToMem::shares(const Def* input, bool contraction, u64 work, bool linear) {
     auto& w = new_world();
-    auto pe = w.driver().arg_nat("tensor", "pe-fuse").value_or(1);
-    return pe == 2
-        || (pe == 1 && w.app(w.annex<tensor::fuse_policy>(), {w.lit_nat(producer), w.lit_nat(consumer)}) == w.lit_tt());
+    auto f  = w.app(w.annex<tensor::fuse_shared>(), {w.lit_bool(contraction), w.lit_nat(work)});
+    return w.app(w.app(f, w.lit_nat(uses_[input])), w.lit_bool(linear)) == w.lit_tt();
 }
 
-std::pair<const Def*, bool>
-LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, u64 consumer) {
+bool LowerToMem::wants(bool into) {
+    auto& w = new_world();
+    auto pe = w.driver().arg_nat("tensor", "pe-fuse").value_or(1);
+    return pe == 2 || (pe == 1 && w.app(w.annex<tensor::fuse_policy>(), w.lit_bool(into)) == w.lit_tt());
+}
+
+namespace {
+
+/// The full name of the axiom that @p app applies, if it applies it to all its arguments.
+std::optional<Sym> axm_sym(World& w, const App* app) {
+    auto [axm, curry, _] = Axm::get(app);
+    if (!axm || curry != 0) return {};
+    auto flags = w.annexes().flags(axm);
+    if (!flags) return {};
+    auto entry = fe::lookup(w.annexes().flags2entry(), *flags);
+    if (!entry) return {};
+    return entry->sym;
+}
+
+} // namespace
+
+bool LowerToMem::tileable(const App* app) {
+    auto axm = std::get<0>(Axm::get(app));
+    if (!axm) return false;
+    if (auto i = tileable_.find(axm); i != tileable_.end()) return i->second;
+    auto& w  = old_world();
+    auto sym = axm_sym(w, app);
+    if (!sym) return tileable_[axm] = false;
+    // Looking the annex up would import it into the old world.
+    auto tile = w.sym(std::format("{}_tile", *sym));
+    auto lib  = w.driver().library();
+    return tileable_[axm]
+         = w.annexes().sym2flags().contains(tile) || (lib && lib->annexes().sym2flags().contains(tile));
+}
+
+const Def* LowerToMem::tile_of(const App* input) {
+    auto& w = new_world();
+    if (!tileable(input)) return nullptr;
+    auto tile = w.annex(w.sym(std::format("{}_tile", *axm_sym(old_world(), input))));
+    auto args = DefVec();
+    for (const App* h = input; h; h = h->callee()->isa<App>())
+        args.emplace_back(whole(h->arg()));
+    for (auto a : args | std::views::reverse)
+        tile = w.app(tile, a);
+    return tile;
+}
+
+std::optional<LowerToMem::Staged>
+LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into) {
     auto& w = new_world();
     auto _  = fe::Restore(fuse_depth_, fuse_depth_ + 1);
-    if (auto g = Axm::isa<tensor::gather>(input)) {
-        if (uses_[input] != 1 || !wants(4, consumer)) return {};
-        auto c                 = rewrite(g->callee())->as<App>();
-        auto [Tr, shapes, dim] = c->uncurry_args<3>();
-        auto [T, gr]           = Tr->projs<2>();
-        auto [s_src, s_idx]    = shapes->projs<2>();
-        if (!check_gather_shape_constraints(g, gr, dim, s_src, s_idx)) return {};
-        auto [old_input, old_index] = g->args<2>();
-        log().i("fuse the gather of {} into its consumer", s_idx);
-        auto [src, idx] = std::pair{rewrite(old_input), rewrite(old_index)};
-        anchors_.emplace_back(src);
-        anchors_.emplace_back(idx);
-        auto fill = w.app(w.app(w.app(w.annex<tensor::gather_fill>(), {T, gr}), {s_src, s_idx, dim}), {src, idx});
-        return {fill, false};
-    }
-    if (auto p = Axm::isa<tensor::pad>(input)) {
-        if (uses_[input] != 1 || !wants(3, consumer)) return {};
-        auto c                  = rewrite(p->callee())->as<App>();
-        auto [Tr, s_in, params] = c->uncurry_args<3>();
-        auto [mode, lo, hi]     = params->projs<3>();
-        if (mode != w.lit_nat_0() || !Lit::isa(Tr->proj(2, 1))) return {};
-        log().i("fuse the pad of {} into its consumer", s_in);
-        auto [src, value] = rewrite(p->arg())->projs<2>();
-        anchors_.emplace_back(src);
-        auto fill = w.app(w.app(w.app(w.annex<tensor::pad_fill>(), Tr), {s_in, lo}), {src, value});
-        return {fill, false};
+    if (!Lit::isa(r) || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)) return {};
+    if (auto app = input->isa<App>(); app && !Axm::isa<tensor::map_reduce_post>(input)) {
+        auto tile = tile_of(app);
+        if (!tile) return {};
+        auto [ok, prod, contraction, work] = tile->projs<4>();
+        auto c                             = Lit::isa<bool>(contraction);
+        auto n                             = Lit::isa(work);
+        if (ok != w.lit_tt() || !c || !n || !shares(input, *c, *n, false) || !wants(into)) return {};
+        for (const App* h = app; h; h = h->callee()->isa<App>())
+            for (auto x : rewrite(h->arg())->projs())
+                if (Axm::isa<buffer::Buf>(x->type())) anchors_.emplace_back(x);
+        auto [_, shape, __] = *TensorType::isa(input->type());
+        log().i("fuse the {} of {} into its consumer", *axm_sym(old_world(), app), shape);
+        return Staged{prod, *c, *n};
     }
     auto papp = Axm::isa<tensor::map_reduce_post>(input);
-    // A map-reduce read twice is computed in both consumers, unless it is a contraction.
-    if (!papp || uses_[input] > 2 || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)) return {};
+    if (!papp || !shares(input, false, 1, false)) return {};
     // What its own producer's tiles fill is not computed again.
     if (drained(papp)) return {};
     auto old_mr = map_red(papp->callee()->as<App>());
@@ -555,8 +591,12 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     if (!plain && !Check::test_alpha(mr.To, mr.Tp)) return {};
     u64 ro = ranks->ro, rn = ranks->nloops(), nis = ranks->nis;
     // The consumer bounds the box of the output it asks for, but not the reduction.
+    u64 work = 1;
     for (u64 d = ro; d != rn; ++d)
-        if (!Lit::isa(mr.Sr->proj(rn, d))) return {};
+        if (auto n = Lit::isa(mr.Sr->proj(rn, d)))
+            work *= *n;
+        else
+            return {};
     // `fill_of` computes a box of the output from loops that start at its corner, so the output loops come first; the
     // output may permute them.
     auto loops = out_loops(btensor::MapRedPost::of(c).map_out, mr.Rn, mr.Ro);
@@ -567,25 +607,23 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
 
     // A contraction is tiled by `cpu_tree`, any other map-reduce by `generic_tree`; either may fuse producers of its
     // own.
-    const Def *maps, *xs, *sis, *prods, *tree_of, *fuse;
+    const Def *maps, *xs, *sis, *prods, *tree_of, *fuse, *cheap;
     auto plan        = PeCpu{};
     auto gen         = PeGeneric{};
-    auto contraction = pe_cpu_plan(c, &plan) == w.lit_tt();
-    // A contraction staged through a row that divides or takes a modulus would see run-time extents and lose its static
-    // tiling, so it stays whole.
-    if (contraction && (uses_[input] != 1 || w.app(w.app(w.annex<tensor::aff_linear>(), {Rn, r}), map) != w.lit_tt()))
-        return {};
-    if (!wants(contraction ? 2 : ro == rn ? 0 : 1, consumer)) return {};
+    auto contraction = pe_cpu_plan(c, &plan, true) == w.lit_tt();
+    auto linear      = contraction && w.app(w.app(w.annex<tensor::aff_linear>(), {Rn, r}), map) == w.lit_tt();
+    if (!shares(input, contraction, work, linear) || !wants(into)) return {};
     if (contraction) {
-        std::tie(xs, sis, prods, fuse) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
-        maps                           = plan.maps;
-        tree_of                        = w.app(w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
-                                               {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, fuse});
+        std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
+        maps                                  = plan.maps;
+        tree_of = w.app(w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
+                        {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, fuse, cheap});
     } else if (pe_generic_plan(c, &gen)) {
-        std::tie(xs, sis, prods, fuse) = generic_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, gen.maps);
-        maps                           = gen.maps;
-        tree_of = w.app(w.app(w.annex<tensor::generic_tree>(), {mr.nis, mr.Rn, mr.Ro}),
-                        {gen.red_unit, gen.out_unit, gen.wdim, gen.rdim, w.lit_nat_0(), gen.bytes, gen.outer, fuse});
+        std::tie(xs, sis, prods, fuse, cheap) = generic_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, gen.maps);
+        maps                                  = gen.maps;
+        tree_of
+            = w.app(w.app(w.annex<tensor::generic_tree>(), {mr.nis, mr.Rn, mr.Ro}),
+                    {gen.red_unit, gen.out_unit, gen.wdim, gen.rdim, w.lit_nat_0(), gen.bytes, gen.outer, fuse, cheap});
     } else {
         return {};
     }
@@ -614,7 +652,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, {maps, prods});
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
-    return {w.app(fill, xs), contraction};
+    return Staged{w.app(fill, xs), contraction, work};
 }
 
 const Def* LowerToMem::whole(const Def* old_def) {
@@ -628,17 +666,27 @@ bool LowerToMem::pushes(const App* app) {
     if (!consumers_.contains(app) || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)
         || !w.driver().arg_nat("tensor", "pe-drain").value_or(0))
         return false;
-    // Any other map-reduce read twice is staged in both consumers.
-    auto plan = PeCpu{};
-    return uses_[app] > 2 || (uses_[app] == 2 && pe_cpu_plan(rewrite(app->callee())->as<App>(), &plan) == w.lit_tt());
+    auto ranks = map_red(app->callee()->as<App>()).ranks();
+    if (!ranks) return false;
+    auto c           = rewrite(app->callee())->as<App>();
+    auto contraction = pe_cpu_plan(c, nullptr, true) == w.lit_tt();
+    // A run-time reduction extent counts as more than elementwise work.
+    u64 work = 1, rn = ranks->nloops();
+    for (u64 d = ranks->ro; d != rn; ++d)
+        work *= Lit::isa(map_red(c).Sr->proj(rn, d)).value_or(2);
+    auto policy = w.app(w.annex<tensor::drain_policy>(), {w.lit_bool(contraction), w.lit_nat(work)});
+    return w.app(policy, w.lit_nat(uses_[app])) == w.lit_tt();
 }
 
 namespace {
 
-bool reaches(const Def* def, const Def* target, DefSet& seen) {
+bool reaches(const Def* def, const Def* target, DefMap<bool>& memo) {
     if (def == target) return true;
-    if (def->isa_mut() || !seen.emplace(def).second) return false;
-    return std::ranges::any_of(def->ops(), [&](const Def* op) { return op && reaches(op, target, seen); });
+    if (def->isa_mut()) return false;
+    if (auto i = memo.find(def); i != memo.end()) return i->second;
+    memo[def]        = false;
+    auto res         = std::ranges::any_of(def->ops(), [&](const Def* op) { return op && reaches(op, target, memo); });
+    return memo[def] = res;
 }
 
 } // namespace
@@ -659,6 +707,7 @@ std::pair<const Def*, fe::Vector<std::pair<const App*, const Def*>>> LowerToMem:
     const auto& loop_of = *out;
 
     const Def* drain = nullptr;
+    auto memo        = DefMap<bool>();
     for (auto consumer : consumers_[app]) {
         auto old_c = map_red(consumer->callee()->as<App>());
         auto cr    = old_c.ranks();
@@ -666,28 +715,38 @@ std::pair<const Def*, fe::Vector<std::pair<const App*, const Def*>>> LowerToMem:
         auto old_is = consumer->arg()->proj(2, 0)->projs(cr->nis);
         if (std::ranges::count(old_is, app) != 1) continue;
         u64 slot  = std::ranges::find(old_is, app) - old_is.begin();
-        auto seen = DefSet();
-        auto rest = [&](const Def* def) { return def != app && reaches(def, app, seen); };
-        if (reaches(consumer->callee(), app, seen) || rest(consumer->arg()->proj(2, 1))
+        auto rest = [&](const Def* def) { return def != app && reaches(def, app, memo); };
+        if (reaches(consumer->callee(), app, memo) || rest(consumer->arg()->proj(2, 1))
             || std::ranges::any_of(old_is, rest))
             continue;
         auto cc   = rewrite(consumer->callee())->as<App>();
         auto c    = map_red(cc);
         auto plan = PeCpu{};
         auto gen  = PeGeneric{};
-        if (pe_cpu_plan(cc, &plan) == w.lit_tt() || !pe_generic_plan(cc, &gen, true)) continue;
+        if (pe_cpu_plan(cc, &plan, true) == w.lit_tt() || !pe_generic_plan(cc, &gen, true)) continue;
         u64 rn = cr->nloops();
         if (Lit::isa(c.Ris->proj(cr->nis, slot)) != pr.ro || !Check::test_alpha(c.Sis->proj(cr->nis, slot), mr.So)
             || !Check::test_alpha(c.Tis->proj(cr->nis, slot), mr.To))
             continue;
         // Tie the loop of the consumer that reads each coordinate of the result to the tile; `levels_sink` checks it.
-        auto f_aff = gen.maps->proj(cr->nis, slot);
-        auto reads = lit_projs(w.app(w.app(w.annex<tensor::aff_perm>(), {c.Rn, mr.Ro}), f_aff)->proj(2, 1), pr.ro);
+        auto f_aff                             = gen.maps->proj(cr->nis, slot);
+        auto axes                              = w.app(w.app(w.annex<tensor::aff_axes>(), {c.Rn, mr.Ro}), f_aff);
+        auto [distinct, loops, scales, shifts] = axes->projs<4>();
+        auto reads                             = lit_projs(loops, pr.ro);
+        auto sc = lit_projs(scales, pr.ro), sh = lit_projs(shifts, pr.ro);
         auto tied = DefVec(rn, w.lit_ff()), ploop = DefVec(rn, w.lit_nat_0());
-        bool ok = reads.has_value();
+        auto scale = DefVec(rn, w.lit_nat_1()), shift = DefVec(rn, w.lit_nat_0());
+        bool ok = distinct == w.lit_tt() && reads && sc && sh;
         for (u64 e = 0; e != pr.ro && ok; ++e) {
             u64 d = (*reads)[e];
-            if ((ok = d < rn && tied[d] == w.lit_ff())) tied[d] = w.lit_tt(), ploop[d] = w.lit_nat(loop_of[e]);
+            // A loop that reads a coordinate as it is must also span all of it, since a tile then runs over it
+            // unclamped.
+            if ((*sc)[e] == 1 && (*sh)[e] == 0 && !Check::test_alpha(c.Sr->proj(rn, d), mr.So->proj(pr.ro, e)))
+                ok = false;
+            tied[d]  = w.lit_tt();
+            ploop[d] = w.lit_nat(loop_of[e]);
+            scale[d] = w.lit_nat((*sc)[e]);
+            shift[d] = w.lit_nat((*sh)[e]);
         }
         for (u64 d = 0; d != rn && ok; ++d)
             ok = tied[d] == w.lit_tt() ? d <= cr->ro || Lit::isa(gen.lanes) != 0
@@ -720,7 +779,7 @@ std::pair<const Def*, fe::Vector<std::pair<const App*, const Def*>>> LowerToMem:
         sink            = w.app(sink, {c.So, c.Sr});
         sink            = w.app(sink, {memcomb, c.init, merge, gen.lanes});
         sink            = w.app(sink, {c.map_out, gen.maps, gen.maps->proj(cr->nis, slot)});
-        sink            = w.app(sink, {w.tuple(tied), w.tuple(ploop), dim_loop});
+        sink            = w.app(sink, {w.tuple(tied), w.tuple(ploop), w.tuple(scale), w.tuple(shift), dim_loop});
         sink            = w.app(sink, tree_of);
         sink            = w.app(sink, {out, xs});
         auto both       = w.app(w.annex<tensor::levels_drain_both>(), {mr.To, mr.Ro, mr.So});
@@ -739,7 +798,7 @@ const Def* LowerToMem::drained(const App* app) {
     return filled ? apply_post(app, filled->proj(2, 0), filled->proj(2, 1)) : nullptr;
 }
 
-std::array<const Def*, 4> LowerToMem::pe_slots(const App* app,
+std::array<const Def*, 5> LowerToMem::pe_slots(const App* app,
                                                const Def* Rn,
                                                const Def* Ris,
                                                const Def* Sis,
@@ -747,60 +806,53 @@ std::array<const Def*, 4> LowerToMem::pe_slots(const App* app,
                                                const Def* maps,
                                                const Def* a,
                                                bool may_fuse) {
-    auto& w     = new_world();
     auto old_is = app->arg()->proj(2, 0);
     auto ai     = Lit::as(a);
-    auto fills  = std::array<const Def*, 2>{};
-    auto kinds  = std::array<bool, 2>{};
+    auto staged = std::array<std::optional<Staged>, 2>{};
     // One staged slot per contraction: the policy bands the loop it reads, which the other slot's producer would not
     // read.
     for (auto s : {ai, 1 - ai})
-        if (may_fuse) {
-            std::tie(fills[s], kinds[s]) = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), 2);
-            if (fills[s]) break;
-        }
-    auto xs = DefVec(2), sis = DefVec(2), prods = DefVec(2), fuse = DefVec(2);
-    for (size_t i = 0; i != 2; ++i) {
-        auto r = Ris->proj(2, i), T = Tis->proj(2, i);
-        fuse[i] = w.lit_nat(fills[i] ? 1 + kinds[i] : 0);
-        if (fills[i]) {
-            // The slot's buffer is never read; it only fills the call's signature.
-            auto shape = w.tuple(DefVec(*Lit::isa(r), [&](size_t) { return w.lit_nat(2); }));
-            xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
-            sis[i]     = shape;
-            prods[i]   = fills[i];
-        } else {
-            xs[i] = rewrite(old_is->proj(2, i));
-            if (fuse_depth_ != 0) anchors_.emplace_back(xs[i]);
-            sis[i]   = Sis->proj(2, i);
-            prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
-        }
-    }
-    return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse)};
+        if (may_fuse && (staged[s] = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), true)))
+            break;
+    return slots(app, 2, Rn, Ris, Sis, Tis, maps, staged);
 }
 
-std::array<const Def*, 4> LowerToMem::generic_slots(const App* app,
+std::array<const Def*, 5> LowerToMem::generic_slots(const App* app,
                                                     const Def* Rn,
                                                     const Def* Ris,
                                                     const Def* Sis,
                                                     const Def* Tis,
                                                     const Def* maps) {
+    auto old_is = app->arg()->proj(2, 0);
+    auto nis    = map_red(app->callee()->as<App>()).ranks()->nis;
+    auto staged = fe::Vector<std::optional<Staged>>(nis);
+    for (size_t i = 0; i != nis; ++i)
+        staged[i] = fuse_producer(old_is->proj(nis, i), maps->proj(nis, i), Rn, Ris->proj(nis, i), false);
+    return slots(app, nis, Rn, Ris, Sis, Tis, maps, staged);
+}
+
+std::array<const Def*, 5> LowerToMem::slots(const App* app,
+                                            u64 nis,
+                                            const Def* Rn,
+                                            const Def* Ris,
+                                            const Def* Sis,
+                                            const Def* Tis,
+                                            const Def* maps,
+                                            std::span<const std::optional<Staged>> staged) {
     auto& w     = new_world();
     auto old_is = app->arg()->proj(2, 0);
-    auto ranks  = *map_red(app->callee()->as<App>()).ranks();
-    auto nis    = ranks.nis;
-    u64 kind    = ranks.rr == 0 ? 0 : 1;
-    auto xs = DefVec(nis), sis = DefVec(nis), prods = DefVec(nis), fuse = DefVec(nis);
+    auto xs = DefVec(nis), sis = DefVec(nis), prods = DefVec(nis), fuse = DefVec(nis), work = DefVec(nis);
     for (size_t i = 0; i != nis; ++i) {
         auto r = Ris->proj(nis, i), T = Tis->proj(nis, i);
-        auto fill = fuse_producer(old_is->proj(nis, i), maps->proj(nis, i), Rn, r, kind).first;
-        fuse[i]   = w.lit_nat(fill ? 1 : 0);
-        if (fill) {
+        auto& p = staged[i];
+        fuse[i] = w.lit_nat(p ? 1 + p->contraction : 0);
+        work[i] = w.lit_nat(p ? p->work : 0);
+        if (p) {
             // The slot's buffer is never read; it only fills the call's signature.
             auto shape = w.tuple(DefVec(*Lit::isa(r), [&](size_t) { return w.lit_nat(2); }));
             xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
             sis[i]     = shape;
-            prods[i]   = fill;
+            prods[i]   = p->prod;
         } else {
             xs[i] = rewrite(old_is->proj(nis, i));
             if (fuse_depth_ != 0) anchors_.emplace_back(xs[i]);
@@ -808,7 +860,8 @@ std::array<const Def*, 4> LowerToMem::generic_slots(const App* app,
             prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
         }
     }
-    return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse)};
+    auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris}), {maps, w.tuple(work)});
+    return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse), cheap};
 }
 
 const Def* LowerToMem::lower_pe_cpu(const App* app) {
@@ -819,7 +872,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto c    = rewrite(app->callee())->as<App>();
     auto mr   = map_red(c);
     auto plan = PeCpu{};
-    if (pe_cpu_plan(c, &plan) != w.lit_tt()) return nullptr;
+    if (pe_cpu_plan(c, &plan, true) != w.lit_tt()) return nullptr;
     log().i("tile the contraction over {} with tensor.run_levels", mr.Sr);
     // A run-time extent has no static bound until a `Split` gives it one; the sentinel only loses every `min`.
     u64 rn      = ranks->nloops();
@@ -827,11 +880,11 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto sizes  = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_nat(extent(d).value_or(0)); }));
     auto caps   = w.tuple(
         DefVec(rn, [&](size_t d) { return extent(d) ? w.lit_nat(*extent(d)) : w.annex<tensor::levels_unbounded>(); }));
-    auto dyn                    = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_bool(!extent(d)); }));
-    auto [levels, nlevels]      = cpu_levels(rn);
-    auto [xs, sis, prods, fuse] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
-    auto tree                   = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
-                                        {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, sizes, dyn, fuse});
+    auto dyn                           = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_bool(!extent(d)); }));
+    auto [levels, nlevels]             = cpu_levels(rn);
+    auto [xs, sis, prods, fuse, cheap] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
+    auto tree = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
+                      {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, sizes, dyn, fuse, cheap});
     if (levels) {
         auto n = w.lit_nat(nlevels);
         tree   = w.app(w.app(w.annex<tensor::sched_levels>(), {w.lit_nat(2), mr.Rn, n}),
@@ -850,9 +903,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto memcomb       = w.app(w.app(w.annex<btensor::lift_mem>(), {cTo, ins_ty, cTo}), mr.comb);
 
     // An epilogue that keeps the type runs in the leaf that ends a tile's reduction.
-    bool inner
-        = Check::test_alpha(mr.To, mr.Tp)
-       && !(ranks->nps == 0 && is_identity_post(old_mr.post));
+    bool inner = Check::test_alpha(mr.To, mr.Tp) && !(ranks->nps == 0 && is_identity_post(old_mr.post));
     if (inner) log().i("map the epilogue in the leaf that ends each tile's reduction");
     auto [drain, sunk] = sinks_of(app);
     const Def* run     = inner || drain ? w.annex<tensor::run_levels_post>() : w.annex<tensor::run_levels_with>();
@@ -893,9 +944,7 @@ std::array<const Def*, 3> LowerToMem::epilogue(const App* app) {
 const Def* LowerToMem::apply_post(const App* app, const Def* m, const Def* out) {
     auto& w     = new_world();
     auto old_mr = map_red(app->callee()->as<App>());
-    if (old_mr.ranks()->nps == 0
-        && is_identity_post(old_mr.post))
-        return out;
+    if (old_mr.ranks()->nps == 0 && is_identity_post(old_mr.post)) return out;
     auto mr      = map_red(rewrite(app->callee())->as<App>());
     auto post_is = rewrite(app->arg()->proj(2, 1));
 
@@ -936,16 +985,17 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     for (u64 d = 0; d != rn; ++d)
         if (!Lit::isa(mr.Sr->proj(rn, d))) return nullptr;
 
-    auto nis                    = ranks->nis;
-    auto [levels, nlevels]      = cpu_levels(rn);
-    auto N                      = w.lit_nat(nis);
-    auto [xs, sis, prods, fuse] = generic_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps);
-    bool inner                  = Check::test_alpha(mr.To, mr.Tp);
-    auto lanes                  = inner ? plan.lanes : w.lit_nat_0();
-    auto dyn                    = w.tuple(DefVec(rn, [&](size_t) { return w.lit_ff(); }));
-    auto tree = w.app(w.app(w.app(w.annex<tensor::generic_tree>(), {N, mr.Rn, mr.Ro}),
-                            {plan.red_unit, plan.out_unit, plan.wdim, plan.rdim, lanes, plan.bytes, plan.outer, fuse}),
-                      {mr.Sr, dyn});
+    auto nis                           = ranks->nis;
+    auto [levels, nlevels]             = cpu_levels(rn);
+    auto N                             = w.lit_nat(nis);
+    auto [xs, sis, prods, fuse, cheap] = generic_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps);
+    bool inner                         = Check::test_alpha(mr.To, mr.Tp);
+    auto lanes                         = inner ? plan.lanes : w.lit_nat_0();
+    auto dyn                           = w.tuple(DefVec(rn, [&](size_t) { return w.lit_ff(); }));
+    auto tree
+        = w.app(w.app(w.app(w.annex<tensor::generic_tree>(), {N, mr.Rn, mr.Ro}),
+                      {plan.red_unit, plan.out_unit, plan.wdim, plan.rdim, lanes, plan.bytes, plan.outer, fuse, cheap}),
+                {mr.Sr, dyn});
     if (levels)
         tree = w.app(w.app(w.app(w.annex<tensor::sched_with_levels>(), {N, mr.Rn, w.lit_nat(nlevels)}), levels), tree);
     log().i("tile the map-reduce over {} with tensor.run_levels{}", mr.Sr, levels ? " at the given levels" : "");
@@ -961,9 +1011,8 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto memcomb       = w.app(w.app(w.annex<btensor::lift_mem>(), {cTo, ins_ty, cTo}), mr.comb);
 
     // The leaves, which may also merge partial results, run an epilogue that keeps the type.
-    auto old_mr = map_red(app->callee()->as<App>());
-    bool plain
-        = ranks->nps == 0 && is_identity_post(old_mr.post);
+    auto old_mr        = map_red(app->callee()->as<App>());
+    bool plain         = ranks->nps == 0 && is_identity_post(old_mr.post);
     auto merge         = plan.merge ? w.app(w.annex<tensor::levels_merge>(), mr.To) : nullptr;
     merge              = merge ? w.app(merge, plan.merge)
                                : w.app(w.app(w.annex<btensor::lift_mem>(), {mr.To, mr.To, mr.To}),

@@ -17,3 +17,7 @@ let _ = refly.struc.e (tensor.monoid_of (core.wrap.sub 0, 0I32), ff);
 // Only a primitive operation states its laws: a function, even one that only applies a monoid, is none.
 lam fadd (x y: F32): F32 = math.arith.add math.mode.fast (x, y);
 let _ = refly.struc.e (tensor.monoid_of (fadd, 0.0:F32), ff);
+
+// A unit known only later leaves the question open.
+lam later (u: F32): Bool = tensor.monoid_of (math.arith.add math.mode.fast, u);
+let _ = refly.struc.e (later 0.0:F32, tt);

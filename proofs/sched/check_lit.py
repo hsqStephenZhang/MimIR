@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs `sched_check` on the schedule trees of every lit test that loads `tensor`.
 
-Usage: check_lit.py <repo> <mim> [<sched_check>]
+Usage: check_lit.py <repo> <mim> [<sched_check> [<log>]]
 Each test is compiled once per set of `-X` options its `RUN` lines pass to `%mim -p opt`.
 """
 import glob
@@ -39,8 +39,12 @@ def compile_one(job):
 
 with ThreadPoolExecutor(8) as pool:
     log = "".join(pool.map(compile_one, jobs))
+if len(sys.argv) > 4:
+    open(sys.argv[4], "w").write(log)
 result = subprocess.run([check], input=log, capture_output=True, text=True)
 lines = result.stdout.splitlines()
-print("\n".join(line for line in lines if not line.startswith("ok:")))
+print("\n".join(line for line in lines if not line.startswith(("ok:", "ok, rows:", "ok, ran on the heap:"))))
+for kind in ("ok:", "ok, rows:", "ok, ran on the heap:"):
+    print(sum(line.startswith(kind) for line in lines), kind[:-1])
 print(f"{len(jobs)} compilations")
 sys.exit(result.returncode)

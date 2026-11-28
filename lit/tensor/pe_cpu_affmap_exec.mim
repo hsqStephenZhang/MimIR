@@ -3,7 +3,7 @@
 // RUN: %t.exec
 
 // Access maps with floordiv, ceildiv and mod reach run_levels as tensor.Aff rows.
-// CHECK-COUNT-3: tile the contraction over (17, 19, 23) with tensor.run_levels
+// CHECK-COUNT-4: tile the contraction over (17, 19, 23) with tensor.run_levels
 plugin tensor;
 plugin core;
 plugin math;
@@ -29,3 +29,9 @@ extern fun gemm_ceil (a: tensor.Tensor 2 (17, 23) F32, b: tensor.Tensor 2 (12, 1
 extern fun gemm_mod (a: tensor.Tensor 2 (17, 23) F32, b: tensor.Tensor 2 (5, 19) F32): tensor.Tensor 2 (17, 19) F32 =
     return (tensor.map_reduce ((17, 19), (17, 19, 23)) @((F32, F32), (2, 2), ((17, 23), (5, 19))) (mac, 0:F32) map_o
         (map_a, tensor.aff_map @(3, 2, 1) (5, (tensor.affr (tensor.affa (d 2, tensor.aff_lit @(3, 1) 3), 0), d 1))) (a, b));
+
+// B's row `(k + off) mod 5`, the offset a run-time value: a symbol of the map, which the lowering tiles all the same.
+let e = tensor.affd @(3, 2);
+extern fun gemm_off (a: tensor.Tensor 2 (17, 23) F32, b: tensor.Tensor 2 (5, 19) F32, off: Nat): tensor.Tensor 2 (17, 19) F32 =
+    return (tensor.map_reduce ((17, 19), (17, 19, 23)) @((F32, F32), (2, 2), ((17, 23), (5, 19))) (mac, 0:F32) map_o
+        (map_a, tensor.aff_map @(3, 2, 2) ((off, 5), (tensor.affr (tensor.affa (e 2, tensor.aff_sym @(3, 2) 0₂), 1), e 1))) (a, b));

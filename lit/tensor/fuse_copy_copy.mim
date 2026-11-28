@@ -1,0 +1,14 @@
+// RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
+
+// A transpose of a flip fuses into one copy, which the product still reads through instead of computing it apart.
+// CHECK:     tile the contraction over (40, 17, 13) with tensor.run_levels
+// CHECK-NOT: tile the map-reduce over (13, 17)
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun tf (a: tensor.Tensor 2 (40, 13) F32, b: tensor.Tensor 2 (17, 13) F32): tensor.Tensor 2 (40, 17) F32 =
+    return (tensor.product_2d R (a, tensor.transpose (1₂, 0₂) (tensor.flip (17, 13) b)));

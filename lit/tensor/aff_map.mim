@@ -1,0 +1,24 @@
+// RUN: %mim %s -o -
+
+// `tensor.aff_map` builds canonical data: literal values inline into the rows, run-time ones stay symbols, and no-ops drop.
+plugin tensor;
+plugin refly;
+
+let d = tensor.affd @(2, 1);
+let x = tensor.aff_dim @(2, 0) 0₂;
+let y = tensor.aff_dim @(2, 0) 1₂;
+let _ = refly.struc.e (tensor.aff_map @(2, 2, 1) (3, (tensor.affm (d 0, 0), d 1)),
+                       tensor.aff_mk @(2, 2, 0) ((), (tensor.aff_mul @(2, 0) (x, tensor.aff_num @0 3), y)));
+// `x + 0`, `x · 1` and `x mod 1` reduce.
+let _ = refly.struc.e (tensor.aff_map @(2, 2, 1) (1, (tensor.affa (d 0, tensor.aff_lit @(2, 1) 0), tensor.affr (tensor.affm (d 1, 0), 0))),
+                       tensor.aff_mk @(2, 2, 0) ((), (x, tensor.aff_lit @(2, 0) 0)));
+// A run-time value stays a symbol.
+lam scaled (k: Nat): tensor.Aff (2, 1) = tensor.aff_map @(2, 1, 1) (k, tensor.affm (d 0, 0));
+lam expect (k: Nat): tensor.Aff (2, 1) =
+    tensor.aff_mk @(2, 1, 1) (k, tensor.aff_mul @(2, 1) (tensor.aff_dim @(2, 1) 0₂, tensor.aff_var @1 0₁));
+let _ = refly.alpha.e (scaled, expect);
+// The operand of `x · 0` drops with its symbols.
+lam dead (k: Nat): tensor.Aff (2, 1) =
+    tensor.aff_map @(2, 1, 2) ((k, 0), tensor.affm (tensor.affa (tensor.affd @(2, 2) 0, tensor.aff_sym @(2, 2) 0₂), 1));
+lam none (_: Nat): tensor.Aff (2, 1) = tensor.aff_mk @(2, 1, 0) ((), tensor.aff_lit @(2, 0) 0);
+let _ = refly.alpha.e (dead, none);

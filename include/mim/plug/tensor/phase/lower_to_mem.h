@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <optional>
+#include <span>
 #include <utility>
 
 #include <mim/def.h>
@@ -16,6 +18,13 @@ public:
     using RWPhase::RWPhase;
 
 private:
+    /// A producer staged in a consumer, with the facts of its `tensor.Tile`.
+    struct Staged {
+        const Def* prod;
+        bool contraction;
+        u64 work;
+    };
+
     void start() override;
     void validate();
     bool is_tensor_type(const Def*) const;
@@ -47,10 +56,11 @@ private:
     /// The result of the old map-reduce @p app whose accumulators `run_levels` left in @p out, with its epilogue
     /// applied.
     const Def* apply_post(const App* app, const Def* m, const Def* out);
-    /// The slots of the `run_levels_with` call for the old contraction @p app: `(xs, Sis, prods, fuse)`, where a
-    /// single-use map-reduce producing one input becomes a `tensor.fill_of` producer instead of a buffer.
-    /// `fuse#i` is `0` for a buffer, `1` for a producer without a contraction, and `2` for a contraction.
-    std::array<const Def*, 4> pe_slots(const App* app,
+    /// The slots of the `run_levels_with` call for the old contraction @p app: `(xs, Sis, prods, fuse, cheap)`, where
+    /// a producer of one input becomes its `tensor.Prod` instead of a buffer.
+    /// `fuse#i` is `0` for a buffer, `1` for a producer without a contraction, and `2` for a contraction, and `cheap`
+    /// is the `tensor.stage_cheap` of the slots.
+    std::array<const Def*, 5> pe_slots(const App* app,
                                        const Def* Rn,
                                        const Def* Ris,
                                        const Def* Sis,
@@ -58,19 +68,32 @@ private:
                                        const Def* maps,
                                        const Def* a,
                                        bool may_fuse);
-    /// The slots of the `run_levels_with` call for the old map-reduce @p app that is no contraction: `(xs, Sis, prods,
-    /// fuse)`, where a map-reduce producing an input becomes a `tensor.fill_of` producer and `fuse#i` is `1`.
-    std::array<const Def*, 4>
+    /// The slots of the `run_levels_with` call for the old map-reduce @p app that is no contraction, as pe_slots().
+    std::array<const Def*, 5>
     generic_slots(const App* app, const Def* Rn, const Def* Ris, const Def* Sis, const Def* Tis, const Def* maps);
+    /// The slots of pe_slots() and generic_slots() with the producers @p staged.
+    std::array<const Def*, 5> slots(const App* app,
+                                    u64 nis,
+                                    const Def* Rn,
+                                    const Def* Ris,
+                                    const Def* Sis,
+                                    const Def* Tis,
+                                    const Def* maps,
+                                    std::span<const std::optional<Staged>> staged);
     /// The levels of `-X tensor:cpu-levels=<sizes>/<sizes>/…` for a contraction over @p rn loops, or `nullptr`, and
     /// their number, since one level is no tuple of levels.
     std::pair<const Def*, u64> cpu_levels(u64 rn);
-    /// The `tensor.fill_of` producer for the old input @p input of a slot read through @p map, or `nullptr`, and
-    /// whether that producer is a contraction.
-    /// Whether `tensor.fuse_policy` stages a producer of the kind @p producer in a consumer of the kind @p consumer.
-    bool wants(u64 producer, u64 consumer);
-    std::pair<const Def*, bool>
-    fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, u64 consumer);
+    /// Whether `tensor.fuse_shared` stages a producer with the given facts, given how many consumers read @p input.
+    bool shares(const Def* input, bool contraction, u64 work, bool linear);
+    /// Whether `tensor.fuse_policy` stages a producer in a consumer that is a contraction if @p into.
+    bool wants(bool into);
+    /// Whether the axiom that the old App @p app applies has an annex `<axiom>_tile`.
+    bool tileable(const App* app);
+    /// The `tensor.Tile` of the old axiom App @p input by its annex `<axiom>_tile`, if the axiom has one.
+    const Def* tile_of(const App* input);
+    /// The producer for the old input @p input of a slot read through @p map, if it is staged in a consumer that is a
+    /// contraction if @p into.
+    std::optional<Staged> fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into);
     /// @p old_def lowered on its own, outside the consumer being lowered.
     const Def* whole(const Def* old_def);
     /// Whether the consumers of the map-reduce @p app read it from its tiles rather than have it staged in theirs.
@@ -122,6 +145,8 @@ private:
     fe::Vector<Lam*> pending_;
     /// Per-lam memo for the ops that consume a fresh memory (see LowerToMem::rewrite).
     DefMap<const Def*> fresh_memo_;
+    /// Per Axm, whether it has an annex `<axiom>_tile`.
+    DefMap<bool> tileable_;
     /// How many old Def%s use each old Def; a producer used once can be fused into its consumer.
     DefMap<u64> uses_;
     /// The map-reduces that read each old map-reduce.

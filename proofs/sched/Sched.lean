@@ -15,4 +15,8 @@ import Sched.Bounds
 import Sched.Heap
 import Sched.HMachine
 import Sched.HSafe
+import Sched.Layout
+import Sched.Out
+import Sched.Nest
 import Sched.HTest
+import Sched.Share

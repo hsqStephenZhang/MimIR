@@ -16,7 +16,8 @@
 
 namespace mim::plug::tensor::phase {
 
-/// `inner ∘ outer` for `inner: Aff (k, m)` and `outer: Aff (n, k)`: feeds the outer op's read coordinates for one input into the inner op's access map.
+/// `inner ∘ outer` for `inner: Aff (k, m)` and `outer: Aff (n, k)`: feeds the outer op's read coordinates for one input
+/// into the inner op's access map.
 static const Def* compose_map(World& w, const Def* inner, const Def* outer, const Def* n, const Def* k, const Def* m) {
     return w.app(w.app(w.annex<tensor::aff_compose>(), {n, k, m}), {inner, outer});
 }
@@ -236,16 +237,17 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
 
     auto new_nis_def = w.lit_nat(new_nis_nat);
 
-    // The fused map_reduce; the loop domain, output map, init and epilogue (including the epilogue inputs) are the outer's.
+    // The fused map_reduce; the loop domain, output map, init and epilogue (including the epilogue inputs) are the
+    // outer's.
     auto rebuild = [&](const Def* new_comb) {
-        auto res      = w.annex<tensor::map_reduce_post>();
-        res           = w.app(res, {new_nis_def, mr.nps});
-        res           = w.app(res, mr.meta);
-        res           = w.app(res, mr.shapes);
-        res           = w.app(res, {new_Tis, new_Ris, new_Sis, mr.Tps, mr.Rps, mr.Sps});
-        res           = w.app(res, {new_comb, mr.init, mr.post});
-        res           = w.app(res, mr.map_out);
-        res           = w.app(res, {new_maps, mr.post_maps});
+        auto res = w.annex<tensor::map_reduce_post>();
+        res      = w.app(res, {new_nis_def, mr.nps});
+        res      = w.app(res, mr.meta);
+        res      = w.app(res, mr.shapes);
+        res      = w.app(res, {new_Tis, new_Ris, new_Sis, mr.Tps, mr.Rps, mr.Sps});
+        res      = w.app(res, {new_comb, mr.init, mr.post});
+        res      = w.app(res, mr.map_out);
+        res      = w.app(res, {new_maps, mr.post_maps});
         return w.app(res, {new_is, post_is});
     };
 
@@ -264,7 +266,7 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
     // `outer_inputs[i]` is `value_<r>` when input i is the r-th fused input, and the
     // corresponding `new_in` slot otherwise. Each `inner_ret_<r>` closes over the prior
     // `value_<j>`s as free variables — those are bound by the dynamic call chain.
-    auto inputs_sigma        = w.sigma(slots.T);
+    auto inputs_sigma = w.sigma(slots.T);
     fe::Vector<u64> fused_indices;
     for (u64 i = 0; i < nis_nat; ++i)
         if (infos[i]) fused_indices.emplace_back(i);
@@ -293,6 +295,8 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
                 new_h->set(true, w.app(h, xs));
                 return rebuild(w.app(w.app(w.annex<tensor::fold_of>(), {mr.To, inputs_sigma}), {op, new_h}));
             }
+            // A copy of a copy stays one, so that a consumer still reads it through.
+            if (!map && xs == in) return rebuild(w.app(w.annex<tensor::copy>(), mr.To));
             new_h->set(true, map ? w.app(mr.comb->as<App>()->arg(), xs) : xs);
             return rebuild(w.app(w.app(w.annex<tensor::map_of>(), {mr.To, inputs_sigma}), new_h));
         }
@@ -326,7 +330,8 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
     return rebuild(new_comb);
 }
 
-/// Is `map` the row-major reshape read `tensor.reshape_aff (s_in, s_out)` - the map that reads a PACKED producer (its output strip-mined to `s_in`) at the unpacked coordinates `s_out`?
+/// Is `map` the row-major reshape read `tensor.reshape_aff (s_in, s_out)` - the map that reads a PACKED producer (its
+/// output strip-mined to `s_in`) at the unpacked coordinates `s_out`?
 static bool
 is_unpack_read(World& w, const Def* map, const Def* r_in, const Def* s_in, const Def* r_out, const Def* s_out) {
     auto expected = w.app(w.app(w.annex<tensor::reshape_aff>(), {r_in, r_out}), {s_in, s_out});
@@ -439,7 +444,7 @@ const Def* Fuse::fuse_epilogue(const App* callee, const Def* arg) {
     auto to_cell = [&](const Def* m, const Def* R) {
         return to_cells ? compose_map(w, m, to_cells, mr.Ris->proj(nis_nat, k0), mr.Ro, R) : m;
     };
-    auto eps     = Slots();
+    auto eps = Slots();
     for (u64 j = 0; j < i_nps_nat; ++j)
         eps.push(im.Tps->proj(i_nps_nat, j), im.Rps->proj(i_nps_nat, j), im.Sps->proj(i_nps_nat, j),
                  im.post_maps->proj(i_nps_nat, j), i_ps->proj(i_nps_nat, j));
@@ -472,15 +477,15 @@ const Def* Fuse::fuse_epilogue(const App* callee, const Def* arg) {
 
     // The producer, keeping its loop nest untouched; only the epilogue (inputs) and the out-element
     // type change.
-    auto res      = w.annex<tensor::map_reduce_post>();
-    res           = w.app(res, {im.nis, w.lit_nat(new_nps)});
-    res           = w.app(res, {im.To, mr.Tp, im.Ro, im.Rn, im.TSched});
-    res           = w.app(res, im.shapes);
-    res           = w.app(res, {im.Tis, im.Ris, im.Sis, w.tuple(eps.T), w.tuple(eps.R), w.tuple(eps.S)});
-    res           = w.app(res, {im.comb, im.init, fused_post});
-    res           = w.app(res, im.map_out);
-    res           = w.app(res, {im.maps, w.tuple(eps.maps)});
-    res           = w.app(res, {i_is, w.tuple(eps.is)});
+    auto res = w.annex<tensor::map_reduce_post>();
+    res      = w.app(res, {im.nis, w.lit_nat(new_nps)});
+    res      = w.app(res, {im.To, mr.Tp, im.Ro, im.Rn, im.TSched});
+    res      = w.app(res, im.shapes);
+    res      = w.app(res, {im.Tis, im.Ris, im.Sis, w.tuple(eps.T), w.tuple(eps.R), w.tuple(eps.S)});
+    res      = w.app(res, {im.comb, im.init, fused_post});
+    res      = w.app(res, im.map_out);
+    res      = w.app(res, {im.maps, w.tuple(eps.maps)});
+    res      = w.app(res, {i_is, w.tuple(eps.is)});
 
     if (unpack) {
         // The fused op still materializes PACKED; re-wrap it in the unpacking reshape — expanded
@@ -517,7 +522,7 @@ const Def* Fuse::fuse_read_through(const App* callee, const Def* arg) {
     auto [is, ps] = arg->projs<2>();
 
     bool changed = false;
-    auto rewire  = [&](u64 n, const Def* Rd, const Def* Ts, const Def* Rs, const Def* Ss, const Def* ms, const Def* vs) {
+    auto rewire = [&](u64 n, const Def* Rd, const Def* Ts, const Def* Rs, const Def* Ss, const Def* ms, const Def* vs) {
         auto slots = Slots();
         for (u64 i = 0; i < n; ++i) {
             auto T = Ts->proj(n, i), R = Rs->proj(n, i), S = Ss->proj(n, i);

@@ -197,9 +197,9 @@ const Def* normalize_if_static(const Def*, const Def*, const Def* arg) {
 }
 
 const Def* normalize_fastest_axis(const Def*, const Def*, const Def* arg) {
-    // `tensor.fastest_axis (r, t)` names the fastest-varying (unit-stride) axis of the tensor actually read once `fuse_tensor`'s read-through has absorbed a pure re-indexed read behind `t`:
-    // without one, `t`'s own last axis; behind one, the loop the last row of the read's access map is, if it is one.
-    // Unknown answers the sentinel `r`.
+    // `tensor.fastest_axis (r, t)` names the fastest-varying (unit-stride) axis of the tensor actually read once
+    // `fuse_tensor`'s read-through has absorbed a pure re-indexed read behind `t`: without one, `t`'s own last axis;
+    // behind one, the loop the last row of the read's access map is, if it is one. Unknown answers the sentinel `r`.
     auto& w     = arg->world();
     auto [r, t] = arg->projs<2>();
     auto r_l    = Lit::isa<u64>(r);
@@ -231,9 +231,13 @@ const Def* normalize_vec_width(const Def*, const Def*, const Def* arg) {
 
 namespace {
 
-/// Rebuilds an `Aff` with its literal values in its rows and its run-time values as symbols, in the order they first occur.
+/// Rebuilds an `Aff` with its literal values in its rows and its run-time values as symbols, in the order they first
+/// occur.
 class AffCanon {
 public:
+    using E = AffE_ctor;
+    using K = AffK_ctor;
+
     AffCanon(World& w, const Def* n, const Def* vals, size_t s)
         : w_(w)
         , n_(n)
@@ -245,46 +249,66 @@ public:
         if (!inj) return false;
         auto v = inj->value();
         switch (inj->index()) {
-            case 0: return true;
-            case 1:
-            case 2: return sym(value(inj)), true;
-            case 3:
-            case 8: return scan(v->proj(2, 0)) && scan(v->proj(2, 1));
+            case E::Dim: return Lit::isa(v).has_value();
+            case E::Sym:
+            case E::Lit: {
+                auto c = value(inj, E::Lit);
+                if (!c) return false;
+                dirty_ |= Lit::isa(c).has_value() != (inj->index() == E::Lit);
+                return sym(c), true;
+            }
+            case E::Add:
+            case E::Sub:
+                dirty_ |= zero(v->proj(2, 1)) || (inj->index() == E::Add && zero(v->proj(2, 0)));
+                return scan(v->proj(2, 0)) && scan(v->proj(2, 1));
             default: {
                 auto k = decode(v->proj(2, 1));
-                if (!k) return false;
-                sym(value(k));
+                auto c = k ? value(k, K::Num) : nullptr;
+                if (!c) return false;
+                auto l = Lit::isa(c);
+                dirty_ |= l.has_value() != (k->index() == K::Num) || l == 1 || (l == 0 && inj->index() == E::Mul);
+                // `build` drops the operand of `x · 0` and `x mod 1`, so its symbols must not reach `vals`.
+                if ((l == 0 && inj->index() == E::Mul) || (l == 1 && inj->index() == E::Mod)) return true;
+                sym(c);
                 return scan(v->proj(2, 0));
             }
         }
     }
 
     const Def* build(const Def* e) {
-        auto inj = decode(e);
-        auto v   = inj->value();
+        auto inj  = decode(e);
+        auto v    = inj->value();
+        auto zero = ctor<tensor::aff_lit>(w_.lit_nat_0());
         switch (inj->index()) {
-            case 0: return ctor<tensor::aff_dim>(v);
-            case 1:
-            case 2: {
-                auto c = value(inj);
+            case E::Dim: return ctor<tensor::aff_dim>(v);
+            case E::Sym:
+            case E::Lit: {
+                auto c = value(inj, E::Lit);
                 return Lit::isa(c) ? ctor<tensor::aff_lit>(c) : ctor<tensor::aff_sym>(idx(index(c)));
             }
-            case 3: return ctor<tensor::aff_add>({build(v->proj(2, 0)), build(v->proj(2, 1))});
-            case 8: return ctor<tensor::aff_sub>({build(v->proj(2, 0)), build(v->proj(2, 1))});
+            case E::Add: {
+                auto x = build(v->proj(2, 0)), y = build(v->proj(2, 1));
+                return x == zero ? y : y == zero ? x : ctor<tensor::aff_add>({x, y});
+            }
+            case E::Sub: {
+                auto x = build(v->proj(2, 0)), y = build(v->proj(2, 1));
+                return y == zero ? x : ctor<tensor::aff_sub>({x, y});
+            }
             default: {
-                auto c = value(decode(v->proj(2, 1)));
-                auto l = Lit::isa(c);
+                auto c  = value(decode(v->proj(2, 1)), K::Num);
+                auto l  = Lit::isa(c);
+                auto op = inj->index();
                 // `x · 0` reads index 0 along a broadcast axis; a factor or divisor 1 is no operation.
-                if (inj->index() == 4 && l == 0) return ctor<tensor::aff_lit>(w_.lit_nat_0());
+                if ((op == E::Mul && l == 0) || (op == E::Mod && l == 1)) return zero;
                 auto x = build(v->proj(2, 0));
-                if (inj->index() < 7 && l == 1) return x;
+                if (op != E::Mod && l == 1) return x;
                 auto s    = w_.lit_nat(syms_.size());
                 auto coef = l ? w_.app(w_.app(w_.annex<tensor::aff_num>(), s), c)
                               : w_.app(w_.app(w_.annex<tensor::aff_var>(), s), idx(index(c)));
-                switch (inj->index()) {
-                    case 4: return ctor<tensor::aff_mul>({x, coef});
-                    case 5: return ctor<tensor::aff_fdiv>({x, coef});
-                    case 6: return ctor<tensor::aff_cdiv>({x, coef});
+                switch (op) {
+                    case E::Mul: return ctor<tensor::aff_mul>({x, coef});
+                    case E::FDiv: return ctor<tensor::aff_fdiv>({x, coef});
+                    case E::CDiv: return ctor<tensor::aff_cdiv>({x, coef});
                     default: return ctor<tensor::aff_mod>({x, coef});
                 }
             }
@@ -292,17 +316,28 @@ public:
     }
 
     const DefVec& syms() const { return syms_; }
+    /// Whether the canonical form differs from the input with values @p vals beyond its symbols.
+    bool dirty() const { return dirty_; }
 
 private:
+    /// Whether @p e is the literal 0, which an addition drops.
+    bool zero(const Def* e) const {
+        auto inj = decode(e);
+        if (!inj || (inj->index() != E::Lit && inj->index() != E::Sym)) return false;
+        auto c = value(inj, E::Lit);
+        return c && Lit::isa(c) == 0;
+    }
     static const Inj* decode(const Def* e) {
         auto name = e->isa<Name>();
         return name ? name->op()->isa<Inj>() : nullptr;
     }
-    /// The value of a `Num`/`Lit` (index 0 resp. 2) or the value a `Var`/`Sym` refers to.
-    const Def* value(const Inj* k) const {
-        auto v = k->value();
-        if (k->index() == 0 || k->index() == 2) return v;
-        return vals_->proj(s_, *Lit::isa(v));
+    /// The value of the case @p literal (`Num` resp. `Lit`), or the value the other case refers to if its index is a
+    /// literal.
+    const Def* value(const Inj* x, nat_t literal) const {
+        auto v = x->value();
+        if (x->index() == literal) return v;
+        auto j = Lit::isa(v);
+        return j && *j < s_ ? vals_->proj(s_, *j) : nullptr;
     }
     void sym(const Def* v) {
         if (!Lit::isa(v) && std::ranges::find(syms_, v) == syms_.end()) syms_.emplace_back(v);
@@ -324,83 +359,50 @@ private:
     const Def* vals_;
     size_t s_;
     DefVec syms_;
+    bool dirty_ = false;
 };
+
+/// The canonical `tensor.Aff (n, m)` with the rows @p rows over the values @p vals, or `nullptr` unless they decode.
+const Def* canon_aff(const Def* n, const Def* m, const Def* s, const Def* vals, const Def* rows) {
+    auto& w = n->world();
+    auto r  = Lit::isa(m);
+    auto ns = Lit::isa(s);
+    if (!r || !ns) return nullptr;
+    auto canon = AffCanon(w, n, vals, *ns);
+    for (size_t j = 0; j != *r; ++j)
+        if (!canon.scan(rows->proj(*r, j))) return nullptr;
+    // Already canonical: its values are the symbols, in order, and no row folds.
+    auto same = !canon.dirty() && canon.syms().size() == *ns
+             && std::ranges::equal(canon.syms(), DefVec(*ns, [&](size_t k) { return vals->proj(*ns, k); }));
+    if (same) return w.app(w.app(w.annex<tensor::aff_mk>(), {n, m, s}), {vals, rows});
+    auto new_rows = DefVec(*r, [&](size_t j) { return canon.build(rows->proj(*r, j)); });
+    auto mk       = w.app(w.annex<tensor::aff_mk>(), {n, m, w.lit_nat(canon.syms().size())});
+    return w.app(mk, {w.tuple(canon.syms()), w.tuple(new_rows)});
+}
 
 } // namespace
 
-const Def* pe_cpu_plan(const App* callee, PeCpu* plan) {
-    auto& w = callee->world();
-    // `run_levels` tiles for a CPU; a GPU pipeline launches the contraction as a kernel instead.
-    if (!w.driver().arg_nat("tensor", "pe-cpu").value_or(1) || w.driver().is_loaded("gpu")) return w.lit_ff();
-    auto mr    = map_red(callee);
-    auto ranks = mr.ranks();
-    if (!ranks) return nullptr;
-    if (ranks->ro < 2 || ranks->rr != 1 || ranks->nis != 2) return w.lit_ff();
-    u64 ro = ranks->ro;
-    u64 rn = ranks->nloops();
-    // Extents may be run-time values; `run_levels` splits those with `Loop` or `Peel` and computes edge tiles in
-    // scratch.
-    if (!lit_projs(mr.Ris, 2)) return nullptr;
-    for (u64 d = 0; d != rn; ++d)
-        if (Lit::isa(mr.Sr->proj(rn, d)) == 0) return w.lit_ff();
-    if (mr.To == w.type_nat()) return w.lit_ff();
-    auto bytes = Lit::isa(w.app(w.annex(core::trait::size), mr.To));
-    if (!bytes) return mr.To->is_closed() ? w.lit_ff() : nullptr;
-    if (*bytes == 0 || !Check::test_alpha(mr.init->type(), mr.To)) return w.lit_ff();
-    if (!Check::test_alpha(mr.TSched, w.annex<btensor::SchedT>())) return w.lit_ff();
-    // An explicit schedule such as `dot_schedule` stays.
-    if (!Check::test_alpha(mr.sched, w.app(w.annex<btensor::mk_sched>(), {mr.Rn, w.lit_nat_0()}))) return w.lit_ff();
-
-    // The output is a permutation of the parallel loops; only the identity also handles run-time extents, so a
-    // permutation waits for literal ones.
-    auto raw = btensor::MapRedPost::of(callee);
-    // Maps a generic impl builds from its parameters decide once they are literals.
-    for (auto aff : {raw.map_out, raw.maps->proj(2, 0), raw.maps->proj(2, 1)})
-        if (aff->isa<Name>() && !aff_static(aff)) return nullptr;
-    auto loops = out_loops(raw.map_out, mr.Rn, mr.Ro);
-    if (!loops) return w.lit_ff();
-    bool perm = false;
-    for (u64 k = 0; k != ro; ++k) {
-        if (mr.So->proj(ro, k) != mr.Sr->proj(rn, (*loops)[k])) return w.lit_ff();
-        perm |= (*loops)[k] != k;
-    }
-    if (perm)
-        for (u64 d = 0; d != rn; ++d)
-            if (!Lit::isa(mr.Sr->proj(rn, d))) return nullptr;
-
-    auto affs = raw.maps->projs<2>();
-    for (size_t i = 0; i != 2; ++i) {
-        auto aff = aff_canon(affs[i], mr.Rn, mr.Ris->proj(2, i));
-        if (!aff) return affs[i]->is_closed() ? w.lit_ff() : nullptr;
-        affs[i] = aff;
-    }
-    auto facts = w.app(w.annex<tensor::cpu_facts>(), {mr.Rn, mr.Ro, mr.Ris->proj(2, 0), mr.Ris->proj(2, 1)});
-    auto [covers, a, dep, unit_b] = w.app(facts, {affs[0], affs[1]})->projs<4>();
-    if (covers != w.lit_tt()) return w.lit_ff();
-    if (plan) *plan = {*bytes, a, dep, unit_b, w.tuple({affs[0], affs[1]})};
-    return w.lit_tt();
-}
-
 namespace {
 
-// Whether `body`, an application of `⊕`, reassociates exactly or by its math mode and has `init` as its unit.
-bool monoid(const Def* body, const Def* init) {
-    auto& w   = body->world();
+// Whether the primitive `op` reassociates exactly or by its math mode and has `init` as its unit.
+bool monoid_op(const Def* op, const Def* init) {
+    auto& w   = op->world();
     auto unit = [&](f64 v) {
         auto width = math::isa_f(init->type());
         return width && init == math::lit_f(w, *width, v);
     };
-    if (auto ar = Axm::isa<math::arith>(body)) {
-        auto mode = Lit::isa(ar->callee()->as<App>()->callee()->as<App>()->arg());
-        if (!mode || !(*mode & std::to_underlying(math::Mode::reassoc))) return false;
+    // The primitive with its mode and implicit applied; its mode is the first of them.
+    auto mode = [&]() { return Lit::isa(op->as<App>()->callee()->as<App>()->arg()); };
+    if (auto ar = Axm::isa<math::arith, 1>(op)) {
+        if (!mode() || !(*mode() & std::to_underlying(math::Mode::reassoc))) return false;
         return (ar.id() == math::arith::add && unit(0.0)) || (ar.id() == math::arith::mul && unit(1.0));
     }
-    if (auto ex = Axm::isa<math::extrema>(body)) {
+    if (auto ex = Axm::isa<math::extrema, 1>(op)) {
         bool max = ex.id() == math::extrema::iM || ex.id() == math::extrema::IM;
         return unit(max ? -std::numeric_limits<f64>::infinity() : std::numeric_limits<f64>::infinity());
     }
-    if (auto wr = Axm::isa<core::wrap>(body)) {
-        if (Lit::isa(wr->callee()->as<App>()->callee()->as<App>()->arg()) != 0) return false;
+    if (auto wr = Axm::isa<core::wrap, 1>(op)) {
+        if (mode() != 0) return false;
         return (wr.id() == core::wrap::add && Lit::isa(init) == 0)
             || (wr.id() == core::wrap::mul && Lit::isa(init) == 1);
     }
@@ -419,72 +421,140 @@ const Def* reduce_monoid(const Def* comb, const Def* init) {
 
 } // namespace
 
-bool pe_generic_plan(const App* callee, PeGeneric* plan, bool bounded) {
+namespace {
+
+/// The rule `tensor.pe_select` picks for a map-reduce, with the canonical maps of its slots, its merge, and its element
+/// size.
+struct Selection {
+    bool decided     = false;
+    const Def* rule  = nullptr; ///< A `tensor.PeRule`, `nullptr` for its `None`.
+    const Def* maps  = nullptr;
+    const Def* merge = nullptr;
+    u64 bytes        = 0;
+
+    /// The payload of @p ctor if the rule is that one.
+    const Def* as(nat_t ctor) const {
+        auto inj = rule ? rule->as<Name>()->op()->as<Inj>() : nullptr;
+        return inj && inj->index() == ctor ? inj->value() : nullptr;
+    }
+};
+
+// C++ only gathers the literal facts; `tensor.pe_select` decides on them.
+Selection pick_rule(const App* callee, bool final, bool bounded) {
     auto& w    = callee->world();
     auto mr    = map_red(callee);
-    auto ranks = mr.ranks();
-    if (!ranks || ranks->ro < 1 || ranks->nis < 1) return false;
-    u64 ro = ranks->ro, rn = ranks->nloops(), nis = ranks->nis;
-    if (!lit_projs(mr.Ris, nis)) return false;
-    for (u64 d = ro; d != rn && !bounded; ++d)
-        if (!Lit::isa(mr.Sr->proj(rn, d))) return false;
-    if (mr.To == w.type_nat() || !Check::test_alpha(mr.init->type(), mr.To)) return false;
-
-    // The output is a permutation of the parallel loops, which only literal extents can tile.
     auto raw   = btensor::MapRedPost::of(callee);
-    auto loops = out_loops(raw.map_out, mr.Rn, mr.Ro);
-    if (!loops) return false;
-    u64 wdim = ro - 1;
-    for (u64 k = 0; k != ro; ++k) {
-        auto d = (*loops)[k];
-        if (mr.So->proj(ro, k) != mr.Sr->proj(rn, d)) return false;
-        if (d != k && !bounded)
-            for (u64 e = 0; e != rn; ++e)
-                if (!Lit::isa(mr.Sr->proj(rn, e))) return false;
-        if (k == ro - 1) wdim = d;
-    }
+    auto ranks = mr.ranks();
+    if (!ranks || !lit_projs(mr.Ris, ranks->nis)) return {final};
+    u64 nis = ranks->nis, ro = ranks->ro, rn = ranks->nloops();
 
-    auto affs = raw.maps->projs(nis);
-    for (size_t i = 0; i != nis; ++i)
-        if (!(affs[i] = aff_canon(affs[i], mr.Rn, mr.Ris->proj(nis, i)))) return false;
+    // A fact that fails while it may still change keeps the choice open, else a generic impl would decide for good.
+    bool open  = false;
+    auto check = [&](bool ok, Defs deps) {
+        open |= !ok && !w.tuple(deps)->is_closed();
+        return ok;
+    };
+    bool decoded = true;
+    auto data    = [&](const Def* aff, const Def* R) {
+        auto d = aff_canon(aff, mr.Rn, R);
+        open |= !aff->is_closed() && (!d || !final);
+        decoded &= d != nullptr;
+        return d;
+    };
+
+    auto size    = Lit::isa(w.app(w.annex(core::trait::size), mr.To));
+    auto cpu     = w.driver().arg_nat("tensor", "pe-cpu").value_or(1) && !w.driver().is_loaded("gpu");
+    auto typed   = check(Check::test_alpha(mr.init->type(), mr.To), {mr.init->type(), mr.To});
+    auto sched   = w.app(w.annex<btensor::mk_sched>(), {mr.Rn, w.lit_nat_0()});
+    auto dflt    = check(Check::test_alpha(mr.TSched, w.annex<btensor::SchedT>()) && Check::test_alpha(mr.sched, sched),
+                         {mr.TSched, mr.sched});
+    auto map_out = data(raw.map_out, mr.Ro);
+    auto affs    = DefVec(nis, [&](size_t i) { return data(raw.maps->proj(nis, i), mr.Ris->proj(nis, i)); });
+    check(size.has_value(), {mr.To});
+    if (open && !final) return {};
+    if (!decoded) return {true};
+
+    auto loops = out_loops(map_out, mr.Rn, mr.Ro);
+    auto lv    = DefVec(ro, w.lit_nat_0());
+    auto eq    = DefVec(ro, w.lit_ff());
+    for (u64 k = 0; k != ro && loops; ++k) {
+        auto so = mr.So->proj(ro, k), sr = mr.Sr->proj(rn, (*loops)[k]);
+        lv[k] = w.lit_nat((*loops)[k]);
+        eq[k] = w.lit_bool(check(so == sr, {so, sr}));
+    }
+    auto lit_ext  = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)).has_value()); });
+    auto zero_ext = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)) == 0); });
     auto reads = DefVec(nis), units = DefVec(nis);
     for (size_t i = 0; i != nis; ++i) {
         auto R    = mr.Ris->proj(nis, i);
-        reads[i]  = w.app(w.app(w.annex<tensor::aff_reads>(), {mr.Rn, R}), affs[i]);
-        auto unit = w.app(w.annex<tensor::aff_unit>(), {mr.Rn, R});
+        reads[i]  = w.app(w.app(w.annex<tensor::aff_reads_raw>(), {mr.Rn, R}), affs[i]);
+        auto unit = w.app(w.annex<tensor::aff_unit_raw>(), {mr.Rn, R});
         units[i]  = w.tuple(DefVec(rn, [&](size_t d) { return w.app(unit, {affs[i], w.lit_idx(rn, d)}); }));
     }
-    auto facts = w.app(w.app(w.annex<tensor::generic_facts>(), {mr.nis, mr.Rn}),
-                       {mr.Ro, w.lit_nat(wdim), w.tuple(reads), w.tuple(units)});
-    auto [red_unit, out_unit, rdim, outer] = facts->projs<4>();
-    if (!Lit::isa(red_unit) || !Lit::isa(out_unit) || !Lit::isa(rdim) || !Lit::isa(outer)) return false;
+    // Only `Generic` asks for a monoid, and it is selected under `final` alone.
     auto merge = reduce_monoid(mr.comb, mr.init);
-    auto bytes = Lit::isa(w.app(w.annex(core::trait::size), mr.To));
-    u64 lanes  = merge && bytes && *bytes != 0 ? btensor::vec_regs(w.driver()).bytes / *bytes : 0;
-    if (plan)
-        *plan = {w.tuple(affs), red_unit, out_unit, w.lit_nat(wdim), rdim, merge, w.lit_nat(lanes), w.lit_nat(bytes.value_or(0)), outer};
+    if (open && !final) return {};
+
+    auto sel = w.app(w.annex<tensor::pe_select>(), {mr.nis, mr.Rn, mr.Ro});
+    sel      = w.app(sel, {w.lit_bool(cpu), w.lit_nat(size.value_or(0)), w.lit_nat(btensor::vec_regs(w.driver()).bytes),
+                           w.lit_bool(mr.To != w.type_nat()), w.lit_bool(typed), w.lit_bool(dflt),
+                           w.lit_bool(merge != nullptr), w.lit_bool(bounded)});
+    sel      = w.app(w.app(sel, w.tuple(lit_ext)), w.tuple(zero_ext));
+    sel      = w.app(sel, {w.lit_bool(loops.has_value()), w.tuple(lv), w.tuple(eq)});
+    auto rule = w.app(w.app(sel, w.tuple(reads)), w.tuple(units));
+    // Facts that are no literals leave the rule open; a lowering takes them as failed.
+    if (!rule->isa<Name>()) {
+        if (final) w.log().w("pe_select stays stuck on literal facts of the map-reduce over {}", mr.Sr);
+        return {final};
+    }
+    auto res = Selection{true, rule, w.tuple(affs), merge, size.value_or(0)};
+    if (res.as(PeRule_ctor::None)) res.rule = nullptr;
+    return res;
+}
+
+} // namespace
+
+const Def* pe_cpu_plan(const App* callee, PeCpu* plan, bool final) {
+    auto& w  = callee->world();
+    auto sel = pick_rule(callee, final, false);
+    if (!sel.decided) return final ? w.lit_ff() : nullptr;
+    auto cpu = sel.as(PeRule_ctor::Cpu);
+    if (!cpu) return w.lit_ff();
+    auto [a, dep, unit_b] = cpu->projs<3>();
+    if (plan) *plan = {sel.bytes, a, dep, unit_b, sel.maps};
+    return w.lit_tt();
+}
+
+bool pe_generic_plan(const App* callee, PeGeneric* plan, bool bounded) {
+    auto& w  = callee->world();
+    auto sel = pick_rule(callee, true, bounded);
+    auto gen = sel.as(PeRule_ctor::Generic);
+    if (!gen) return false;
+    auto [red_unit, out_unit, wdim, rdim, outer, lanes] = gen->projs<6>();
+    if (plan) *plan = {sel.maps, red_unit, out_unit, wdim, rdim, sel.merge, lanes, w.lit_nat(sel.bytes), outer};
     return true;
 }
 
 const Def* aff_canon(const Def* aff, const Def* n, const Def* m) {
-    auto& w   = aff->world();
-    auto name = aff->isa<Name>();
-    auto r    = Lit::isa(m);
-    if (!name || !r || name->op()->num_projs() != 3) return aff;
-    auto [s, vals, rows] = name->op()->projs<3>();
-    auto ns              = Lit::isa(s);
-    if (!ns) return aff;
-    auto canon = AffCanon(w, n, vals, *ns);
-    for (size_t j = 0; j != *r; ++j)
-        if (!canon.scan(rows->proj(*r, j))) return nullptr;
-    auto new_rows = DefVec(*r, [&](size_t j) { return canon.build(rows->proj(*r, j)); });
-    auto map      = w.app(w.annex<tensor::aff_map>(), {n, m, w.lit_nat(canon.syms().size())});
-    return w.app(map, {w.tuple(canon.syms()), w.tuple(new_rows)});
+    if (auto name = aff->isa<Name>(); name && name->op()->num_projs() == 3) {
+        auto [s, vals, rows] = name->op()->projs<3>();
+        return canon_aff(n, m, s, vals, rows);
+    }
+    return nullptr;
 }
 
-bool aff_static(const Def* aff) {
-    auto name = aff->isa<Name>();
-    return name && name->op()->proj(3, 2)->is_closed();
+const Def* normalize_aff_canonical(const Def*, const Def* c, const Def* f) {
+    auto [n, m] = c->as<App>()->args<2>();
+    return aff_canon(f, n, m);
+}
+
+// Rows that do not decode yet stay as they are, but as data, whose fields Mim code reads.
+const Def* normalize_aff_map(const Def*, const Def* c, const Def* arg) {
+    auto& w           = arg->world();
+    auto [n, m, s]    = c->as<App>()->args<3>();
+    auto [vals, rows] = arg->projs<2>();
+    if (auto canon = canon_aff(n, m, s, vals, rows)) return canon;
+    return w.app(w.app(w.annex<tensor::aff_mk>(), {n, m, s}), {vals, rows});
 }
 
 std::optional<fe::Vector<u64>> out_loops(const Def* map_out, const Def* Rn, const Def* Ro) {
@@ -492,7 +562,7 @@ std::optional<fe::Vector<u64>> out_loops(const Def* map_out, const Def* Rn, cons
     auto aff = aff_canon(map_out, Rn, Ro);
     auto ro  = Lit::isa(Ro);
     if (!aff || !ro) return {};
-    auto [ok, loops] = w.app(w.app(w.annex<tensor::aff_perm>(), {Rn, Ro}), aff)->projs<2>();
+    auto [ok, loops] = w.app(w.app(w.annex<tensor::aff_perm_raw>(), {Rn, Ro}), aff)->projs<2>();
     if (ok != w.lit_tt()) return {};
     return lit_projs(loops, *ro);
 }
@@ -511,17 +581,18 @@ bool aff_reads_once(const Def* aff, const Def* n, const Def* m) {
     auto& w = n->world();
     if (!Lit::isa(n) || !Lit::isa(m)) return false;
     auto data = aff_canon(aff, n, m);
-    return data && w.app(w.app(w.annex<tensor::aff_injective>(), {n, m}), data) == w.lit_tt();
+    return data && w.app(w.app(w.annex<tensor::aff_injective_raw>(), {n, m}), data) == w.lit_tt();
 }
 
 std::optional<u64> aff_last_dim(const Def* aff, const Def* n, const Def* m) {
+    auto& w   = n->world();
+    auto rn   = Lit::isa(n);
     auto r    = Lit::isa(m);
-    auto data = r && *r != 0 ? aff_canon(aff, n, m) : nullptr;
-    auto name = data ? data->isa<Name>() : nullptr;
-    auto row  = name ? name->op()->proj(3, 2)->proj(*r, *r - 1)->isa<Name>() : nullptr;
-    auto dim  = row ? row->op()->isa<Inj>() : nullptr;
-    if (!dim || dim->index() != 0) return {};
-    return Lit::isa(dim->value());
+    auto data = rn && r && *r != 0 ? aff_canon(aff, n, m) : nullptr;
+    if (!data) return {};
+    auto loop = Lit::isa(w.app(w.app(w.annex<tensor::aff_perm_raw>(), {n, m}), data)->proj(2, 1)->proj(*r, *r - 1));
+    if (!loop || *loop >= *rn) return {};
+    return loop;
 }
 
 const Def* aff_lam(const Def* f, const Def* n, const Def* m) {
@@ -549,11 +620,8 @@ btensor::MapRedPost map_red(const App* callee) {
 const Def* normalize_monoid_of(const Def*, const Def*, const Def* arg) {
     auto& w         = arg->world();
     auto [op, unit] = arg->projs<2>();
-    if (op->isa_mut<Lam>()) return w.lit_ff();
-    if (!op->is_closed()) return nullptr;
-    auto T     = unit->type();
-    auto probe = w.mut_lam(w.sigma({T, T}), T);
-    return w.lit_bool(monoid(w.app(op, probe->var()), unit));
+    if ((!op->isa_mut<Lam>() && !op->is_closed()) || !unit->is_closed()) return nullptr;
+    return w.lit_bool(monoid_op(op, unit));
 }
 
 const Def* normalize_id(const Def*, const Def*, const Def* arg) {
@@ -613,17 +681,18 @@ std::string show_elems(const Def* def, size_t n) {
 void show_tree(std::string& out, const Def* tree, size_t depth) {
     static constexpr std::array names = {"Leaf", "Split", "Reduce", "Pack", "Stage", "Alloc", "Switch"};
     static constexpr std::array modes = {"Fixed", "Loop", "Peel"};
-    auto indent                       = std::string(2 * depth, ' ');
-    auto name                         = tree->isa<Name>();
-    auto inj                          = name ? name->op()->isa<Inj>() : nullptr;
+    static_assert(names.size() == SchedTree_ctor::Switch + 1 && modes.size() == SplitMode_ctor::Peel + 1);
+    auto indent = std::string(2 * depth, ' ');
+    auto name   = tree->isa<Name>();
+    auto inj    = name ? name->op()->isa<Inj>() : nullptr;
     if (!inj || inj->index() >= names.size()) {
         out += std::format("{}{}\n", indent, tree);
-    } else if (inj->index() == 0) {
+    } else if (inj->index() == SchedTree_ctor::Leaf) {
         out += std::format("{}Leaf {}\n", indent, inj->value());
     } else {
         auto arg  = inj->value();
         auto n    = arg->num_projs();
-        auto kids = inj->index() == names.size() - 1 ? 2_u64 : 1_u64;
+        auto kids = inj->index() == SchedTree_ctor::Switch ? 2_u64 : 1_u64;
         auto args = std::vector<std::string>(n - kids);
         for (size_t i = 0; i != n - kids; ++i) {
             auto field = arg->proj(n, i);
@@ -662,30 +731,31 @@ namespace {
 /// A `tensor.AffE` in prefix notation, e.g. `add dim 0 mul dim 2 3`; a symbol without a static value stays `sym`.
 void show_aff(std::string& out, const Def* e, const Def* vals, size_t s) {
     static constexpr std::array ops = {"dim", "sym", "lit", "add", "mul", "fdiv", "cdiv", "mod", "sub"};
-    auto name                       = e->isa<Name>();
-    auto inj                        = name ? name->op()->isa<Inj>() : nullptr;
+    static_assert(ops.size() == AffE_ctor::Sub + 1);
+    auto name = e->isa<Name>();
+    auto inj  = name ? name->op()->isa<Inj>() : nullptr;
     if (!inj || inj->index() >= ops.size()) {
         out += " ?";
         return;
     }
     auto i = inj->index();
     auto v = inj->value();
-    if (i == 1) {
+    if (i == AffE_ctor::Sym) {
         auto k   = Lit::isa(v);
         auto val = k && *k < s ? Lit::isa(vals->proj(s, *k)) : std::nullopt;
         out += val ? std::format(" lit {}", *val) : std::string(" sym");
-    } else if (i < 3) {
+    } else if (i == AffE_ctor::Dim || i == AffE_ctor::Lit) {
         auto l = Lit::isa(v);
         out += l ? std::format(" {} {}", ops[i], *l) : std::string(" ?");
     } else {
         out += std::format(" {}", ops[i]);
         show_aff(out, v->proj(2, 0), vals, s);
-        if (i == 3 || i == 8) {
+        if (i == AffE_ctor::Add || i == AffE_ctor::Sub) {
             show_aff(out, v->proj(2, 1), vals, s);
         } else {
             auto k   = v->proj(2, 1)->isa<Name>();
             auto num = k ? k->op()->isa<Inj>() : nullptr;
-            auto c   = num && num->index() == 0 ? Lit::isa(num->value()) : std::nullopt;
+            auto c   = num && num->index() == AffK_ctor::Num ? Lit::isa(num->value()) : std::nullopt;
             out += c ? std::format(" {}", *c) : std::string(" ?");
         }
     }

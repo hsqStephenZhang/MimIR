@@ -179,7 +179,13 @@ anx lam aff_fdiv {n s: Nat} (x: AffE (n, s), c: AffK s): AffE (n, s) = (AffE (n,
 anx lam aff_cdiv {n s: Nat} (x: AffE (n, s), c: AffK s): AffE (n, s) = (AffE (n, s))#CDiv (x, c);
 anx lam aff_mod  {n s: Nat} (x: AffE (n, s), c: AffK s): AffE (n, s) = (AffE (n, s))#Mod (x, c);
 anx lam aff_sub  {n s: Nat} (x y: AffE (n, s)): AffE (n, s) = (AffE (n, s))#Sub (x, y);
-anx lam aff_map  {n m s: Nat} (vals: «s; Nat», rows: «m; AffE (n, s)»): Aff (n, m) = (s, vals, rows) inj Aff (n, m);
+anx lam aff_mk   {n m s: Nat} (vals: «s; Nat», rows: «m; AffE (n, s)»): Aff (n, m) = (s, vals, rows) inj Aff (n, m);
+/// The map with the rows `rows` over the values `vals`.
+/// Once its rows decode it is data in canonical form: literal values inline into the rows, the others become symbols, and no-ops drop.
+/// Specializing a value later rebuilds the data without canonicalizing it again, which `aff_canonical` does.
+axm aff_map: {n m s: Nat} → [vals: «s; Nat», rows: «m; AffE (n, s)»] → Aff (n, m), normalize_aff_map;
+/// `f` in canonical form again, once it is data: specializing its values rebuilds it without canonicalizing it.
+axm aff_canonical: {n m: Nat} → Aff (n, m) → Aff (n, m), normalize_aff_canonical;
 /// The projection onto the loop coordinates `dims`.
 anx lam aff_proj {n m: Nat} (dims: «m; Idx n»): Aff (n, m) = aff_map @(n, m, 0) ((), ‹i: m; aff_dim @(n, 0) (dims#i)›);
 /// The projection onto the loop coordinates `dims`, shifted by the run-time offsets `off`.
@@ -1471,7 +1477,7 @@ priv anx lam conv_impl (R: Ring) {n cin cout h w kh kw: Nat}
 /// ### conv_grouped_in_aff
 ///
 /// The loop vector is `o = (b, co, oh, ow, ci, kh, kw)` with `b = n·groups + g`: group `g` reads input channel `g·ci + ci`.
-lam conv_grouped_in_aff (groups ci: Nat, stride dl: «2; Nat»): Aff (7, 4) =
+pub lam conv_grouped_in_aff (groups ci: Nat, stride dl: «2; Nat»): Aff (7, 4) =
     let d = affd @(7, 6);
     aff_map @(7, 4, 6) ((groups, ci, stride#0_2, dl#0_2, stride#1_2, dl#1_2),
                         (afff (d 0, 0), affa (affm (affr (d 0, 0), 1), d 4),
@@ -1480,7 +1486,7 @@ lam conv_grouped_in_aff (groups ci: Nat, stride dl: «2; Nat»): Aff (7, 4) =
 /// ### conv_grouped_w_aff
 ///
 /// The weight read of `conv_grouped_in_aff`'s loop vector: group `g` owns the weight rows `g·co + co`.
-lam conv_grouped_w_aff (groups co: Nat): Aff (7, 4) =
+pub lam conv_grouped_w_aff (groups co: Nat): Aff (7, 4) =
     let d = affd @(7, 2);
     aff_map @(7, 4, 2) ((groups, co), (affa (affm (affr (d 0, 0), 1), d 1), d 4, d 5, d 6));
 /// `conv2d_im2col_aff` over the loops `(n, g, oh, co, ow, r)`: group `g` reads the input channels `g·ci ..`.
@@ -1873,8 +1879,8 @@ lam aff_reach {n s: Nat} (e: AffE (n, s), ext: «n; Nat»)@(core.pe.is_closed e)
         | Lit _  => 0
         | Add p  => core.nat.add (aff_reach (p#0₂, ext), aff_reach (p#1₂, ext))
         | Mul p  => let w = aff_reach (p#0₂, ext); let c = aff_kstatic p#1₂; core.select (core.select (w == 0, tt, c != 0), core.nat.mul (w, c), levels_unbounded)
-        | FDiv p => let w = aff_reach (p#0₂, ext); let k = aff_kstatic p#1₂; let c = core.select (k == 0, 1, k); core.nat.div (core.nat.add (w, core.nat.sub (c, 1)), c)
-        | CDiv p => let w = aff_reach (p#0₂, ext); let k = aff_kstatic p#1₂; let c = core.select (k == 0, 1, k); core.nat.div (core.nat.add (w, core.nat.sub (c, 1)), c)
+        | FDiv p => let w = aff_reach (p#0₂, ext); let k = aff_kstatic p#1₂; let c = core.select (k == 0, 1, k); core.select (w + 1 < levels_unbounded, core.nat.div (core.nat.add (w, core.nat.sub (c, 1)), c), levels_unbounded)
+        | CDiv p => let w = aff_reach (p#0₂, ext); let k = aff_kstatic p#1₂; let c = core.select (k == 0, 1, k); core.select (w + 1 < levels_unbounded, core.nat.div (core.nat.add (w, core.nat.sub (c, 1)), c), levels_unbounded)
         | Mod p  => let c = aff_kstatic p#1₂; core.select (aff_reach (p#0₂, ext) == 0, 0, core.select (c == 0, levels_unbounded, core.nat.sub (c, 1)))
         | Sub p  => core.nat.add (aff_reach (p#0₂, ext), aff_reach (p#1₂, ext));
 
@@ -1905,8 +1911,10 @@ lam aff_coef {n s: Nat} (e: AffE (n, s), d: Idx n)@(core.pe.is_closed e): Nat =
         | Sub p  => core.select (aff_mentions (p#1₂, d), 0, aff_coef (p#0₂, d));
 
 /// The loops `f` reads along.
-anx lam aff_reads {n m: Nat} (f: Aff (n, m)): «n; Bool» =
+anx lam aff_reads_raw {n m: Nat} (f: Aff (n, m)): «n; Bool» =
     ‹d: n; vec.fold.r @(Bool, Idx m) @m (λ (i: Idx m, acc: Bool): Bool = core.bit2.or 2 (acc, aff_mentions (f#rows#i, d))) (‹i: m; i›, ff)›;
+/// `aff_reads_raw` of `f` in canonical form.
+anx lam aff_reads {n m: Nat} (f: Aff (n, m)): «n; Bool» = aff_reads_raw (aff_canonical f);
 
 /// The loop `e` is, or `n` unless it is a loop coordinate.
 lam aff_loop {n s: Nat} (e: AffE (n, s))@(core.pe.is_closed e): Nat =
@@ -1922,11 +1930,44 @@ lam aff_loop {n s: Nat} (e: AffE (n, s))@(core.pe.is_closed e): Nat =
         | Sub _  => n;
 
 /// The loop each coordinate of `f` writes, and whether they are distinct ones of the first `m`.
-anx lam aff_perm {n m: Nat} (f: Aff (n, m)): [Bool, «m; Nat»] =
+anx lam aff_perm_raw {n m: Nat} (f: Aff (n, m)): [Bool, «m; Nat»] =
     let loops = ‹i: m; aff_loop (f#rows#i)›;
     let fresh = λ (i: Idx m): Bool =
         vec.fold.r @(Bool, Idx m) @m (λ (j: Idx m, acc: Bool): Bool = core.select (core.idx2nat j < core.idx2nat i, core.select (loops#j == loops#i, ff, acc), acc)) (‹j: m; j›, loops#i < m);
     (vec.fold.r @(Bool, Idx m) @m (λ (i: Idx m, acc: Bool): Bool = core.bit2.and 2 (acc, fresh i)) (‹i: m; i›, tt), loops);
+/// `aff_perm_raw` of `f` in canonical form.
+anx lam aff_perm {n m: Nat} (f: Aff (n, m)): [Bool, «m; Nat»] = aff_perm_raw (aff_canonical f);
+
+/// The loop, factor and offset of `e` where it is one loop times a literal factor plus a literal offset; the loop is `n` for a literal and above `n` for any other row.
+lam aff_axis {n s: Nat} (e: AffE (n, s))@(core.pe.is_closed e): [Nat, Nat, Nat] =
+    let bad = (core.nat.add (n, 1), 0, 0);
+    match e with
+        | Dim d  => (core.idx2nat d, 1, 0)
+        | Lit c  => (n, 0, c)
+        | Mul p  =>
+            let (l, a, b) = aff_axis p#0₂;
+            let c = aff_kstatic p#1₂;
+            core.select (core.select (c == 0, tt, n < l), bad, (l, core.nat.mul (a, c), core.nat.mul (b, c)))
+        | Add p  =>
+            let (l, a, b) = aff_axis p#0₂;
+            let (k, c, d) = aff_axis p#1₂;
+            core.select (l == n, core.select (n < k, bad, (k, c, core.nat.add (b, d))),
+                core.select (k == n, core.select (n < l, bad, (l, a, core.nat.add (b, d))), bad))
+        | Sym _  => bad
+        | FDiv _ => bad
+        | CDiv _ => bad
+        | Mod _  => bad
+        | Sub _  => bad;
+
+/// The loop, factor and offset of each coordinate of `f`, and whether they are distinct loops below `n` with a factor of at least 1, so that each loop that reads a coordinate reads it alone.
+anx lam aff_axes {n m: Nat} (f: Aff (n, m)): [Bool, «m; Nat», «m; Nat», «m; Nat»] =
+    let f     = aff_canonical f;
+    let ax    = ‹i: m; aff_axis (f#rows#i)›;
+    let loops = ‹i: m; (ax#i)#0₃›;
+    let fresh = λ (i: Idx m): Bool =
+        vec.fold.r @(Bool, Idx m) @m (λ (j: Idx m, acc: Bool): Bool = core.select (core.idx2nat j < core.idx2nat i, core.select (loops#j == loops#i, ff, acc), acc))
+            (‹j: m; j›, core.select (loops#i < n, core.ncmp.ne ((ax#i)#1₃, 0), ff));
+    (vec.fold.r @(Bool, Idx m) @m (λ (i: Idx m, acc: Bool): Bool = core.bit2.and 2 (acc, fresh i)) (‹i: m; i›, tt), loops, ‹i: m; (ax#i)#1₃›, ‹i: m; (ax#i)#2₃›);
 
 /// Whether `e` is a constant, literal or run-time.
 lam aff_const {n s: Nat} (e: AffE (n, s))@(core.pe.is_closed e): Bool =
@@ -1955,25 +1996,46 @@ lam aff_inj {n s: Nat} (e: AffE (n, s))@(core.pe.is_closed e): Nat =
         | Mod _  => n;
 
 /// Whether `f` reads each loop and every row reads one injectively, so that it reads each element at most once.
-anx lam aff_injective {n m: Nat} (f: Aff (n, m)): Bool =
+anx lam aff_injective_raw {n m: Nat} (f: Aff (n, m)): Bool =
     let loops = ‹i: m; aff_inj (f#rows#i)›;
     let hit   = λ (d: Idx n): Bool = vec.fold.r @(Bool, Idx m) @m (λ (i: Idx m, acc: Bool): Bool = core.select (loops#i == core.idx2nat d, tt, acc)) (‹i: m; i›, ff);
     let all   = vec.fold.r @(Bool, Idx n) @n (λ (d: Idx n, acc: Bool): Bool = core.select (hit d, acc, ff)) (‹d: n; d›, tt);
     vec.fold.r @(Bool, Idx m) @m (λ (i: Idx m, acc: Bool): Bool = core.select (loops#i < n, acc, ff)) (‹i: m; i›, all);
+/// `aff_injective_raw` of `f` in canonical form.
+anx lam aff_injective {n m: Nat} (f: Aff (n, m)): Bool = aff_injective_raw (aff_canonical f);
 
-/// Whether `f` reads along loop `d` at unit stride: `d` occurs only in the last row, with coefficient 1.
-anx lam aff_unit {n m: Nat} (f: Aff (n, m), d: Idx n): Bool =
+/// Whether `d` occurs in `e` only where `aff_coef` counts it: added, subtracted from, or scaled by a literal.
+lam aff_lin_in {n s: Nat} (e: AffE (n, s), d: Idx n)@(core.pe.is_closed e): Bool =
+    match e with
+        | Dim _  => tt
+        | Sym _  => tt
+        | Lit _  => tt
+        | Add p  => core.bit2.and 2 (aff_lin_in (p#0₂, d), aff_lin_in (p#1₂, d))
+        | Mul p  => core.select (aff_kstatic p#1₂ == 0, core.select (aff_mentions (p#0₂, d), ff, tt), aff_lin_in (p#0₂, d))
+        | Sub p  => core.select (aff_mentions (p#1₂, d), ff, aff_lin_in (p#0₂, d))
+        | FDiv p => core.select (aff_mentions (p#0₂, d), ff, tt)
+        | CDiv p => core.select (aff_mentions (p#0₂, d), ff, tt)
+        | Mod p  => core.select (aff_mentions (p#0₂, d), ff, tt);
+
+/// Whether `f` reads along loop `d` at unit stride: `d` occurs only in the last row, linearly and with coefficient 1.
+anx lam aff_unit_raw {n m: Nat} (f: Aff (n, m), d: Idx n): Bool =
     vec.fold.r @(Bool, Idx m) @m
         (λ (i: Idx m, acc: Bool): Bool =
-            core.bit2.and 2 (acc, aff_coef (f#rows#i, d) == (0, 1)#(core.idx2nat i + 1 == m)))
+            let row  = f#rows#i;
+            let last = core.select (aff_coef (row, d) == 1, aff_lin_in (row, d), ff);
+            core.bit2.and 2 (acc, core.select (core.idx2nat i + 1 == m, last, core.select (aff_mentions (row, d), ff, tt))))
         (‹i: m; i›, tt);
+/// `aff_unit_raw` of `f` in canonical form.
+anx lam aff_unit {n m: Nat} (f: Aff (n, m), d: Idx n): Bool = aff_unit_raw (aff_canonical f, d);
 
 /// Whether every row of `f` is affine, so that a tile reads a staged box at its linear part and the box's extents do not depend on where the tile starts.
 anx lam aff_linear {n m: Nat} (f: Aff (n, m)): Bool =
+    let f = aff_canonical f;
     vec.fold.r @(Bool, Idx m) @m
         (λ (i: Idx m, acc: Bool): Bool = core.bit2.and 2 (acc, (aff_span (f#rows#i, f#vals, ‹n; 0›, ‹n; 1›))#0₃)) (‹i: m; i›, tt);
 
 /// The box `f` maps the box `(lo, ext)` onto, whose extents may be run-time values where a row divides or takes a modulus, and a static bound on them for extents up to `cap`.
+/// Its static bound sees a literal factor only in canonical form, which the maps of a plan are in.
 lam aff_box {n m: Nat} (f: Aff (n, m)) (lo ext cap: «n; Nat»): [«m; Nat», «m; Nat», «m; Nat»] =
     let sp = ‹i: m; aff_span (f#rows#i, f#vals, lo, ext)›;
     (‹i: m; (sp#i)#1₃›, ‹i: m; core.nat.add ((sp#i)#2₃, 1)›, ‹i: m; core.nat.add (aff_reach (f#rows#i, cap), 1)›);
@@ -1985,10 +2047,22 @@ anx nom Prod (r: Nat, T: *) =
     | Fill:  [lo ext cap: «r; Nat», dyn: «r; Bool»] → [mem.M 0, buffer.Buf (r, ext, T)] → [mem.M 0, buffer.Buf (r, ext, T)];
 anx lam prod_plain (r: Nat, T: *): Prod (r, T) = (Prod (r, T))#Plain;
 
-/// Whether `LowerToMem` stages a producer of the kind `p` in a consumer of the kind `c`, once the mechanism can.
-/// The kinds are 0 for an elementwise map-reduce, 1 for any other map-reduce but a contraction, 2 for a contraction, 3 for a pad and 4 for a gather.
+/// What `LowerToMem` stages a producer by: whether it can be staged, how it fills a box, whether it is a contraction, and its `work`, the operations per element of its result: 0 when it only moves data, 1 when elementwise, else the extent of its reduction.
+/// The tile of an axiom `p.X` is the annex `p.X_tile`, which takes the axiom's arguments with its tensors as buffers.
+anx lam Tile (r: Nat, T: *): * = [ok: Bool, prod: Prod (r, T), contraction: Bool, work: Nat];
+
+/// Whether `LowerToMem` stages a producer in a consumer, which is a contraction if `into`.
 /// A contraction takes no producer: staged in its bands, any producer is computed again for every block of the loop it does not read, which costs more than the intermediate it saves.
-anx lam fuse_policy (p c: Nat): Bool = core.ncmp.ne (c, 2);
+anx lam fuse_policy (into: Bool): Bool = core.select (into, ff, tt);
+
+/// Whether a producer that `uses` consumers read is staged in one of them, `linear` telling whether the rows a contraction is staged through are affine.
+/// One that only moves data is staged for its only consumer, any other map-reduce is computed again in up to two, since they read its inputs in the same bands anyway, and a contraction is staged only for its only consumer and through affine rows, since a row that divides or takes a modulus would see run-time extents and lose its static tiling.
+anx lam fuse_shared (contraction: Bool, work: Nat) (uses: Nat) (linear: Bool): Bool =
+    core.select (contraction, core.select (uses == 1, linear, ff), core.select (work == 0, uses == 1, uses <= 2));
+
+/// Whether a map-reduce that `uses` consumers read drains its tiles into them instead of being staged in each: where `fuse_shared` would not stage it.
+anx lam drain_policy (contraction: Bool, work: Nat) (uses: Nat): Bool =
+    core.select (uses < 2, ff, core.select (fuse_shared (contraction, work) uses tt, ff, tt));
 
 /// A gather as a producer: a box of its result reads the source through the same box of `index`.
 anx lam gather_fill {T: *, r: Nat} (s_src s_idx: «r; Nat», dim: Idx r)
@@ -2010,6 +2084,45 @@ anx lam pad_fill {T: *, r: Nat} (s_in lo: «r; Nat») (input: buffer.Buf (r, s_i
             (λ (o: «r; affine.Index»): «r; affine.Index» = ‹d: r; affine.op.add (affine.lit (src#d), o#d)›)
             (m, b, input);
     (Prod (r, T))#Fill make;
+
+/// `tensor.gather` as a producer, whose index shape must stay within the source's along every other axis.
+anx lam gather_tile {T: *, r: Nat} (s_src s_idx: «r; Nat») (dim: Idx r)
+    (input: buffer.Buf (r, s_src, T), index: buffer.Buf (r, s_idx, Idx (s_src#dim))): Tile (r, T) =
+    let within = vec.fold.r @(Bool, Idx r) @r
+        (λ (d: Idx r, acc: Bool): Bool = core.select (core.icmp.e (d, dim), acc, core.select (s_idx#d <= s_src#d, acc, ff))) (‹d: r; d›, tt);
+    (within, gather_fill @(T, r) (s_src, s_idx, dim) (input, index), ff, 0);
+
+/// `tensor.pad` as a producer, if it pads with a constant.
+anx lam pad_tile {T: *, r: Nat} (s_in: «r; Nat») (mode: Nat, lo _: «r; Nat») (input: buffer.Buf (r, s_in, T), value: T): Tile (r, T) =
+    (mode == 0, pad_fill @(T, r) (s_in, lo) (input, value), ff, 0);
+
+/// A buffer whose shape is a field, so that buffers of several shapes share one type.
+nom Slab (r: Nat, T: *) = [s: «r; Nat», data: buffer.Buf (r, s, T)];
+
+/// The inputs of a concatenation along `ax` as a producer: a box of its result copies the part of each slab it overlaps.
+lam concat_fill {T: *, nis r: Nat} (ax: Idx r) (slabs: «nis; Slab (r, T)»): Prod (r, T) =
+    let a    = core.idx2nat ax;
+    let make = λ (at ext _: «r; Nat», _: «r; Bool») (m: mem.M 0, b: buffer.Buf (r, ext, T)): [mem.M 0, buffer.Buf (r, ext, T)] =
+        let Acc   = [mem.M 0, buffer.Buf (r, ext, T), Nat];
+        // The slab starts at offset `o` along `ax`, which a fold over the slabs themselves carries, since an index would type each slab by the others.
+        let piece = λ (acc: Acc, v: Slab (r, T)): Acc =
+            let (m, b, o) = acc;
+            let start = ‹d: r; core.select (core.idx2nat d == a, core.select (at#d < o, o, at#d), at#d)›;
+            let stop  = ‹d: r; let e = at#d + ext#d; let f = o + (v#s)#d; core.select (core.idx2nat d == a, core.select (e < f, e, f), e)›;
+            let len   = ‹d: r; core.nat.sub (stop#d, start#d)›;
+            let src   = ‹d: r; core.nat.sub (start#d, core.select (core.idx2nat d == a, o, 0))›;
+            let (m, b) = btensor.map_reduce @1 @(T, r, r) (ext, len) @(T, r, v#s) (levels_take_mem @T, ⊥:T)
+                (λ (q: «r; affine.Index»): «r; affine.Index» = ‹d: r; affine.op.add (affine.lit (core.nat.sub (start#d, at#d)), q#d)›)
+                (λ (q: «r; affine.Index»): «r; affine.Index» = ‹d: r; affine.op.add (affine.lit (src#d), q#d)›)
+                (m, b, v#data);
+            (m, b, core.nat.add (o, (v#s)#ax));
+        let (m, b, _) = vec.fold.l @(Acc, Slab (r, T)) @nis piece ((m, b, 0), slabs);
+        (m, b);
+    (Prod (r, T))#Fill make;
+
+/// `tensor.concat` as a producer.
+anx lam concat_tile {T: *, nis r: Nat} (ax: Idx r) {Sis: «i: nis; «r; Nat»»} (is: «i: nis; buffer.Buf (r, Sis#i, T)»): Tile (r, T) =
+    (tt, concat_fill @(T, nis, r) ax ‹i: nis; (Sis#i, is#i) inj Slab (r, T)›, ff, 0);
 
 /// A slot as the loops below a node see it; the rank is a field so that slots of different ranks share one type.
 /// `flat` marks the buffer itself read through an affine `aff` at `q`, which a leaf reads from a buffer shifted to its tile.
@@ -2228,6 +2341,23 @@ anx lam levels_drain_both {To: *, Ro: Nat, So: «Ro; Nat»} (a b: LevelsDrain (T
 /// `a · b`, saturated at `levels_unbounded`.
 lam levels_mul (a b: Nat): Nat =
     core.select (core.select (a == 0, tt, b < core.nat.div (levels_unbounded, a)), core.nat.mul (a, b), levels_unbounded);
+
+/// Which slots a tree may stage per tile `ts` of loop `d` over loops of the given `sizes`, by the maps the slots read through and the `work` of their producers.
+/// Tiles recompute their producer where their boxes overlap, which pays while the work redone stays within one operation per element the slot reads.
+/// An unknown size, given as 0, leaves no overlap.
+anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat»} (maps: «i: N; Aff (Rn, Rs#i)», work: «N; Nat») (sizes: «Rn; Nat», d ts: Nat): «N; Bool» =
+    let n    = sizes#(core.idx 0 Rn d);
+    let full = core.nat.div (n, ts);
+    let tail = core.nat.rem (n, ts);
+    let cut  = λ (t: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, t, sizes#e)›;
+    ‹i: N;
+        let rows = (maps#i)#rows;
+        let vol  = λ (ext: «Rn; Nat»): Nat =
+            vec.fold.r @(Nat, Idx (Rs#i)) @(Rs#i) (λ (j: Idx (Rs#i), acc: Nat): Nat = levels_mul (acc, core.nat.add (aff_reach (rows#j, ext), 1))) (‹j: Rs#i; j›, 1);
+        let whole = vol sizes;
+        let tiles = core.nat.add (levels_mul (full, vol (cut ts)), core.select (tail == 0, 0, vol (cut tail)));
+        let extra = core.nat.sub (tiles, whole);
+        core.select (whole < levels_unbounded, levels_mul (extra, core.select (work#i == 0, 1, work#i)) <= whole, tt)›;
 
 /// The elements the outermost `Pack`s and `Stage`s of `want` in `t` fill at most, for loops bounded by `caps`; `box` gives a `Stage`'s for given bounds, and `fills` tells whether a `Stage` fills anything.
 /// A run-time axis' whole tiles are as wide as its `Split`, and its panels get the spare one `levels_pack_one` gives them.
@@ -2600,22 +2730,28 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
     ((λ (_: []): [mem.M 0, D] = run m, λ (_: []): [mem.M 0, D] = cps.cps2ds pick (m, dst0))#red_dyn) ();
 
 /// A map-reduce over `Sr` that reads the result of another one through `f_aff` as a consumer of its finished tiles, by `run_levels` with the tree `tree_of` gives.
-/// Its loop `d` with `tied#d` runs over the tile along the producer's output loop `ploop#d`, any other loop over its whole extent.
+/// Its loop `d` with `tied#d` reads coordinate `scale#d · i + offset#d` of the result and runs over the `i` that the tile along the producer's output loop `ploop#d` holds, any other loop over its whole extent.
 /// `dim_loop` is the producer's output loop of each dimension of its result.
 /// A tile starts a cell of `out` where its reduction loops start at 0 and folds into it elsewhere.
 anx lam levels_sink {To: *, Ro: Nat, So: «Ro; Nat»} {N: Nat, Tc: *, Rc Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
     (Sc: «Rc; Nat», Sr: «Rn; Nat»)
     (f: Fn [mem.M 0, Tc, «i: N; Ts#i»] → [mem.M 0, Tc], init: Tc, merge: Fn [mem.M 0, Tc, Tc] → [mem.M 0, Tc], lanes: Nat)
     (map_out: «Rn; affine.Index» → «Rc; affine.Index», maps: «i: N; Aff (Rn, Rs#i)», f_aff: Aff (Rn, Ro))
-    (tied: «Rn; Bool», ploop: «Rn; Nat», dim_loop: «Ro; Nat»)
+    (tied: «Rn; Bool», ploop: «Rn; Nat», scale: «Rn; Nat», offset: «Rn; Nat», dim_loop: «Ro; Nat»)
     (tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn))
     (out: buffer.Buf (Rc, Sc, Tc), xs: buffer.Buf (Ro, So, To) → «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     (m: mem.M 0, dst: buffer.Buf (Ro, So, To), corner ext cap: «Ro; Nat», dyn: «Ro; Bool»): mem.M 0 =
     let pl     = λ (d: Idx Rn): Idx Ro = core.idx 0 Ro (ploop#d);
-    let origin = ‹d: Rn; core.select (tied#d, corner#(pl d), 0)›;
-    let size   = ‹d: Rn; core.select (tied#d, ext#(pl d), Sr#d)›;
-    let bound  = ‹d: Rn; core.select (tied#d, cap#(pl d), Sr#d)›;
-    let fresh  = ‹d: Rn; core.select (tied#d, dyn#(pl d), ff)›;
+    let plain  = λ (d: Idx Rn): Bool = core.select (scale#d == 1, offset#d == 0, ff);
+    let unit   = vec.fold.r @(Bool, Idx Rn) @Rn (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.select (tied#d, plain d, tt), acc, ff)) (‹d: Rn; d›, tt);
+    // A loop that reads `scale·i + offset` of a coordinate runs over the `i` that land in the tile, at most `cap / scale` many.
+    let first  = λ (d: Idx Rn) (c: Nat): Nat = core.nat.div (core.nat.add (core.nat.sub (c, offset#d), core.nat.sub (scale#d, 1)), scale#d);
+    let lo     = λ (d: Idx Rn): Nat = first d (corner#(pl d));
+    let hi     = λ (d: Idx Rn): Nat = let h = first d (core.nat.add (corner#(pl d), ext#(pl d))); core.select (h < Sr#d, h, Sr#d);
+    let origin = ‹d: Rn; core.select (tied#d, core.select (plain d, corner#(pl d), lo d), 0)›;
+    let size   = ‹d: Rn; core.select (tied#d, core.select (plain d, ext#(pl d), core.nat.sub (hi d, lo d)), Sr#d)›;
+    let bound  = ‹d: Rn; core.select (tied#d, core.select (plain d, cap#(pl d), core.nat.div (core.nat.add (cap#(pl d), core.nat.sub (scale#d, 1)), scale#d)), Sr#d)›;
+    let fresh  = ‹d: Rn; core.select (tied#d, core.select (plain d, dyn#(pl d), tt), ff)›;
     let reads  = aff_reads f_aff;
     let alone  = vec.fold.r @(Bool, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.select (tied#d, ff, reads#d), ff, acc)) (‹d: Rn; d›, tt);
@@ -2629,12 +2765,21 @@ anx lam levels_sink {To: *, Ro: Nat, So: «Ro; Nat»} {N: Nat, Tc: *, Rc Rn: Nat
     let order  = vec.fold.r @(Bool, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.select (tied#d, Rc < core.idx2nat d, ff), core.select (0 < lanes, acc, ff), acc)) (‹d: Rn; d›, tt);
     let m = refly.check (alone, m, "SchedTree: a sink reads its tile along a loop that runs over its whole extent");
-    let m = refly.check (exact, m, "SchedTree: a sink reads other cells than the tile it is given");
+    let m = refly.check (core.select (unit, exact, tt), m, "SchedTree: a sink reads other cells than the tile it is given");
     let m = refly.check (order, m, "SchedTree: a sink cuts a reduction loop after the first without a merge");
     let shift = lm (o: «Rn; affine.Index»): «Rc; affine.Index» = map_out ‹d: Rn; affine.op.add (affine.lit (origin#d), o#d)›;
-    (run_levels_at @(N, Tc, Rc, Rn, Ts, Rs, Ss) (Sc, size, origin) (f, init, btensor.id @Tc) (merge, lanes, ff)
-        (levels_no_epilogue @(Tc, Rc, Sc), tt, levels_no_drain @(Tc, Rc, Sc), ff) shift (maps, ‹i: N; prod_plain (Rs#i, Ts#i)›)
-        (tree_of (bound, fresh), bound, fresh) (m, out, xs dst))#0₂;
+    let run   = λ (m: mem.M 0): mem.M 0 =
+        (run_levels_at @(N, Tc, Rc, Rn, Ts, Rs, Ss) (Sc, size, origin) (f, init, btensor.id @Tc) (merge, lanes, ff)
+            (levels_no_epilogue @(Tc, Rc, Sc), tt, levels_no_drain @(Tc, Rc, Sc), ff) shift (maps, ‹i: N; prod_plain (Rs#i, Ts#i)›)
+            (tree_of (bound, fresh), bound, fresh) (m, out, xs dst))#0₂;
+    // A tile that no `i` of a scaled or offset loop lands in is skipped, since an empty reduction would reset the cells to `init`.
+    let empty = vec.fold.r @(Bool, Idx Rn) @Rn
+        (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.select (tied#d, core.select (plain d, ff, size#d == 0), ff), tt, acc)) (‹d: Rn; d›, ff);
+    fun guard (m: mem.M 0)@tt: mem.M 0 =
+        con skip (m: mem.M 0)@tt = return m;
+        con some (m: mem.M 0)@tt = return (run m);
+        (some, skip)#empty m;
+    ((λ (_: []): mem.M 0 = run m, λ (_: []): mem.M 0 = cps.cps2ds guard m)#(core.select (unit, ff, tt))) ();
 
 /// `run_levels_with` into the buffer `dst`, e.g. one a `Stage` hands a producer.
 anx lam run_levels_into {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
@@ -2694,18 +2839,17 @@ anx lam run_levels {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss:
 lam nat_min (a: Nat) (b: Nat): Nat = core.select (a < b, a, b);
 lam nat_or (x: Nat) (d: Nat): Nat = core.select (x == 0, d, x);
 
-/// Whether BLIS packing fits a contraction over `Rn` loops (`M`, `N`, `K` last): `A` must not read `N` and `B` must not read `M`.
+/// Whether BLIS packing fits a contraction over `Rn` loops (`M`, `N`, `K` last): `A` must read `M` but not `N`, and `B` must read `N` but not `M`.
 anx lam cpu_covers (Rn Ro: Nat) (a: Idx 2, dep: «2; «Rn; Bool»»): Bool =
     let b     = (1₂, 0₂)#(core.idx2nat a == 1);
     let reads = λ (slot: Idx 2) (ax: Nat): Bool = dep#slot#(core.idx 0 Rn ax);
-    core.select (reads a (Ro - 1), ff, core.select (reads b (Ro - 2), ff, tt));
+    core.select (reads a (Ro - 1), ff, core.select (reads b (Ro - 2), ff, core.select (reads a (Ro - 2), reads b (Ro - 1), ff)));
 
-/// The facts `cpu_tree` tiles a contraction of the slots `fa` and `fb` by: whether `cpu_covers` it, the slot `a` that reads the second last output loop, the loops each slot reads, and whether the other reads the last output loop at unit stride.
-anx lam cpu_facts {Rn Ro Ra Rb: Nat} (fa: Aff (Rn, Ra), fb: Aff (Rn, Rb)): [Bool, Idx 2, «2; «Rn; Bool»», Bool] =
-    let dep  = (aff_reads fa, aff_reads fb);
-    let a    = (1₂, 0₂)#(dep#0₂#(core.idx 0 Rn (Ro - 2)));
-    let last = core.idx 0 Rn (Ro - 1);
-    (cpu_covers (Rn, Ro) (a, dep), a, dep, (aff_unit (fa, last), aff_unit (fb, last))#((1₂, 0₂)#(core.idx2nat a == 1)));
+/// The facts `cpu_tree` tiles a contraction by, from the loops its two slots read (`dep`) and read at unit stride (`units`): whether `cpu_covers` it, the slot `a` that reads the second last output loop, and whether the other reads the last output loop at unit stride.
+anx lam cpu_facts (Rn Ro: Nat) (dep: «2; «Rn; Bool»») (units: «2; «Rn; Bool»»): [Bool, Idx 2, Bool] =
+    let a = (1₂, 0₂)#(dep#0₂#(core.idx 0 Rn (Ro - 2)));
+    let b = (1₂, 0₂)#(core.idx2nat a == 1);
+    (cpu_covers (Rn, Ro) (a, dep), a, units#b#(core.idx 0 Rn (Ro - 1)));
 
 /// The facts `generic_tree` tiles a map-reduce by, from the loops each of its `nis` slots reads and reads at unit stride, with its output contiguous along the loop `wdim`:
 /// whether every slot reads the innermost loop and the last output loop at unit stride, the loop a slot that reads `wdim` at a stride is contiguous along (else `wdim`), and whether two slots form an outer product.
@@ -2722,12 +2866,53 @@ anx lam generic_facts {nis Rn: Nat} (Ro wdim: Nat, reads units: «nis; «Rn; Boo
     let outer = core.select (nis == 2, core.select (Ro < 2, ff, core.select (op 0 1, tt, op 1 0)), ff);
     (all (Rn - 1), all (Ro - 1), vec.fold.l step (wdim, ‹i: nis; i›), outer);
 
+/// The rule `run_levels` tiles a map-reduce by: `cpu_tree` for a contraction, `generic_tree` for any other, with the facts each takes.
+anx nom PeRule (Rn: Nat) =
+    | None:    []
+    | Cpu:     [a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool]
+    | Generic: [red_unit out_unit: Bool, wdim rdim: Nat, outer: Bool, lanes: Nat];
+
+/// Selects the rule for a map-reduce over `rn` loops, `ro` of them parallel, with `nis` slots, from the facts of it that are literals:
+/// whether a CPU pipeline runs it, its element size, the bytes of a vector register, whether it is a scalar (no `Nat`), its init has its type, its schedule is the default one, its combiner is a monoid, and a consumer bounds its loops;
+/// which extents are literals and which are 0, the loop each output coordinate writes and whether that is a permutation, whether each output extent is its loop's,
+/// and the loops each slot reads and reads at unit stride.
+anx lam pe_select {nis rn ro: Nat}
+                  (cpu: Bool, bytes vbytes: Nat, scalar typed dflt monoid bounded: Bool)
+                  (lit_ext: «rn; Bool») (zero_ext: «rn; Bool»)
+                  (perm_ok: Bool, loops: «ro; Nat», out_eq: «ro; Bool»)
+                  (reads: «nis; «rn; Bool»») (units: «nis; «rn; Bool»»): PeRule rn =
+    let and    = λ (x: Bool) (y: Bool): Bool = core.select (x, y, ff);
+    let all    = λ (n: Nat) (v: «n; Bool»): Bool = vec.fold.r @(Bool, Bool) @n (λ (p: [Bool, Bool]): Bool = and (p#0₂) (p#1₂)) (v, tt);
+    let lits   = all rn lit_ext;
+    let ident  = all ro ‹k: ro; loops#k == core.idx2nat k›;
+    let shape  = and perm_ok (and (all ro out_eq) (and typed scalar));
+    // The output is a permutation of the parallel loops, which only literal extents tile.
+    let perm   = core.select (ident, tt, lits);
+    let two    = λ (m: «nis; «rn; Bool»»): «2; «rn; Bool»» = ‹i: 2; m#(core.idx 0 nis (core.idx2nat i))›;
+    let cpu_ok = and cpu (and (2 <= ro) (and (rn == ro + 1) (and (nis == 2) (and (all rn ‹d: rn; core.select (zero_ext#d, ff, tt)›)
+                     (and (bytes != 0) (and shape (and dflt perm)))))));
+    // A consumer that bounds the loops bounds their run-time extents too.
+    let red    = all rn ‹d: rn; core.select (core.idx2nat d < ro, tt, lit_ext#d)›;
+    let gen_ok = and (1 <= ro) (and (1 <= nis) (and shape (core.select (bounded, tt, and red perm))));
+    // `core.select` builds both arms, so a rule unfolds its facts only once its shape fits.
+    let none    = λ (_: []): PeRule rn = (PeRule rn)#None;
+    let generic = λ (_: []): PeRule rn =
+        let wdim  = loops#(core.idx 0 ro (ro - 1));
+        let (red_unit, out_unit, rdim, outer) = generic_facts @(nis, rn) (ro, wdim, reads, units);
+        let lanes = core.select (and monoid (bytes != 0), core.nat.div (vbytes, bytes), 0);
+        (PeRule rn)#Generic (red_unit, out_unit, wdim, rdim, outer, lanes);
+    let other   = (none, generic)#gen_ok;
+    let tiled   = λ (_: []): PeRule rn =
+        let (covers, a, unit_b) = cpu_facts (rn, ro) (two reads) (two units);
+        ((other, λ (_: []): PeRule rn = (PeRule rn)#Cpu (a, two reads, unit_b))#covers) ();
+    ((other, tiled)#cpu_ok) ();
+
 /// The BLIS-style tree for a contraction over `Rn` loops, `Ro` of them parallel, whose operands have element size `bytes` and read the loops `dep`:
 /// outer `N` (`order = 1`: `M`), `K`, pack, cache `M` (`N`), pack, register tile.
 /// `M` and `N` are the last two parallel loops and `K` the reduction loop; slot `a` reads `M` and the other slot `N` (at unit stride iff `unit_b`), and the loops before `M` run one at a time.
-/// `fuse#i` stages slot `i`'s producer, at most one of them: `1` one without a contraction, `2` a contraction.
+/// `fuse#i` stages slot `i`'s producer, at most one of them: `1` one without a contraction, `2` a contraction; per band only if `cheap` allows it, else once at the root.
 /// `dyn_k = 1` gives the `K` loop a run-time tail, which halves the code of a shape whose `K` leaves one at 1–3% speed (251×257×263, 1021×1031×1033).
-anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat»): SchedTree (2, Rn) =
+anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool»): SchedTree (2, Rn) =
     let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _) = cpu_knobs ();
     let m_ax  = Ro - 2;
     let n_ax  = Ro - 1;
@@ -2784,6 +2969,7 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         let staged = λ (ax ts: Nat, slot: Idx 2) (t: T): T =
             let band = nat_min ts (sizes#(core.idx 0 Rn ax)) * sizes#(core.idx 0 Rn k_ax) * bytes;
             let root = core.select (fuse#(slot) == 2, core.select (band < 2 * cache, ff, tt), ff);
+            let root = core.select ((cheap (sizes, ax, ts))#slot, root, tt);
             let t = sched_stage @(2, Rn) (slot, t);
             (split ax ts t, t)#root;
         let tree  = (((tree, staged (n_ax, nc, b) tree)#(fuse#(b) != 0)), staged (m_ax, mc, a) tree)#(fuse#(a) != 0);
@@ -2796,7 +2982,7 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
 
 /// The tree for a map-reduce over `Rn` loops, `Ro` of them parallel, that is not a contraction; `red_unit` and `out_unit` tell whether every input reads the innermost and the last output loop at unit stride, and the output is contiguous along loop `wdim` while an input is along `rdim`.
 /// A leaf accumulates a row along the last output loop when only that one is contiguous or the reduction is a short window, and otherwise splits a contiguous reduction loop into `lanes` partial accumulators when its combiner has a merge (`lanes > 1`).
-/// A transpose cuts both contiguous loops into tiles (sizes measured on Zen 5), an outer product over the last two output loops (`outer`) gets a register tile, and the producers `fuse` marks are staged per band of the first loop.
+/// A transpose cuts both contiguous loops into tiles (sizes measured on Zen 5), an outer product over the last two output loops (`outer`) gets a register tile, and the producers `fuse` marks are staged per band of the first loop where `cheap` allows it.
 /// The leaf of `generic_tree`: a row of accumulators along the last output loop, or partial results along the innermost reduction loop, which suits a box as small as a tile.
 anx lam generic_leaf (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
     let last   = core.nat.sub (Ro, 1);
@@ -2814,7 +3000,7 @@ anx lam generic_leaf (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes
 anx lam sink_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
     (generic_leaf (N, Rn, Ro) (red_unit, out_unit, lanes) (sizes, dyn), sched_leaf @(N, Rn) (core.nat.sub (Rn, 1)))#(core.select (Ro == Rn, out_unit, ff));
 
-anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes bytes: Nat, outer: Bool, fuse: «N; Nat») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
+anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes bytes: Nat, outer: Bool, fuse: «N; Nat», cheap: [«Rn; Nat», Nat, Nat] → «N; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
     let (vec_bytes, regs, cache, _, _, _, _, _, _, _, _, trial) = cpu_knobs ();
     let last   = core.nat.sub (Ro, 1);
     let dyn_at = λ (d: Nat): Bool = core.select (d < Rn, dyn#(core.idx 0 Rn d), ff);
@@ -2840,21 +3026,23 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
             (t, sched_split @(N, Rn) (last, w, SplitMode#Fixed, sched_switch @(N, Rn) (last, w, t, leaf)))#(1 < w)) (‹i: 5; i›, leaf);
     let tile = core.select (core.select (outer, trial == 1, ff), core.select (1 < Ro, core.select (dyn_at rows, ff, core.select (dyn_at last, ff, tt)), ff), ff);
     let base = (base, sched_split @(N, Rn) (rows, mr, SplitMode#Fixed, lane))#tile;
-    // Fused producers are staged per band of the first loop that fills half the cache, so their inputs stay in it.
+    // Fused producers are staged per band of the first loop that fills half the cache, so their inputs stay in it, or once outside the bands where `cheap` forbids it.
     let row    = vec.fold.r @(Nat, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d == 0, acc, core.nat.mul (acc, sizes#d))) (‹d: Rn; d›, nat_or bytes 4);
     let band   = nat_or (core.nat.div (cache, core.nat.mul (2, row))) 1;
-    let staged = vec.fold.r @(SchedTree (N, Rn), Idx N) @N
-        (λ (i: Idx N, t: SchedTree (N, Rn)): SchedTree (N, Rn) = (t, sched_stage @(N, Rn) (i, t))#(core.ncmp.ne (fuse#i, 0))) (‹i: N; i›, base);
+    let inner  = cheap (sizes, 0, band);
+    let stage  = λ (here: Bool) (t: SchedTree (N, Rn)): SchedTree (N, Rn) = vec.fold.r @(SchedTree (N, Rn), Idx N) @N
+        (λ (i: Idx N, t: SchedTree (N, Rn)): SchedTree (N, Rn) =
+            (t, sched_stage @(N, Rn) (i, t))#(core.select (core.ncmp.ne (fuse#i, 0), core.icmp.e (inner#i, here), ff))) (‹i: N; i›, t);
     let any    = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool = core.select (core.ncmp.ne (fuse#i, 0), tt, acc)) (‹i: N; i›, ff);
-    let banded = cuts (‹d: Rn; (0, band)#(core.idx2nat d == 0)›, staged);
+    let banded = stage ff (cuts (‹d: Rn; (0, band)#(core.idx2nat d == 0)›, stage tt base));
     let held   = vec.fold.r @(SchedTree (N, Rn), Idx N) @N
         (λ (i: Idx N, t: SchedTree (N, Rn)): SchedTree (N, Rn) = (t, sched_alloc @(N, Rn) (i, t))#(core.ncmp.ne (fuse#i, 0))) (‹i: N; i›, banded);
     (base, held)#any
 
 /// `cpu_tree` for a box of the given sizes, `dyn` those known only at run time.
-anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, fuse: «2; Nat») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
-    cpu_tree (Rn, Ro) (bytes, a, dep, unit_b, sizes, dyn, fuse);
+anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
+    cpu_tree (Rn, Ro) (bytes, a, dep, unit_b, sizes, dyn, fuse, cheap);
 
 /// A map-reduce whose output loops come first as the producer of a slot: it computes the box `(lo, ext)`
 /// of its output with `run_levels` over the loops starting at `lo`, tiled by `tree_of` the static bounds of the box and its run-time extents.

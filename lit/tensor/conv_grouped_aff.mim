@@ -1,0 +1,17 @@
+// RUN: %mim %s -o -
+
+// The group only enters the arithmetic of the batch·group loop `b = n·groups + g`: the input map divides and wraps it by `groups`.
+// The maps are generic in their values, so `tensor.aff_canonical` inlines the literals they are applied to.
+plugin tensor;
+plugin refly;
+
+let d    = tensor.aff_dim @(7, 0);
+let k    = tensor.aff_num @0;
+let add  = tensor.aff_add @(7, 0);
+let in_g = tensor.aff_mk @(7, 4, 0) ((), (tensor.aff_fdiv @(7, 0) (d 0₇, k 3),
+                                          add (tensor.aff_mul @(7, 0) (tensor.aff_mod @(7, 0) (d 0₇, k 3), k 64), d 4₇),
+                                          add (d 2₇, d 5₇), add (d 3₇, d 6₇)));
+let _ = refly.struc.e (tensor.aff_canonical (tensor.conv_grouped_in_aff (3, 64, (1, 1), (1, 1))), in_g);
+// Group `g` owns the weight rows `g·co + co`.
+let w_g = tensor.aff_mk @(7, 4, 0) ((), (add (tensor.aff_mul @(7, 0) (tensor.aff_mod @(7, 0) (d 0₇, k 3), k 16), d 1₇), d 4₇, d 5₇, d 6₇));
+let _ = refly.struc.e (tensor.aff_canonical (tensor.conv_grouped_w_aff (3, 16)), w_g);

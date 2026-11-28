@@ -26,6 +26,8 @@ inductive HEv where
   | fill (id : Addr) (shape : List Nat) (tag : Box)
   /-- Reads the block at `idx`, expecting the fill `tag`. -/
   | read (id : Addr) (tag : Box) (idx : List Nat)
+  /-- Writes the block at `idx`. -/
+  | write (id : Addr) (idx : List Nat)
   /-- A read of a slot that holds no data. -/
   | fault
 
@@ -71,6 +73,10 @@ def hstep (h : Heap) : HEv → Option Heap
     match h id with
     | some blk => if blk.tag = some tag ∧ inShape idx blk.shape = true then some h else none
     | none => none
+  | .write id idx =>
+    match h id with
+    | some blk => if inShape idx blk.shape = true then some h else none
+    | none => none
   | .fault => none
 
 def hreplay : Heap → List HEv → Option Heap
@@ -105,6 +111,14 @@ theorem hreplay_reads {τ : Type} (h : Heap) (id : Addr) (tag : Box) (blk : Blk)
   | x :: l, hx => by
     simp only [List.map_cons, hreplay, hstep, hb, ht, hx x (by simp), and_self, ite_true, Option.bind_some]
     exact hreplay_reads h id tag blk hb ht idx l fun y hy => hx y (by simp [hy])
+
+/-- Writes leave the heap as it is, so a list of writes replays if each of them is in the shape. -/
+theorem hreplay_writes {τ : Type} (h : Heap) (id : Addr) (blk : Blk) (hb : h id = some blk) (idx : τ → List Nat) :
+    ∀ l : List τ, (∀ x ∈ l, inShape (idx x) blk.shape = true) → hreplay h (l.map fun x => .write id (idx x)) = some h
+  | [], _ => rfl
+  | x :: l, hx => by
+    simp only [List.map_cons, hreplay, hstep, hb, hx x (by simp), ite_true, Option.bind_some]
+    exact hreplay_writes h id blk hb idx l fun y hy => hx y (by simp [hy])
 
 theorem hset_hset (h : Heap) (id : Addr) (v w : Option Blk) : hset (hset h id v) id w = hset h id w := by
   funext i

@@ -281,10 +281,14 @@ theorem Inv.fresh {rn : Nat} {g : HG} {dv : HD} {b : Box} {H : Heap} (inv : Inv 
   top := htop
   store := fun sid cap h => by rw [hst] at h; cases h
 
-/-- The main theorem: a tree whose checks pass runs on the heap without a fault, and leaves the heap as it was, up to what the storage on offer holds. -/
-theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : Box) (H : Heap),
+/-- The main theorem: a tree whose checks pass runs on the heap without a fault, and leaves the heap as it was, up to what the storage on offer holds.
+A producer's events are safe if they are safe on the block a `Stage` gives it, which `hpe` asks of them. -/
+theorem htrace_safe {rn ro slot : Nat} {pe : HG → Box → Addr → Addr → List HEv}
+    (hpe : ∀ g b id fr H, (∃ blk, H id = some blk ∧ blk.shape = stageShape g b) → H fr = none → id ≠ fr →
+      hreplay H (pe g b id fr) = some H) :
+    ∀ (t : Tree) (g : HG) (dv : HD) (b : Box) (H : Heap),
     hcheck rn ro slot t g = true → Rows rn g → Inv rn g dv b H →
-    ∃ H', hreplay H (htrace rn ro slot t g dv b) = some H' ∧ Frame g H H'
+    ∃ H', hreplay H (htrace rn ro slot pe t g dv b) = some H' ∧ Frame g H H'
   | .leaf vdim, g, dv, b, H, hc, _, inv => by
     simp only [hcheck, Bool.and_eq_true] at hc
     obtain ⟨hr, hedge⟩ := hc
@@ -312,7 +316,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
   | .reduce _ _ body, g, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
     simp only [htrace]
-    exact htrace_safe body g dv b H hc hrows inv
+    exact htrace_safe hpe body g dv b H hc hrows inv
   | .split d ts mode body, g, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
     cases hx : g.a[d]? with
@@ -331,7 +335,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
       simp only [htrace, hbd', hx]
       exact hreplay_flatMap _ (Frame g H) _ H (Frame.refl inv) fun tl htl h hf => by
         have inv' := (inv.frame hf).split (mode := mode) hdb hbd hx htl hu
-        obtain ⟨h2, e2, f2⟩ := htrace_safe body _ _ (b.set d tl) h (hall _ (atile_sound (mode := mode) hxb htl).1) hrows inv'
+        obtain ⟨h2, e2, f2⟩ := htrace_safe hpe body _ _ (b.set d tl) h (hall _ (atile_sound (mode := mode) hxb htl).1) hrows inv'
         exact ⟨h2, e2, hf.trans f2⟩
   | .switch d c small big, g, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
@@ -361,8 +365,8 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
       · simp only [hdyn, ite_true, Bool.and_eq_true] at hc
         split
         · rename_i hn
-          exact htrace_safe small _ dv b H hc.1 hrows (hsmall hn)
-        · exact htrace_safe big g dv b H hc.2 hrows inv
+          exact htrace_safe hpe small _ dv b H hc.1 hrows (hsmall hn)
+        · exact htrace_safe hpe big g dv b H hc.2 hrows inv
       · have hf : x.dyn = false := by simpa using hdyn
         have hn := hxb.2 hf
         simp only at hn
@@ -371,10 +375,10 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
         split
         · rename_i hlt
           simp only [hlt, ite_true] at hc
-          exact htrace_safe small _ dv b H hc hrows (hsmall hlt)
+          exact htrace_safe hpe small _ dv b H hc hrows (hsmall hlt)
         · rename_i hlt
           simp only [hlt, ite_false] at hc
-          exact htrace_safe big g dv b H hc hrows inv
+          exact htrace_safe hpe big g dv b H hc hrows inv
   | .alloc s body, g, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
     simp only [htrace]
@@ -399,7 +403,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
           fun sid cap h => by
             cases h
             exact ⟨Nat.le_refl _, ⟨n, [], none⟩, hset_same _ _ _, rfl⟩⟩
-      obtain ⟨H2, e2, f2⟩ := htrace_safe body _ dv b _ hc hrows inv1
+      obtain ⟨H2, e2, f2⟩ := htrace_safe hpe body _ dv b _ hc hrows inv1
       obtain ⟨blk2, hb2, _⟩ := f2.2 (g.depth + 1) n rfl
       have hother : ∀ i, i ≠ g.depth + 1 → H2 i = H i := fun i hi => by
         rw [f2.1 i fun cap h => by cases h; exact hi rfl, hset_ne _ _ hi]
@@ -412,7 +416,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
         have hne : sid ≠ g.depth + 1 := Nat.ne_of_lt (Nat.lt_succ_of_le hle)
         exact ⟨blk, by rw [hset_ne _ _ hne, hother sid hne]; exact hb, hcap⟩
     · rw [ite_eq_right_of_eq_false _ _ (eq_false hs)] at hc ⊢
-      exact htrace_safe body g dv b H hc hrows inv
+      exact htrace_safe hpe body g dv b H hc hrows inv
   | .pack d w s dep body, g1, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
     simp only [htrace]
@@ -453,7 +457,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
           (hreplay_reads _ dv.loc dv.tag blk (by rw [hset_ne _ _ hne]; exact hb) ht
             (fun o => dv.idx dv.q (vecOf o)) _ hreads)
           (by
-            obtain ⟨H3, e3, f3⟩ := htrace_safe body { packG d w g with depth := g.depth + 1 }
+            obtain ⟨H3, e3, f3⟩ := htrace_safe hpe body { packG d w g with depth := g.depth + 1 }
               (packD rn d w (fun k => dep.getD k false) (g.depth + 1) b) b
               (hset H (g.depth + 1) (some ⟨prod shape, shape, some b⟩)) hc hrows
               (inv.fresh { packG d w g with depth := g.depth + 1 }
@@ -474,7 +478,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
         obtain ⟨H', e', f', hb'⟩ := store_block hb0 shape b _ _ (hcap0 ▸ hc.1)
           (hreplay_reads H dv.loc dv.tag blk hb ht (fun o => dv.idx dv.q (vecOf o)) _ hreads)
           (by
-            obtain ⟨H3, e3, f3⟩ := htrace_safe body (packG d w g) (packD rn d w (fun k => dep.getD k false) sid b) b
+            obtain ⟨H3, e3, f3⟩ := htrace_safe hpe body (packG d w g) (packD rn d w (fun k => dep.getD k false) sid b) b
               (hset H sid (some ⟨blk0.cap, shape, some b⟩)) hc.2 hrows
               (inv.fresh (packG d w g) (packD rn d w (fun k => dep.getD k false) sid b)
                 (hset H sid (some ⟨blk0.cap, shape, some b⟩)) rfl hunit rfl (fun _ => rfl) rfl rfl
@@ -488,7 +492,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
         cases h
         exact hcap0 ▸ hb'
     · simp only [hs, ite_false] at hc ⊢
-      exact htrace_safe body g dv b H hc hrows inv
+      exact htrace_safe hpe body g dv b H hc hrows inv
   | .stage s body, g1, dv, b, H, hc, hrows, inv => by
     simp only [hcheck] at hc
     simp only [htrace]
@@ -508,7 +512,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
         have hid : H (g.depth + 1) = none := inv.top _ (Nat.lt_succ_self _)
         obtain ⟨H', e', f'⟩ := own_block hid (prod (stageShape g b)) (stageShape g b) b [] _ (Nat.le_refl _) rfl
           (by
-            obtain ⟨H3, e3, f3⟩ := htrace_safe body { stageG g with depth := g.depth + 1 } (stageD g (g.depth + 1) b) b
+            obtain ⟨H3, e3, f3⟩ := htrace_safe hpe body { stageG g with depth := g.depth + 1 } (stageD g (g.depth + 1) b) b
               (hset H (g.depth + 1) (some ⟨prod (stageShape g b), stageShape g b, some b⟩)) hc hrows
               (inv.fresh { stageG g with depth := g.depth + 1 } (stageD g (g.depth + 1) b)
                 (hset H (g.depth + 1) (some ⟨prod (stageShape g b), stageShape g b, some b⟩)) rfl
@@ -518,7 +522,11 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
                   have hi' : g.depth + 1 < i := hi
                   rw [hset_ne _ _ (Nat.ne_of_gt hi')]
                   exact inv.top i (Nat.lt_of_succ_lt hi'))
-            exact ⟨H3, e3, fun i => f3.1 i fun cap h => by cases h⟩)
+            refine ⟨H3, ?_, fun i => f3.1 i fun cap h => by cases h⟩
+            rw [hreplay_append, hpe g b (g.depth + 1) (g.depth + 2) _ ⟨_, hset_same _ _ _, rfl⟩
+              (by rw [hset_ne _ _ (Nat.succ_ne_self _)]; exact inv.top _ (Nat.lt_succ_of_lt (Nat.lt_succ_self _)))
+              (Nat.succ_ne_self _).symm]
+            exact e3)
         exact ⟨H', e', fun i _ => f' i, fun sid cap h => by rw [hst] at h; cases h⟩
       | some sc =>
         obtain ⟨sid, cap⟩ := sc
@@ -540,7 +548,7 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
             simp [capOf1, List.getElem?_eq_none hea]
         obtain ⟨H', e', f', hb'⟩ := store_block hb0 (stageShape g b) b [] _ hfit rfl
           (by
-            obtain ⟨H3, e3, f3⟩ := htrace_safe body (stageG g) (stageD g sid b) b
+            obtain ⟨H3, e3, f3⟩ := htrace_safe hpe body (stageG g) (stageD g sid b) b
               (hset H sid (some ⟨blk0.cap, stageShape g b, some b⟩)) hc.2 hrows
               (inv.fresh (stageG g) (stageD g sid b) (hset H sid (some ⟨blk0.cap, stageShape g b, some b⟩)) rfl
                 (fun _ => Nat.one_pos) rfl (fun _ => rfl) rfl rfl
@@ -548,13 +556,17 @@ theorem htrace_safe {rn ro slot : Nat} : ∀ (t : Tree) (g : HG) (dv : HD) (b : 
                   have hi' : g.depth < i := hi
                   rw [hset_ne _ _ (Nat.ne_of_gt (Nat.lt_of_le_of_lt hsle hi'))]
                   exact inv.top i hi')
-            exact ⟨H3, e3, fun i => f3.1 i fun cap h => by cases h⟩)
+            refine ⟨H3, ?_, fun i => f3.1 i fun cap h => by cases h⟩
+            have hne : sid ≠ g.depth + 1 := Nat.ne_of_lt (Nat.lt_succ_of_le hsle)
+            rw [hreplay_append, hpe g b sid (g.depth + 1) _ ⟨_, hset_same _ _ _, rfl⟩
+              (by rw [hset_ne _ _ hne.symm]; exact inv.top _ (Nat.lt_succ_self _)) hne]
+            exact e3)
         refine ⟨H', e', fun i hi => f' i fun h => hi cap (by rw [hst, h]), fun sid' cap' h => ?_⟩
         rw [hst] at h
         cases h
         exact hcap0 ▸ hb'
     · rw [ite_eq_right_of_eq_false _ _ (eq_false hs)] at hc ⊢
-      exact htrace_safe body g dv b H hc hrows inv
+      exact htrace_safe hpe body g dv b H hc hrows inv
 
 /-- The state `run_levels` starts a slot that holds its data in: the view reads the input buffer at address 0 at the global point. -/
 def rootG (rows : List AffE) (vals : Nat → Nat) (reads : Nat → Bool) (a : AState) (own fills : List Bool) : HG :=
@@ -566,13 +578,15 @@ def rootD (rows : List AffE) (vals : Nat → Nat) (b : Box) : HD :=
     home := fun _ => 0, hsz := fun e => boxLo b e + boxSz b e }
 
 /-- A slot that holds its data: if its access map takes the box into its input buffer, the run is safe and leaves the heap as it was. -/
-theorem root_safe {rn ro slot : Nat} (t : Tree) (rows : List AffE) (vals : Nat → Nat) (reads : Nat → Bool) (a : AState)
+theorem root_safe {rn ro slot : Nat} {pe : HG → Box → Addr → Addr → List HEv}
+    (hpe : ∀ g b id fr H, (∃ blk, H id = some blk ∧ blk.shape = stageShape g b) → H fr = none → id ≠ fr →
+      hreplay H (pe g b id fr) = some H) (t : Tree) (rows : List AffE) (vals : Nat → Nat) (reads : Nat → Bool) (a : AState)
     (own fills : List Bool) (b : Box) (H : Heap) (shape : List Nat) (hc : hcheck rn ro slot t (rootG rows vals reads a own fills) = true)
     (hrows : Rows rn (rootG rows vals reads a own fills)) (hh : Holds a b) (hlen : b.length = rn) (hpos : ∀ e < rn, 0 < boxSz b e)
     (hH : H 0 = some ⟨prod shape, shape, some b⟩) (htop : ∀ i, 0 < i → H i = none)
     (hin : ∀ p : Vec, (∀ e < rn, reads e = true → p e < boxLo b e + boxSz b e) →
       inShape (rows.map fun r => r.eval vals p) shape = true) :
-    ∃ H', hreplay H (htrace rn ro slot t (rootG rows vals reads a own fills) (rootD rows vals b) b) = some H' ∧ ∀ i, H' i = H i := by
+    ∃ H', hreplay H (htrace rn ro slot pe t (rootG rows vals reads a own fills) (rootD rows vals b) b) = some H' ∧ ∀ i, H' i = H i := by
   have inv : Inv rn (rootG rows vals reads a own fills) (rootD rows vals b) b H :=
     { holds := hh
       len := hlen
@@ -585,15 +599,17 @@ theorem root_safe {rn ro slot : Nat} (t : Tree) (rows : List AffE) (vals : Nat �
       loc := fun _ => ⟨Nat.le_refl _, fun sid cap h => by cases h⟩
       top := htop
       store := fun sid cap h => by cases h }
-  obtain ⟨H', e', f'⟩ := htrace_safe t _ _ b H hc hrows inv
+  obtain ⟨H', e', f'⟩ := htrace_safe hpe t _ _ b H hc hrows inv
   exact ⟨H', e', fun i => f'.1 i fun cap h => by cases h⟩
 
 /-- A producer slot: the run is safe from a heap without blocks, and leaves none. -/
-theorem root_safe_producer {rn ro slot : Nat} (t : Tree) (g : HG) (dv : HD) (b : Box) (H : Heap)
+theorem root_safe_producer {rn ro slot : Nat} {pe : HG → Box → Addr → Addr → List HEv}
+    (hpe : ∀ g b id fr H, (∃ blk, H id = some blk ∧ blk.shape = stageShape g b) → H fr = none → id ≠ fr →
+      hreplay H (pe g b id fr) = some H) (t : Tree) (g : HG) (dv : HD) (b : Box) (H : Heap)
     (hg : g.ready = false) (hst : g.store = none) (hu : ∀ e, 0 < g.unit e) (hc : hcheck rn ro slot t g = true)
     (hrows : Rows rn g) (hh : Holds g.a b) (hlen : b.length = rn) (hpos : ∀ e < rn, 0 < boxSz b e)
     (htop : ∀ i, g.depth < i → H i = none) :
-    ∃ H', hreplay H (htrace rn ro slot t g dv b) = some H' ∧ ∀ i, H' i = H i := by
+    ∃ H', hreplay H (htrace rn ro slot pe t g dv b) = some H' ∧ ∀ i, H' i = H i := by
   have inv : Inv rn g dv b H :=
     { holds := hh
       len := hlen
@@ -604,7 +620,7 @@ theorem root_safe_producer {rn ro slot : Nat} (t : Tree) (g : HG) (dv : HD) (b :
       loc := fun hr => by rw [hg] at hr; cases hr
       top := htop
       store := fun sid cap h => by rw [hst] at h; cases h }
-  obtain ⟨H', e', f'⟩ := htrace_safe t g dv b H hc hrows inv
+  obtain ⟨H', e', f'⟩ := htrace_safe hpe t g dv b H hc hrows inv
   exact ⟨H', e', fun i => f'.1 i fun cap h => by rw [hst] at h; cases h⟩
 
 end Sched

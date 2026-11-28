@@ -1,0 +1,18 @@
+// RUN: %mim %s -o -
+
+// `tensor.aff_unit (f, d)` holds when only the last row of `f` reads loop `d`, linearly and with coefficient 1.
+plugin tensor;
+plugin refly;
+
+let d = tensor.affd @(2, 1);
+let _ = refly.struc.e (tensor.aff_unit (tensor.proj_map @(2, 2) (0, 1), 1₂), tt);
+let _ = refly.struc.e (tensor.aff_unit (tensor.proj_map @(2, 2) (0, 1), 0₂), ff);
+// A row that divides `d` moves along with it, although `d` has no coefficient there.
+let _ = refly.struc.e (tensor.aff_unit (tensor.aff_map @(2, 2, 1) (4, (tensor.afff (d 1, 0), d 1)), 1₂), ff);
+// Neither a run-time factor nor a modulus in the last row is a unit stride, even where the coefficients sum to 1.
+lam scaled (k: Nat): Bool = tensor.aff_unit (tensor.aff_map @(2, 2, 1) (k, (d 0, tensor.affa (tensor.affm (d 1, 0), d 1))), 1₂);
+lam never (_: Nat): Bool = ff;
+let _ = refly.alpha.e (scaled, never);
+// A factor 1 is no factor.
+let _ = refly.struc.e (tensor.aff_unit (tensor.aff_map @(2, 2, 1) (1, (d 0, tensor.affm (d 1, 0))), 1₂), tt);
+let _ = refly.struc.e (tensor.aff_unit (tensor.aff_map @(2, 2, 1) (8, (d 0, tensor.affr (d 1, 0))), 1₂), ff);

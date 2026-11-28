@@ -4,8 +4,14 @@
 - `buffer.Buf` normalizes literal size-1 axes out of its shape, so an implicit that must hold a *logical* shape cannot be inferred from a `Buf` operand; `matrix.concat` and `matrix.map_reduce_aff` therefore stay manually curried in `lower_to_mem`.
 - Fusion is guarded by `reads_as_produced`: size-1 axes collapse in types, so a slot may declare another shape than produced.
 - The tensor lit tests take 5–12 s each; a "fast" run usually means the compile errored out.
-- A `tensor.Aff` keeps its rows static and every value, literal or run-time, in `vals`: `aff_eval`, `aff_subst`, and `aff_shift` unfold only closed rows, so a run-time `Num` would be lowered as data.
-  The analyses read it through `aff_canon`, which inlines the literal values.
+- `tensor.aff_map` canonicalizes on construction: literal values inline into the rows and the others become symbols in `vals`, so the rows are closed and `aff_eval`, `aff_subst`, and `aff_shift` unfold them.
+  Specializing a value rebuilds the data without it, so an analysis reads a map through `aff_canon` (in Mim `tensor.aff_canonical`), and a plan in a normalizer decides only on closed maps (`pe_cpu_plan`'s `final`).
+- Which tree tiles a map-reduce is `tensor.pe_select`'s choice over literal facts that C++ gathers (`pick_rule` in normalizers.cpp); staging and draining are `fuse_policy`, `fuse_shared`, and `drain_policy` over the `contraction` and `work` of a `tensor.Tile`.
+- Any axiom `p.X` with an annex `p.X_tile` (same curry groups, tensors as buffers, returning a `tensor.Tile`) is a producer `LowerToMem` stages, without C++; `gather`, `pad`, and `concat` are.
+  `fuse_shared` lets a map-reduce be recomputed in two consumers on purpose: softmax's maximum then reads the input its consumers read in the same bands (`pe_reduce_exec`, `pe_attn_exec`).
+- A tree stages a producer per band only where `tensor.stage_cheap` allows it, else once outside the bands: a broadcast slot would otherwise be computed again in every band.
+- In library code, never index a tuple whose element types differ (`is#i` for `is: «i: n; Buf (r, S#i, T)»`): once `n` is a literal the tuple type becomes a sigma and `is#i` no longer has type `Buf (r, S#i, T)`.
+  Wrap the elements in a nominal record whose shape is a field (`tensor.Slab`, `LevelsView`) and fold over the records themselves, passed as a parameter; a `let` annotation does not let a field resolve.
 
 ## `reassoc`
 

@@ -1,4 +1,5 @@
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -9,6 +10,7 @@ extern "C" {
 float* gemm_floor(float*, float*);
 float* gemm_ceil(float*, float*);
 float* gemm_mod(float*, float*);
+float* gemm_off(float*, float*, uint64_t);
 }
 
 static std::vector<float> fill(size_t n, int p, int q) {
@@ -41,5 +43,6 @@ int main() {
     int bad = check("floor", gemm_floor(a.data(), b.data()), a, b, [](int k) { return k / 2; });
     bad += check("ceil", gemm_ceil(a.data(), b.data()), a, b, [](int k) { return (k + 1) / 2; });
     bad += check("mod", gemm_mod(a.data(), b5.data()), a, b5, [](int k) { return (k + 3) % 5; });
+    bad += check("off", gemm_off(a.data(), b5.data(), 4), a, b5, [](int k) { return (k + 4) % 5; });
     return bad != 0;
 }

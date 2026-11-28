@@ -1,0 +1,42 @@
+// RUN: %mim -VVV -p opt %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_place_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: %mim -VVV -p opt -X tensor:group-cache=96 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim 2>&1 | %FileCheck %s --check-prefix=SMALL
+// RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_place_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// A producer is staged per band only where the bands recompute little of it, and else once outside them.
+// A broadcast row is read whole by every band.
+// CHECK:      tile the map-reduce over (200, 512) with tensor.run_levels
+// CHECK-NEXT: schedule tree:
+// CHECK-NEXT: Alloc 1
+// CHECK-NEXT:   Stage 1
+// CHECK-NEXT:     Split 0, {{[0-9]+}}, Peel
+// A window over row sums overlaps the next band by two rows, which is cheap for wide bands.
+// CHECK:      tile the map-reduce over (510, 3) with tensor.run_levels
+// CHECK-NEXT: schedule tree:
+// CHECK-NEXT: Alloc 0
+// CHECK-NEXT:   Split 0, {{[0-9]+}}, Peel
+// CHECK-NEXT:     Stage 0
+// SMALL:      tile the map-reduce over (510, 3) with tensor.run_levels
+// SMALL-NEXT: schedule tree:
+// SMALL-NEXT: Alloc 0
+// SMALL-NEXT:   Stage 0
+// SMALL-NEXT:     Split 0, 4, Peel
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32  = math.F32;
+let fast = math.mode.fast;
+
+lam ex (x: F32): F32 = math.exp.exp fast x;
+fun add (acc x: F32)@tt: F32 = return (math.arith.add fast (acc, x));
+
+extern fun bias_exp (x: tensor.Tensor 2 (200, 512) F32, b: tensor.Tensor 1 512 F32): tensor.Tensor 2 (200, 512) F32 =
+    return (tensor.binary_ax (math.arith.add fast) 0₂ (x, tensor.unary ex b));
+
+extern fun window_sum (a: tensor.Tensor 2 (512, 64) F32): tensor.Tensor 1 510 F32 =
+    let p = tensor.map_reduce (512, (512, 64)) (add, 0:F32) (tensor.proj_map 0) (tensor.proj_map (0, 1)) a;
+    let w = tensor.aff_map @(2, 1, 0) ((), ((tensor.AffE (2, 0))#Add ((tensor.AffE (2, 0))#Dim 0₂, (tensor.AffE (2, 0))#Dim 1₂),));
+    return (tensor.map_reduce (510, (510, 3)) (add, 0:F32) (tensor.proj_map 0) w p);

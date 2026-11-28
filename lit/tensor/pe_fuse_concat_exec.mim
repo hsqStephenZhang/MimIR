@@ -1,0 +1,23 @@
+// RUN: %mim -VVV -p opt -X tensor:group-cache=4096 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_concat_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: %mim -p opt -X tensor:pe-fuse=0 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim
+// RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_concat_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// `tensor.concat_tile` makes a concatenation a producer without any C++: each band copies what it reads of either input.
+// CHECK:      fuse the tensor.concat of (80, 64) into its consumer
+// CHECK:      tile the map-reduce over (80, 64) with tensor.run_levels
+// CHECK-NEXT: schedule tree:
+// CHECK-NEXT: Alloc 0
+// CHECK-NEXT:   Split 0, 8, Peel
+// CHECK-NEXT:     Stage 0
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+lam relu (x: F32): F32 = math.extrema.fmax 0 (x, 0:F32);
+
+extern fun relu_cat (x: tensor.Tensor 2 (30, 64) F32, y: tensor.Tensor 2 (50, 64) F32): tensor.Tensor 2 (80, 64) F32 =
+    return (tensor.unary relu (tensor.concat 0₂ (x, y)));

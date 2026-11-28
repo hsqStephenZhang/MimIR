@@ -15,6 +15,8 @@ Two mm_stats(float*, float*);
 Two center(float*);
 Two mm_two_red(float*, float*);
 Two dyn_stats(unsigned long, unsigned long, float*, float*);
+Two mm_slices(float*, float*);
+Two mm_parts(float*, float*);
 }
 
 using Mat = std::vector<double>;
@@ -104,6 +106,30 @@ int main() {
             x *= 7;
         bad += check("mm_two_red product", q, p);
         bad += check("mm_two_red", red, rs);
+    }
+    {
+        auto [s, t] = mm_slices(a.data(), b.data());
+        auto slice  = [&](int r0, int c0, int rs, int cs, int R, int C) {
+            Mat m(R * C);
+            for (int i = 0; i != R; ++i)
+                for (int j = 0; j != C; ++j)
+                    m[i * C + j] = p[(r0 + rs * i) * 36 + c0 + cs * j];
+            return m;
+        };
+        bad += check("mm_slices strided", s, slice(1, 0, 2, 1, 19, 36));
+        bad += check("mm_slices shifted", t, slice(2, 3, 3, 3, 13, 11));
+    }
+    {
+        auto [s, t] = mm_parts(a.data(), b.data());
+        Mat head(20 * 16), sums(40);
+        for (int i = 0; i != 20; ++i)
+            for (int j = 0; j != 16; ++j)
+                head[i * 16 + j] = p[i * 36 + j];
+        for (int i = 0; i != 40; ++i)
+            for (int j = 20; j != 36; ++j)
+                sums[i] += p[i * 36 + j];
+        bad += check("mm_parts head", s, head);
+        bad += check("mm_parts sums", t, sums);
     }
     for (auto [M, N] : {std::pair{1, 1}, {7, 5}, {8, 16}, {37, 45}, {64, 33}}) {
         auto da = fill(M * 24, 7, 11), db = fill(24 * N, 5, 13);

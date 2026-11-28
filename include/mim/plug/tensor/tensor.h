@@ -67,11 +67,8 @@ inline const Def* op_set(const Def* tensor, const Def* index, const Def* value) 
 /// The map from `«n; affine.Index»` to `«m; affine.Index»` that the `tensor.Aff` @p f describes, as a function.
 const Def* aff_lam(const Def* f, const Def* n, const Def* m);
 
-/// `aff` with the literal values in its rows and its run-time values as symbols, which the static analyses of an `Aff` expect, or `nullptr` if its rows do not decode.
+/// `aff` with the literal values in its rows and its run-time values as symbols, which the static analyses of an `Aff` expect, or `nullptr` unless it is data of a literal rank whose rows decode.
 const Def* aff_canon(const Def* aff, const Def* n, const Def* m);
-
-/// Whether the `tensor.Aff` @p aff is data with static rows; its symbols may be run-time values.
-bool aff_static(const Def* aff);
 
 /// The loop each coordinate of the output map @p map_out over @p Rn loops writes, if they are distinct ones of the
 /// first @p Ro.
@@ -194,21 +191,21 @@ bool pe_generic_plan(const App* callee, PeGeneric* plan, bool bounded = false);
 
 /// Whether `tensor.run_levels` covers the `tensor.map_reduce_post` with meta @p callee: `tt`, `ff`, or `nullptr` while
 /// undecided. On `tt`, @p plan receives the facts the lowering builds its `SchedTree` from.
-const Def* pe_cpu_plan(const App* callee, PeCpu* plan = nullptr);
+/// A lowering passes @p final, which takes values that are not literals yet as run-time ones and so always decides.
+const Def* pe_cpu_plan(const App* callee, PeCpu* plan = nullptr, bool final = false);
 
 /// Counts the consumers of every def of @p world matched by @p pred.
 /// Tuples and packs are transparent argument wrappers, so a wrapped def is charged to the enclosing
 /// non-tuple consumer - a shared argument tuple charges each of its users, and a def used twice in one
 /// argument list counts twice.
-/// A phase whose world does not track uses needs this up front.
-DefMap<u64> count_consumers(const World& world, std::predicate<const Def*> auto pred) {
-    auto counts = DefMap<u64>();
-    auto charge = [&](this auto&& charge, const Def* d) -> void {
+/// A phase whose world does not track uses needs this up front; `visit_consumers` hands each such use to @p f.
+void visit_consumers(const World& world, std::predicate<const Def*> auto pred, auto f) {
+    auto charge = [&](this auto&& charge, const Def* consumer, const Def* d) -> void {
         if (pred(d))
-            ++counts[d];
+            f(consumer, d);
         else if (d->isa<Tuple>() || d->isa<Pack>())
             for (auto op : d->ops())
-                if (op) charge(op);
+                if (op) charge(consumer, op);
     };
 
     auto wl = fe::BFSWorklist<DefSet>();
@@ -219,12 +216,16 @@ DefMap<u64> count_consumers(const World& world, std::predicate<const Def*> auto 
         auto transparent = def->isa<Tuple>() || def->isa<Pack>();
         for (auto op : def->ops())
             if (op) {
-                if (!transparent) charge(op);
+                if (!transparent) charge(def, op);
                 wl.push(op);
             }
         if (def->type()) wl.push(def->type());
     }
+}
 
+DefMap<u64> count_consumers(const World& world, std::predicate<const Def*> auto pred) {
+    auto counts = DefMap<u64>();
+    visit_consumers(world, pred, [&](const Def*, const Def* d) { ++counts[d]; });
     return counts;
 }
 

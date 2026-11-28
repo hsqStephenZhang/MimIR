@@ -29,6 +29,10 @@ It needs Lean 4.36 and nothing else; build it with `lake build`.
 | `Sched/Store.lean` | `edge_panel` | Under `echeck`, an edge tile reads lanes of one panel, which lies below the count `levels_pack_one` allocates. |
 | `Sched/Bounds.lean` | `echeck_sound`, `reads_in_home` | Under `echeck`, every position a leaf reads, an edge tile's beyond its extent included, lies in a panel of the box its view was built for. |
 | `Sched/HSafe.lean` | `htrace_safe`, `root_safe` | The memory-safety theorem: a tree whose checks pass runs on a heap with addresses without a fault, whatever the run-time extents are, and leaves the heap as it was. |
+| `Sched/Layout.lean` | `lin_lt`, `lin_inj`, `read_in_cap` | A shape lays a block out in row-major order: an index within the shape has an offset below the block's capacity, and different indices have different offsets. |
+| `Sched/Out.lean` | `otrace_safe` | The writes of a run are in bounds: the cells of a tile lie in the output buffer, the scratch tile of an edge leaf holds what its kernel writes, and the lanes of a `Reduce` hold the partial results. |
+| `Sched/Nest.lean` | `prodEv_safe`, `nested_safe` | A producer that is a run of the same machine writes the box a `Stage` asks for into the consumer's block safely, so the consumer's run stays safe with the producer's events in it. |
+| `Sched/Share.lean` | `interleave_safe`, `share_exists` | Runs on disjoint addresses, interleaved in any order on one heap, are safe and each leaves its blocks as it does alone; any two safe runs can be placed so. |
 | `Sched/Corpus.lean` | 19 examples | The model rejects each tree that `lit/tensor/pe_cpu_sched_check.mim` has `tensor.mim` reject, one per `SchedTree:` message, and accepts the trees accepted next to them. |
 
 No theorem uses `sorry`, and none depends on an axiom beyond `propext`, `Classical.choice` and `Quot.sound`.
@@ -47,6 +51,7 @@ The checks are functions of the ghost state alone: `check` for the axis register
 A run is safe if its events replay without a fault: no read out of the shape of its block, no use of a freed block, no read of a block that another fill has overwritten, no fill beyond a capacity.
 
 `htrace_safe` proves this from `hcheck`, which only looks at the static part of the state.
+`Sched/Out.lean` does the same for the output buffer and for the scratch buffers a leaf allocates, and `Sched/Nest.lean` puts a producer's writes into the block its consumer's `Stage` fills.
 An edge tile reads up to `cap` only when no slot reads its own input buffer any more, as in `edge_tile`.
 The machine is executable, and `Sched/HTest.lean` runs it: a tree that packs a run-time loop in panels narrower than the `cap` of its edge tile reads out of bounds there, and `hcheck` rejects it.
 `tensor.mim` used to accept such a tree; the two checks of `hcheck` that it lacked are now in `exec_leaf` and `exec_pack`, with their rejections in `lit/tensor/pe_cpu_sched_check.mim`.
@@ -70,7 +75,11 @@ At `-VVVV`, `LowerToMem` therefore wraps the producer's tree in `tensor.sched_sh
 `sched_check` also runs `echeck` and, per slot, `hcheck`, and reports a tree that fails them without rejecting it.
 All 340 trees pass both.
 `echeck` asks more than `hcheck`: it takes every edge tile to run up to `cap`, whether or not a slot still reads its own buffer.
-The log has no access maps, so `hcheck` runs without the rows of a slot and bounds no `Stage` by an `Alloc` there.
+
+For a tree at the root the log also holds the slots' access maps and the shapes of their buffers.
+`sched_check` then checks the premise `Rows` and runs `hcheck` with the rows, and it runs the machine itself on every static tree of at most 20000 points: the events of each slot and of the output replay on the heap.
+Of the 266 trees at the root, 171 run this way, none with a fault, and 94 are larger or have run-time extents.
+Shrinking the first input buffer in the log makes 139 of the runs fault.
 
 It rejects trees mutated in the log, e.g. a `Loop` turned `Fixed` over a run-time axis, a flipped `dep` of a `Pack`, a `Stage` removed above its producer's readers, or a `Split` that cuts panels.
 
@@ -86,10 +95,10 @@ It rejects trees mutated in the log, e.g. a `Loop` turned `Fixed` over a run-tim
 
 ## What is missing
 
-- Layout: a block has a shape, not a row-major array of cells, so that a shape of `n` elements fits a capacity of `n` is where the model stops.
-  The heap holds no values either; that a read returns the specified value is `view_sound`, and that it reads the fill it expects is the tag.
-- Memory outside the slots: the output buffer, the scratch tile of an edge leaf and the lanes of a `Reduce` have no events.
-  A producer's own run is a run of the same machine and is not nested in its consumer's.
+- One heap for a whole run: each slot, the output, and each producer's own slots are runs on their own blocks, and `share_exists` puts any two of them on one heap.
+  The runs of a whole compilation are not assembled into one trace; the block a producer shares with its consumer is the only one modelled as shared.
+- Values: the heap holds none; that a read returns the specified value is `view_sound`, and that it reads the fill it expects is the tag.
+- `nested_safe` takes as a premise that the producer's ghost state holds of every box it is asked for; the log holds the boxes of the corpus, without their access maps.
 - `need_fits` asks that no second `Alloc` of the slot lies below the first.
   In `tensor.mim` the outer one counts nothing for the users below an inner one, and an inner one without a static bound hands them the outer storage, so their check may then reject the tree.
 - The correspondence between the model and `tensor.mim` itself.

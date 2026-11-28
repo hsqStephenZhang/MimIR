@@ -316,7 +316,9 @@ def exec_stage(slot, k):
     return body
 ```
 
-`make` 来自 `fill_of`（一个 map-reduce producer，用它自己的策略树再调用 `run_levels_at`，`origin = lo`；它的输出映射可以置换输出循环，也可以带一个没有额外输入的 epilogue）、`gather_fill`，或 `pad_fill`（常数 pad：先把这个 box 填成常数，再把 box 与输入重叠的部分拷进来）。
+`make` 来自 `fill_of`（一个 map-reduce producer，用它自己的策略树再调用 `run_levels_at`，`origin = lo`；它的输出映射可以置换输出循环，也可以带一个没有额外输入的 epilogue），或其他 producer 的 `tensor.Tile`。
+只要 annex `p.X_tile` 存在，`LowerToMem` 就能把 axiom `p.X` 的结果 stage 进消费者：把 axiom 的各组参数（张量换成 buffer）依次套用到它上面，读出 `(ok, prod, contraction, work)`；`gather_tile`、`pad_tile`（常数 pad：先把 box 填成常数，再把 box 与输入重叠的部分拷进来）和 `concat_tile`（把 box 与每个输入重叠的部分拷进来）都是这样的 annex，只用 Mim 写成。
+`fuse_policy`、`fuse_shared`、`drain_policy` 按 `contraction` 和 `work`（结果每个元素的运算数）决策。
 `make` 只负责填充调用方给的缓冲，分配由 `Stage`（或上方的 `Alloc`）负责，这就是 store_at 与 compute_at 的分离。
 这就是“从根出发、按需拉取 producer”的融合：producer 只算消费者这块 tile 读到的盒子。
 
@@ -439,7 +441,7 @@ def exec_leaf(vdim, st):
 ```
 
 `drain` 是单个消费者的 `levels_sink`，或多个消费者用 `levels_drain_both` 串起来；默认关闭，`-X tensor:pe-drain=1` 打开。
-`levels_sink` 在这个算完的 tile 上运行消费者自己的 `run_levels_at`：`origin` 设为 tile 的角点，树由 `sink_tree` 给出；绑定到上游某个输出循环的消费者循环只跑 tile 在它上面的范围，其余循环跑完整范围。
+`levels_sink` 在这个算完的 tile 上运行消费者自己的 `run_levels_at`，树由 `sink_tree` 给出：绑定到上游某个输出循环的消费者循环读它的坐标 `scale·i + shift`（`aff_axes`：互不相同的循环，系数和偏移是字面量），只跑落在 tile 里的那些 `i`，至多 `ceil(cap / scale)` 个；其余循环跑完整范围。
 叶子只在归约循环的全局坐标（`origin + lo`）为 0 时用 `init` 起头，所以切开一个被绑定的归约循环的那些 tile，会接着前面 tile 留下的值继续累加。
 三条检查保证写错的 sink 会报错，而不是静默算错：
 
@@ -447,7 +449,7 @@ def exec_leaf(vdim, st):
     check(all(not tied[d] for d in loops if reads(f_aff, d)),
           "a sink reads its tile along a loop that runs over its whole extent")
     blo, _, bcap = aff_box(f_aff, origin, size, bound)
-    check(all(blo[e] == corner[dim_loop[e]] and bcap[e] == cap[dim_loop[e]] for e in range(Ro)),
+    check(not unit or all(blo[e] == corner[dim_loop[e]] and bcap[e] == cap[dim_loop[e]] for e in range(Ro)),   # unit：每个绑定循环 scale 为 1、shift 为 0
           "a sink reads other cells than the tile it is given")
     check(all(lanes > 0 for d in loops if tied[d] and d > Rc),
           "a sink cuts a reduction loop after the first without a merge")
@@ -555,8 +557,9 @@ def aff_box(f, lo, ext, cap):    # 每行的 (起点, 宽度, 静态宽度上界
 减法是唯一不单调的行（flip 读 `(s - 1) - i`）：它的区间从被减数的最小值减去减数的最大值开始，并且不算仿射，所以 tile 按它的值来读，而不是按线性部分。
 
 `tensor.map_reduce_post` 的映射都以 `Aff` 形式携带：`map_out: Aff(Rn, Ro)`、`maps[i]: Aff(Rn, Ris[i])`、`post_maps[j]: Aff(Ro, Rps[j])`。
-impl 直接以数据构造映射，没有其他入口：行是静态的树，用到的每个值（字面量或运行时值）都放在 `vals` 里，所以组合和求值总能展开。
-分析读取映射之前，`aff_canon` 把字面量值内联成 `Num`/`Lit`，运行时值保留为符号，并去掉因子或除数 1，让静态上界能看到每个字面量。
+impl 直接以数据构造映射，没有其他入口。
+`tensor.aff_map` 在构造时规范化：字面量值内联成行里的 `Num`/`Lit`，其余值成为 `vals` 里的符号，因子或除数 1、加法的 0 和模 1 都去掉，所以行是静态的树，组合和求值总能展开。
+特化某个值时数据会被重建但不会重新规范化，所以分析通过 `aff_canon` 读取映射；normalizer 里的 plan 只在映射闭合后才做判定，lowering 时把剩下的值当作运行时值来判定。
 `tensor.aff_eval_map` 把数据还原成它描述的函数，供循环嵌套的降级和 btensor 操作使用。
 规约通过 `tensor.fold_of (op, h)` 声明它的 monoid；`fuse_tensor` 把生产者内联进 `h` 时保留这一形式。
 
@@ -574,7 +577,7 @@ def cpu_tree(...):                       # 收缩（GEMM 及其变体）：BLIS 
     t = Pack(b, ...)(t) if keep_b else t               # B 面板（按复用和 4K 别名决定）
     t = Split(k_ax, kc, Loop if dyn_k else Fixed, t)
     t = split(n_ax, nc, t)
-    t = Stage(slot, t) 按 band 放在不重复计算的位置   # 融合的 producer
+    t = Stage(slot, t) 按 band 放在不重复计算的位置   # 融合的 producer；stage_cheap 不允许按 band 时放在根部
     t = Switch(m_ax, 16*mr + 1, build(pack_b=True), build(pack_b=False)) if m_dyn else build(keep_b)
     return Alloc(slot, t) for each fused slot           # 盒子一次分配，放在所有循环外；面板不提
 
@@ -585,11 +588,16 @@ def generic_tree(...):                   # 其余 map-reduce：reduction、softm
     base = sched_par(cut(256), sched_par(cut(8), leaf)) if wdim != rdim else leaf   # 转置式双轴切块
     if outer and cpu_conv:                                  # 直接卷积的外积寄存器块
         base = Split(rows, mr, Fixed, lane_tree(vl, last, Leaf(rows)))
-    staged = 对每个 fuse 的 slot 包一层 Stage
-    return Alloc(fused slots..., sched_par(band of axis 0, staged)) if any_fused else base
+    inner  = stage_cheap(sizes, 0, band)                    # 各 band 的盒子重叠不多的 slot（按 work 衡量）
+    staged = 对 inner 中每个 fuse 的 slot 包一层 Stage
+    banded = 对其余 fuse 的 slot，在 sched_par(band of axis 0, staged) 外包一层 Stage
+    return Alloc(fused slots..., banded) if any_fused else base
 ```
 
-C++ 侧（`lower_to_mem.cpp`）只做三件事：判定能否走 PE（`pe_generic_plan` / `cpu_tree` 的前提）、收集可融合的 producer（`fuse_producer`、`generic_slots`）并给出 `Prod`、拼出 `run_levels_post` 的调用。
+C++ 侧（`lower_to_mem.cpp`）只做三件事：判定能否走 PE（`pe_generic_plan` / `cpu_tree` 的前提）、收集可融合的 producer（`fuse_producer`、`slots`）及其 `tensor.Tile` 给出的 `Prod` 和事实、拼出 `run_levels_post` 的调用。
+
+`stage_cheap(maps, work)(sizes, d, ts)` 按 slot 判断：沿循环 `d` 每 `ts` 一块地 stage 是否重算得少，即所有 tile 的盒子（按 `aff_reach`）比整条循环的盒子多出的元素不超过 `whole / max(1, work)`。
+不读 `d` 的 slot（广播的一行）或相邻 tile 重叠很多的 slot（窄 band 上的宽窗口）在这些 tile 外只 stage 一次。
 
 ---
 

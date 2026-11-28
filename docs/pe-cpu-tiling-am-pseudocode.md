@@ -320,7 +320,9 @@ def exec_stage(slot, k):
     return body
 ```
 
-`make` comes from `fill_of` (a map-reduce producer that calls `run_levels_at` again with a tree of its own policy and `origin = lo`; its output map may permute the output loops, and it may carry an epilogue without inputs), from `gather_fill`, or from `pad_fill` (a constant pad: set the box to the value, then copy the part of the input that the box overlaps).
+`make` comes from `fill_of` (a map-reduce producer that calls `run_levels_at` again with a tree of its own policy and `origin = lo`; its output map may permute the output loops, and it may carry an epilogue without inputs), or from the `tensor.Tile` of any other producer.
+`LowerToMem` stages the result of an axiom `p.X` whenever the annex `p.X_tile` exists: it applies the axiom's argument groups to it, with tensors as buffers, and reads `(ok, prod, contraction, work)`; `gather_tile`, `pad_tile` (a constant pad: set the box to the value, then copy the part of the input that the box overlaps) and `concat_tile` (copy the part of each input that the box overlaps) are such annexes, written in Mim only.
+`fuse_policy`, `fuse_shared` and `drain_policy` decide on `contraction` and `work`, the operations per element of the result.
 `make` only fills the buffer its caller gives it; allocating is up to the `Stage` or to an `Alloc` above, which is the separation of store_at from compute_at.
 This is fusion that starts at the root and pulls producers on demand: a producer only computes the box that this tile of its consumer reads.
 
@@ -446,7 +448,7 @@ def exec_leaf(vdim, st):
 ```
 
 A `drain` is `levels_sink` for one consumer, or `levels_drain_both` of several; it is off unless `-X tensor:pe-drain=1`.
-`levels_sink` runs the consumer's own `run_levels_at` over the finished tile, with `origin` at the tile's corner and the tree `sink_tree` gives: each loop of the consumer tied to an output loop of the producer runs over the tile along it, every other loop over its whole extent.
+`levels_sink` runs the consumer's own `run_levels_at` over the finished tile with the tree `sink_tree` gives: a loop of the consumer tied to an output loop of the producer reads coordinate `scale·i + shift` of it (`aff_axes`, distinct loops with a literal factor and offset) and runs over the `i` that land in the tile, at most `ceil(cap / scale)` of them, every other loop over its whole extent.
 A leaf seeds a cell with `init` only where its reduction loops start at 0 in global coordinates (`origin + lo`), so the tiles that cut a tied reduction loop fold into what earlier tiles left.
 Three checks make a wrong sink fail instead of computing wrong values:
 
@@ -454,8 +456,8 @@ Three checks make a wrong sink fail instead of computing wrong values:
     check(all(not tied[d] for d in loops if reads(f_aff, d)),
           "a sink reads its tile along a loop that runs over its whole extent")
     blo, _, bcap = aff_box(f_aff, origin, size, bound)
-    check(all(blo[e] == corner[dim_loop[e]] and bcap[e] == cap[dim_loop[e]] for e in range(Ro)),
-          "a sink reads other cells than the tile it is given")
+    check(not unit or all(blo[e] == corner[dim_loop[e]] and bcap[e] == cap[dim_loop[e]] for e in range(Ro)),
+          "a sink reads other cells than the tile it is given")   # unit: every tied loop has scale 1 and shift 0
     check(all(lanes > 0 for d in loops if tied[d] and d > Rc),
           "a sink cuts a reduction loop after the first without a merge")
 ```
@@ -562,8 +564,9 @@ Natural coefficients make the inner expression monotone, so a floordiv or ceildi
 A difference is the one row that is not monotone (a flip reads `(s - 1) - i`); its span runs from the least minuend less the greatest subtrahend, and it is not affine, so a tile reads it at its value rather than its linear part.
 
 `tensor.map_reduce_post` carries its maps as `Aff`: `map_out: Aff(Rn, Ro)`, `maps[i]: Aff(Rn, Ris[i])`, `post_maps[j]: Aff(Ro, Rps[j])`.
-An impl builds its maps as data, and there is no other way in: the rows are static trees, and every value they use, literal or run-time, sits in `vals`, so composing and evaluating them always unfolds.
-Before an analysis reads a map, `aff_canon` inlines its literal values as `Num`/`Lit`, keeps the run-time ones as symbols, and drops factors and divisors of 1, so that a static bound sees every literal.
+An impl builds its maps as data, and there is no other way in.
+`tensor.aff_map` canonicalizes on construction: literal values inline into the rows as `Num`/`Lit`, the others become symbols in `vals`, and factors and divisors of 1, additive zeros and moduli of 1 drop, so the rows are static trees that composing and evaluating always unfold.
+Specializing a value rebuilds the data without canonicalizing it again, so an analysis reads a map through `aff_canon`, and a plan inside a normalizer decides only once its maps are closed; the lowering decides with the remaining values as run-time ones.
 `tensor.aff_eval_map` turns data back into the function it describes, which the loop-nest lowering and the btensor operations apply.
 A reduction states its monoid through `tensor.fold_of (op, h)`; `fuse_tensor` keeps that form when it inlines a producer into `h`.
 
@@ -581,7 +584,7 @@ def cpu_tree(...):                       # contractions (GEMM and its variants):
     t = Pack(b, ...)(t) if keep_b else t               # panels of B (decided by reuse and 4K aliasing)
     t = Split(k_ax, kc, Loop if dyn_k else Fixed, t)
     t = split(n_ax, nc, t)
-    t = Stage(slot, t), placed per band where nothing is computed twice   # fused producers
+    t = Stage(slot, t), placed per band where nothing is computed twice   # fused producers, at the root where stage_cheap forbids the band
     t = Switch(m_ax, 16*mr + 1, build(pack_b=True), build(pack_b=False)) if m_dyn else build(keep_b)
     return Alloc(slot, t) for each fused slot           # one allocation of the box outside all loops; panels are not hoisted
 
@@ -592,11 +595,16 @@ def generic_tree(...):                   # every other map-reduce: reductions, s
     base = sched_par(cut(256), sched_par(cut(8), leaf)) if wdim != rdim else leaf   # tiles both axes, as for a transpose
     if outer and cpu_conv:                                  # the outer-product register tile of a direct convolution
         base = Split(rows, mr, Fixed, lane_tree(vl, last, Leaf(rows)))
-    staged = a Stage around base for every fused slot
-    return Alloc(fused slots..., sched_par(band of axis 0, staged)) if any_fused else base
+    inner  = stage_cheap(sizes, 0, band)                    # whose boxes overlap little across bands, by their work
+    staged = a Stage around base for every fused slot in inner
+    banded = a Stage around sched_par(band of axis 0, staged) for every other fused slot
+    return Alloc(fused slots..., banded) if any_fused else base
 ```
 
-The C++ side (`lower_to_mem.cpp`) only does three things: it decides whether PE applies (`pe_generic_plan`, the premises of `cpu_tree`), collects the producers that can be fused (`fuse_producer`, `generic_slots`) and builds their `Prod`, and assembles the call of `run_levels_post`.
+The C++ side (`lower_to_mem.cpp`) only does three things: it decides whether PE applies (`pe_generic_plan`, the premises of `cpu_tree`), collects the producers that can be fused (`fuse_producer`, `slots`) with the `Prod` and the facts of their `tensor.Tile`, and assembles the call of `run_levels_post`.
+
+`stage_cheap(maps, work)(sizes, d, ts)` tells per slot whether staging per tile `ts` of loop `d` recomputes little: the boxes of all tiles, by `aff_reach`, exceed the box of the whole loop by at most `whole / max(1, work)` elements.
+A slot that does not read `d` (a broadcast row) or overlaps much across tiles (a wide window over narrow bands) is staged once outside them.
 
 ---
 

@@ -94,8 +94,9 @@ def allocSize (rn slot : Nat) (g : HG) (body : Tree) : Nat :=
   let n := need rn slot (stageBound g) (!g.ready) body (capOf g.a) (dynOf g.a)
   if n < unbounded then n else 0
 
-/-- The events of the slot's buffers in a run of the tree on the box. -/
-def htrace (rn ro slot : Nat) : Tree → HG → HD → Box → List HEv
+/-- The events of the slot's buffers in a run of the tree on the box.
+`pe g b id fr` are the events of the slot's producer when a `Stage` has it fill the block `id` for the box `b`, with `fr` a free address for its scratch. -/
+def htrace (rn ro slot : Nat) (pe : HG → Box → Addr → Addr → List HEv) : Tree → HG → HD → Box → List HEv
   | .leaf vdim, g, dv, b =>
     if g.ready then (points (readBox rn ro (full g vdim) g.a b)).map fun o => .read dv.loc dv.tag (dv.idx dv.q (vecOf o))
     else [.fault]
@@ -103,10 +104,10 @@ def htrace (rn ro slot : Nat) : Tree → HG → HD → Box → List HEv
     match b[d]?, g.a[d]? with
     | some (lo, n), some x =>
       (tiles ts lo n).flatMap fun tl =>
-        htrace rn ro slot body { g with a := g.a.set d (atile ts mode x tl) }
+        htrace rn ro slot pe body { g with a := g.a.set d (atile ts mode x tl) }
           { dv with q := fun e => if e = d then dv.q d + (tl.1 - lo) / ts * (ts / g.unit d) else dv.q e } (b.set d tl)
     | _, _ => []
-  | .reduce _ _ body, g, dv, b => htrace rn ro slot body g dv b
+  | .reduce _ _ body, g, dv, b => htrace rn ro slot pe body g dv b
   | .pack d w s dep body, g0, dv, b =>
     let g := ownPack s g0
     if s = slot then
@@ -116,35 +117,38 @@ def htrace (rn ro slot : Nat) : Tree → HG → HD → Box → List HEv
         let reads := (points (fillBox rn d dep' b)).map fun o => HEv.read dv.loc dv.tag (dv.idx dv.q (vecOf o))
         match g.store with
         | some (sid, _) =>
-          reads ++ ([.fill sid shape b] ++ htrace rn ro slot body (packG d w g) (packD rn d w dep' sid b) b)
+          reads ++ ([.fill sid shape b] ++ htrace rn ro slot pe body (packG d w g) (packD rn d w dep' sid b) b)
         | none =>
           [.alloc (g.depth + 1) (prod shape)] ++ (reads ++ ([.fill (g.depth + 1) shape b] ++
-            (htrace rn ro slot body { packG d w g with depth := g.depth + 1 } (packD rn d w dep' (g.depth + 1) b) b ++
+            (htrace rn ro slot pe body { packG d w g with depth := g.depth + 1 } (packD rn d w dep' (g.depth + 1) b) b ++
               [.free (g.depth + 1)])))
       else [.fault]
-    else htrace rn ro slot body g dv b
+    else htrace rn ro slot pe body g dv b
   | .stage s body, g0, dv, b =>
     let g := ownStage s g0
     if s = slot ∧ g.ready = false then
       match g.store with
-      | some (sid, _) => [.fill sid (stageShape g b) b] ++ htrace rn ro slot body (stageG g) (stageD g sid b) b
+      | some (sid, _) =>
+        [.fill sid (stageShape g b) b] ++
+          (pe g b sid (g.depth + 1) ++ htrace rn ro slot pe body (stageG g) (stageD g sid b) b)
       | none =>
         [.alloc (g.depth + 1) (prod (stageShape g b)), .fill (g.depth + 1) (stageShape g b) b] ++
-          (htrace rn ro slot body { stageG g with depth := g.depth + 1 } (stageD g (g.depth + 1) b) b ++
+          ((pe g b (g.depth + 1) (g.depth + 2) ++
+              htrace rn ro slot pe body { stageG g with depth := g.depth + 1 } (stageD g (g.depth + 1) b) b) ++
             [.free (g.depth + 1)])
-    else htrace rn ro slot body g dv b
+    else htrace rn ro slot pe body g dv b
   | .alloc s body, g, dv, b =>
     if s = slot ∧ allocSize rn slot g body ≠ 0 then
       [.alloc (g.depth + 1) (allocSize rn slot g body)] ++
-        (htrace rn ro slot body
+        (htrace rn ro slot pe body
             { g with store := some (g.depth + 1, allocSize rn slot g body), depth := g.depth + 1 } dv b ++
           [.free (g.depth + 1)])
-    else htrace rn ro slot body g dv b
+    else htrace rn ro slot pe body g dv b
   | .switch d c small big, g, dv, b =>
     match b[d]?, g.a[d]? with
     | some (_, n), some x =>
-      if n < c then htrace rn ro slot small { g with a := g.a.set d (asmall c x) } dv b
-      else htrace rn ro slot big g dv b
+      if n < c then htrace rn ro slot pe small { g with a := g.a.set d (asmall c x) } dv b
+      else htrace rn ro slot pe big g dv b
     | _, _ => []
 
 /-- The checks that make a run safe on the heap, on the static part of the state alone. -/

@@ -525,8 +525,15 @@ Def::Cmp Def::cmp(const Def* a, const Def* b) {
 
     if (a->is_mutable()) return Cmp::U; // two distinct mutables of the same shape are incomparable
 
-    // A Rewriter compares Vars of binders it is still filling, so nesting is read off creation order, not free_vars.
-    if (auto va = a->isa<Var>()) return va->binder()->gid() > b->as<Var>()->binder()->gid() ? Cmp::L : Cmp::G;
+    // Assumes a binder nested in another is created after it, since a Rewriter compares Vars of binders it still fills.
+    if (auto va = a->isa<Var>()) {
+        auto ma = va->binder(), mb = b->as<Var>()->binder();
+#ifdef MIM_ENABLE_CHECKS
+        assert(!(ma->is_set() && ma->gid() < mb->gid() && ma->free_vars().contains(b->as<Var>())));
+        assert(!(mb->is_set() && mb->gid() < ma->gid() && mb->free_vars().contains(va)));
+#endif
+        return ma->gid() > mb->gid() ? Cmp::L : Cmp::G;
+    }
 
     // heuristic: iterate backwards as index (often a Lit) comes last and will faster find a solution
     for (size_t i = a->num_ops(); i-- != 0;)

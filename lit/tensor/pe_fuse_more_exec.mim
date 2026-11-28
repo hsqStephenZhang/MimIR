@@ -11,12 +11,12 @@
 // Producers beyond a plain map-reduce: one that permutes its output loops, one with an epilogue, and a constant pad.
 // By default, `tensor.fuse_policy` stages none of them in a contraction, only the pad in the elementwise map.
 // POLICY-NOT: fuse the map-reduce
-// POLICY:     fuse the pad of (37, 20) into its consumer
+// POLICY:     fuse the tensor.pad of (40, 24) into its consumer
 // POLICY-NOT: fuse the
 // CHECK-DAG: fuse the map-reduce over (40, 36, 24) into its consumer
 // CHECK-DAG: fuse the map-reduce over (40, 36, 24) into its consumer
-// CHECK-DAG: fuse the pad of (37, 20) into its consumer
-// CHECK-DAG: fuse the pad of (37, 20) into its consumer
+// CHECK-DAG: fuse the tensor.pad of (40, 24) into its consumer
+// CHECK-DAG: fuse the tensor.pad of (40, 24) into its consumer
 plugin tensor;
 plugin core;
 plugin math;

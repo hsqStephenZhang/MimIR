@@ -4,6 +4,9 @@
 // RUN: %mim -p opt -X tensor:pe-drain=1 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim
 // RUN: clang++ -O2 -fsanitize=address %S/pe_drain_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
 // RUN: %t1.exec
+// RUN: %mim -p opt -X tensor:pe-drain=1 -X tensor:cpu-mc=8 -X tensor:cpu-nc=16 -X tensor:cpu-order=1 %s -p ll -X ll:asan=1 -X ll:o=%t3.ll -o %t3.mim
+// RUN: clang++ -O2 -fsanitize=address %S/pe_drain_aux.cpp %t3.ll -o %t3.exec -Wno-override-module
+// RUN: %t3.exec
 // RUN: %mim -p opt -X tensor:pe-fuse=0 %s -p ll -X ll:asan=1 -X ll:o=%t2.ll -o %t2.mim
 // RUN: clang++ -O2 -fsanitize=address %S/pe_drain_aux.cpp %t2.ll -o %t2.exec -Wno-override-module
 // RUN: %t2.exec
@@ -14,6 +17,9 @@
 // CHECK-DAG: drain the tiles of the map-reduce over (40, 36, 24) into the one over (40, 7, 36)
 // CHECK-DAG: drain the tiles of the map-reduce over (40, 24, 5) into the one over (40, 24)
 // CHECK-DAG: drain the tiles of the map-reduce over ({{.*}}, 24) into the one over ({{.*_[0-9]+}})
+// CHECK-DAG: drain the tiles of the map-reduce over (40, 36, 24) into the one over (19, 36)
+// CHECK-DAG: drain the tiles of the map-reduce over (40, 36, 24) into the one over (13, 11)
+// CHECK-DAG: drain the tiles of the map-reduce over (40, 36, 24) into the one over (40, 16)
 // CHECK-DAG: drain the tiles of the map-reduce over (40, 24, 5) into the one over (40, 24)
 plugin tensor;
 plugin core;
@@ -63,3 +69,14 @@ extern fun dyn_stats {m n: Nat} (a: tensor.Tensor 2 (m, 24) F32, b: tensor.Tenso
     let p    = tensor.product_2d R (a, b);
     let rows = tensor.map_reduce (m, (m, n)) (add, 0:F32) (tensor.proj_map 0) (tensor.proj_map (0, 1)) p;
     return (rows, tensor.unary relu p);
+
+// Strided and shifted slices of a product: each runs over the rows and columns that land in a tile.
+extern fun mm_slices (a: tensor.Tensor 2 (40, 24) F32, b: tensor.Tensor 2 (24, 36) F32): [tensor.Tensor 2 (19, 36) F32, tensor.Tensor 2 (13, 11) F32] =
+    let p = tensor.product_2d R (a, b);
+    return (tensor.slice (40, 36) ((1, 0), (2, 1), (19, 36)) p, tensor.slice (40, 36) ((2, 3), (3, 3), (13, 11)) p);
+
+// A slice that starts at the corner but ends early is not drained; a sum over an offset slice skips the tiles it does not reach.
+extern fun mm_parts (a: tensor.Tensor 2 (40, 24) F32, b: tensor.Tensor 2 (24, 36) F32): [tensor.Tensor 2 (20, 16) F32, tensor.Tensor 1 40 F32] =
+    let p = tensor.product_2d R (a, b);
+    let s = tensor.slice (40, 36) ((0, 20), (1, 1), (40, 16)) p;
+    return (tensor.slice (40, 36) ((0, 0), (1, 1), (20, 16)) p, tensor.map_reduce (40, (40, 16)) (add, 0:F32) (tensor.proj_map 0) (tensor.proj_map (0, 1)) s);
