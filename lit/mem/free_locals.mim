@@ -103,6 +103,34 @@ extern fun join (m: mem.M 0): [mem.M 0, I32] =
         return (m, v);
     k (m, p);
 
+// A function that hands its parameter on keeps it.
+// CHECK-LABEL: extern fun kept
+// CHECK-NOT: mem.free
+// CHECK: keep (
+con keep (m: mem.M 0, z: P, back: Cn [mem.M 0, P]) = back (m, z);
+
+extern con kept (m: mem.M 0, return: Cn [mem.M 0, P]) =
+    let (m, p) = mem.alloc (I32, 0) m;
+    con after (m: mem.M 0, q: P) = return (m, q);
+    keep (m, p, after);
+
+// A function that returns and only writes through its parameter borrows the pointer: its caller frees it once the function is back.
+// CHECK-LABEL: extern fun lend
+// CHECK: let [[L:[a-z_0-9]+]] = mem.alloc (I32, 0)
+// CHECK: mem.load
+// CHECK-NEXT: mem.free @ (I32, 0) ({{.*}}, [[L]]#tt)
+// CHECK: fill (
+con fill (m: mem.M 0, z: P, back: Cn [mem.M 0]) =
+    let m = mem.store (m, z, 99I32);
+    back m;
+
+extern con lend (m: mem.M 0, return: Cn [mem.M 0, I32]) =
+    let (m, p) = mem.alloc (I32, 0) m;
+    con after (m: mem.M 0) =
+        let (m, v) = mem.load (m, p);
+        return (m, v);
+    fill (m, p, after);
+
 // Read in a loop, the pointer stays alive across the iterations and dies on the edge out of it.
 // The next loop does not read it.
 // CHECK-LABEL: extern con loops

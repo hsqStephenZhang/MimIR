@@ -6,12 +6,8 @@
 // RUN: %t1.exec
 
 // A producer is staged per band only where the bands recompute little of it, and else once outside them.
-// A broadcast row is read whole by every band.
-// CHECK:      tile the map-reduce over (200, 512) with tensor.run_levels
-// CHECK-NEXT: schedule tree:
-// CHECK-NEXT: Alloc 1
-// CHECK-NEXT:   Stage 1
-// CHECK-NEXT:     Split 0, {{[0-9]+}}, Peel
+// A broadcast row is computed once before the map that reads it, which then needs no tree.
+// CHECK-NOT:  tile the map-reduce over (200, 512)
 // A window over row sums overlaps the next band by two rows, which is cheap for wide bands.
 // CHECK:      tile the map-reduce over (510, 3) with tensor.run_levels
 // CHECK-NEXT: schedule tree:

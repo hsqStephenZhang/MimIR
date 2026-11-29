@@ -245,7 +245,8 @@ void AST::bootstrap_py(Sym plugin, std::ostream& h) {
     }
 
     for (const auto& [key, annex] : infos) {
-        if (annex.sym.plugin != plugin || annex.names.empty()) continue;
+        if (annex.sym.plugin != plugin || std::ranges::none_of(annex.names, [](Sym name) { return bool(name); }))
+            continue;
         auto type = std::format("{}_{}", annex.sym.tag, kind(annex));
         std::println(h, "class _{}_{}(IntEnum):", plugin, type);
         ++tab;

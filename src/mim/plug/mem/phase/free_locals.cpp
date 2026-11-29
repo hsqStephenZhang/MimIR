@@ -47,6 +47,8 @@ const DefSet& FreeLocals::mentions(const Nest::Node* node) {
         if (auto i = escape_.chains().find(lam); i != escape_.chains().end())
             for (auto [alloc, _] : i->second.last)
                 res.emplace(alloc);
+    if (auto lam = node->mut() ? node->mut()->isa_mut<Lam>() : nullptr)
+        if (auto held = escape_.held(lam)) res.insert(held->begin(), held->end());
     for (auto child : node->children().nodes()) {
         const auto& sub = mentions(child);
         res.insert(sub.begin(), sub.end());

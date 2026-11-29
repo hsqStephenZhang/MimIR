@@ -1,0 +1,7 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -V -p opt -p gpu %S/../tensor/pe_fuse_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_fuse_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// A map-reduce inside the bands of a host loop reads their offsets, which no kernel can capture: it stays on the host.
+// CHECK: depends on values of the host that a GPU kernel cannot capture

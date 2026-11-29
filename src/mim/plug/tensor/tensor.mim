@@ -1041,7 +1041,7 @@ lam unroll_budget (t: Tileable, budget: Nat): Nat =
 ///
 /// Vectorize the parallel dim `d` only when `cond` holds; otherwise the sentinel "no vector dim".
 lam vectorize_if (t: Tileable, cond: Bool, d: Nat): Tileable =
-    vectorize (t, (t#Ro + t#Rr, d)#cond);
+    vectorize (t, (t#Ro + t#Rr, d)#(cond));
 ///
 /// #### conv_schedule
 ///
@@ -1093,19 +1093,19 @@ lam conv_schedule (stride dilation: «2; Nat») (t: Tileable): Tileable =
     // pointwise layers); 4-row blocks and strided rows still lose to the `co` block.
     let pw_rows = core.bit2.and 2 (core.bit2.and 2 (short, bs == 2),
                                     core.bit2.and 2 (stride#0_2 == 1, stride#1_2 == 1));
-    let cob   = core.bit2.or 2 (core.bit2.and 2 (pw, (tt, ff)#pw_rows), core.bit2.and 2 (short, bs == 1));
+    let cob   = core.bit2.or 2 (core.bit2.and 2 (pw, (tt, ff)#(pw_rows)), core.bit2.and 2 (short, bs == 1));
     // One accumulator register per jammed cell, so a block wider than the target's lanes spills;
     // every jammed cell also replays the window, so the block shares the 32-tap register budget.
     let vw    = vec_width 8;
     lam cb_ok (b: Nat): Bool = core.bit2.and 2 (core.bit2.and 2 (fits (co, b), b <= vw), b * win <= 32);
-    let cb    = if_static (co, (1, (((1, 2)#(cb_ok 2), 4)#(cb_ok 4), 8)#(cb_ok 8))#cob, 1);
+    let cb    = if_static (co, (1, (((1, 2)#(cb_ok 2), 4)#(cb_ok 4), 8)#(cb_ok 8))#(cob), 1);
     let cblk  = cb != 1;
     lam ct_ok (b: Nat): Bool = core.bit2.and 2 (fits (ci, b), cb * b * win <= 32);
-    let cts   = if_static (ci, (1, (((1, 2)#(ct_ok 2), 4)#(ct_ok 4), 8)#(ct_ok 8))#cob, 1);
-    let block = core.bit2.and 2 ((tt, ff)#cblk, core.bit2.and 2 (short, bs != 1));
+    let cts   = if_static (ci, (1, (((1, 2)#(ct_ok 2), 4)#(ct_ok 4), 8)#(ct_ok 8))#(cob), 1);
+    let block = core.bit2.and 2 ((tt, ff)#(cblk), core.bit2.and 2 (short, bs != 1));
     let t_ci  = strip_mine_red (t, 4, cts);
     let t_co  = strip_mine_par (t_ci, 1, cb);
-    let t_oh  = strip_mine_par (t_co, 3, (1, bs)#block);
+    let t_oh  = strip_mine_par (t_co, 3, (1, bs)#(block));
     // Spelled from t_oh's positional fields so the pack's length is definitionally the
     // «t#Ro + t#Rr» the dependent `interchange` domain expects.
     let r_n   = t_oh#1_8 + t_oh#2_8;
@@ -1115,7 +1115,7 @@ lam conv_schedule (stride dilation: «2; Nat») (t: Tileable): Tileable =
                          core.select (core.bit2.and 2 (cblk, jj == 2), 3,
                          core.select (core.bit2.and 2 (cblk, jj == 3), 4,
                          core.select (core.bit2.and 2 (cblk, jj == 4), 2, jj)))›;
-    let vd    = core.select (core.bit2.or 2 (cblk, block), 4, (r_n, 5)#vec);
+    let vd    = core.select (core.bit2.or 2 (cblk, block), 4, (r_n, 5)#(vec));
     // The window grows only when the `ci` split is REAL; keying it off the pointwise flag would
     // over-unroll a big window past the tap budget (a 7x7 stem goes 7 -> 49 taps, and 2x slower).
     let un    = core.select (core.bit2.or 2 (cts != 1, 3 <= u), u + 1, u);
@@ -1462,7 +1462,7 @@ priv anx lam conv_impl (R: Ring) {n cin cout h w kh kw: Nat}
             (reshape (cout, cin, kh, kw) (cout, cin * taps) weight, padded);
     let flat_c = materialize flat;
     let small  = ow < 32;
-    let out    = (canonical, reshape (n, cout, oh * ow) s_out flat_c)#small;
+    let out    = (canonical, reshape (n, cout, oh * ow) s_out flat_c)#(small);
     // A direct convolution keeps the window loops; `co` next to `ow` lets a register tile take the outer product of a weight column and an input row.
     let direct = mr_tileable @2 @(4, 3)
             ((n, cout, oh, ow), (0, 2, 1, 3), (n, oh, cout, ow, cin, kh, kw))
@@ -1472,7 +1472,7 @@ priv anx lam conv_impl (R: Ring) {n cin cout h w kh kw: Nat}
             (aff_projn @(7, 4) (2, 4, 5, 6), conv2d_in_aff (stride, dilation, 1))
             (weight, padded);
     let (_, _, _, _, _, _, _, _, _, _, _, how) = cpu_knobs ();
-    ((go (), out)#((pe_cpu_candidate canonical, pe_cpu_candidate flat_c)#small), materialize direct)#(how == 1);
+    ((go (), out)#((pe_cpu_candidate canonical, pe_cpu_candidate flat_c)#(small)), materialize direct)#(how == 1);
 ///
 /// ### conv_grouped_in_aff
 ///
@@ -1630,7 +1630,7 @@ priv anx lam dot_product_impl
       let canonical = materialize t;
       let use_pe    = pe_cpu_candidate canonical;
       // A choice of tensors rather than of thunks, so a runtime-shaped one still bufferizes.
-      ((go_n, go_kvec)#kvec (), canonical)#use_pe;
+      ((go_n, go_kvec)#(kvec) (), canonical)#(use_pe);
 ///
 /// ### bmm_impl
 ///
@@ -1813,6 +1813,11 @@ lam levels_steps {X: *} (n: Nat) (m: mem.M 0, x: X)
 lam levels_seq {k: Nat} {A: *} (fs: «k; A → A», a0: A): A =
     vec.fold.r @(A, A → A) @k (λ (f: A → A, a: A): A = f a) (fs, a0);
 
+/// `arms#slot ()`, with every arm at its literal index: a view's type depends on its slot, so no arm may index the views by a variable.
+lam levels_slot {n: Nat} {R: *} (slot: Idx n, arms: «n; [] → R», none: [] → R): R =
+    (vec.fold.r @([] → R, [Idx n, [] → R]) @n
+        (λ (p: [Idx n, [] → R], acc: [] → R): [] → R = (acc, p#1₂)#(core.icmp.e (p#0₂, slot))) (‹i: n; (i, arms#i)›, none)) ();
+
 fun levels_take_mem {T: *} (m: mem.M 0, _: T, x: T)@tt: [mem.M 0, T] = return (m, x);
 
 /// A binary operation as the combiner of two partial results.
@@ -1827,7 +1832,7 @@ lam aff_rel {n s: Nat} (e: AffE (n, s), vals: «s; Nat», x: «n; affine.Index»
         | Add p  =>
             let (a, u) = aff_rel (p#0₂, vals, x);
             let (b, v) = aff_rel (p#1₂, vals, x);
-            (((ff, affine.lit 0), (tt, v))#b, ((tt, u), (tt, affine.op.add (u, v)))#b)#a
+            (((ff, affine.lit 0), (tt, v))#(b), ((tt, u), (tt, affine.op.add (u, v)))#(b))#(a)
         | Mul p  => let (a, u) = aff_rel (p#0₂, vals, x); (a, affine.semiop.mul (u, aff_k (p#1₂, vals)))
         | Sym _  => (ff, affine.lit 0)
         | Lit _  => (ff, affine.lit 0)
@@ -2120,9 +2125,9 @@ lam concat_fill {T: *, nis r: Nat} (ax: Idx r) (slabs: «nis; Slab (r, T)»): Pr
         (m, b);
     (Prod (r, T))#Fill make;
 
-/// `tensor.concat` as a producer.
+/// `tensor.concat` as a producer; a consumer copies the fill of every input into each of its bands, so only a few inputs are worth it.
 anx lam concat_tile {T: *, nis r: Nat} (ax: Idx r) {Sis: «i: nis; «r; Nat»»} (is: «i: nis; buffer.Buf (r, Sis#i, T)»): Tile (r, T) =
-    (tt, concat_fill @(T, nis, r) ax ‹i: nis; (Sis#i, is#i) inj Slab (r, T)›, ff, 0);
+    (nis < 9, concat_fill @(T, nis, r) ax ‹i: nis; (Sis#i, is#i) inj Slab (r, T)›, ff, 0);
 
 /// A slot as the loops below a node see it; the rank is a field so that slots of different ranks share one type.
 /// `flat` marks the buffer itself read through an affine `aff` at `q`, which a leaf reads from a buffer shifted to its tile.
@@ -2168,7 +2173,7 @@ lam levels_pack_one {T: *, Rn: Nat} (r: Nat) (s: «r; Nat»)
     let tail  = core.nat.rem (n, w);
     let n_cap = cap#(core.idx 0 Rn d);
     // A run-time extent gets a spare panel, since an empty edge tile still reads the panel after the last whole one.
-    let count = core.nat.add (core.nat.add (core.nat.div (n_cap, w), (0, 1)#(core.ncmp.ne (core.nat.rem (n_cap, w), 0))), (0, 1)#dyn);
+    let count = core.nat.add (core.nat.add (core.nat.div (n_cap, w), (0, 1)#(core.ncmp.ne (core.nat.rem (n_cap, w), 0))), (0, 1)#(dyn));
     // The panel is sized by the static `cap`, so a run-time tail extent never reaches a buffer type.
     let sp    = ‹e: Rp; let k = core.idx2nat e;
         (w, ((1, cap#(core.idx 0 Rn k))#(dep#(core.idx 0 Rn k)), count)#(k == d))#(k < Rn)›;
@@ -2188,8 +2193,8 @@ lam levels_pack_one {T: *, Rn: Nat} (r: Nat) (s: «r; Nat»)
                 ‹e: Rp; (c#e, affine.op.add (c#e, affine.lit first))#(core.idx2nat e == d)›)
             (src first) (m, p, x))#0₂;
     // A run-time extent cannot select the memory to continue with; its empty fills just run no iterations.
-    let m = ((m, fill (0, full, w) m)#(core.ncmp.ne (full, 0)), fill (0, full, w) m)#dyn;
-    let m = ((m, fill (full, 1, tail) m)#(core.ncmp.ne (tail, 0)), fill (full, 1, tail) m)#dyn;
+    let m = ((m, fill (0, full, w) m)#(core.ncmp.ne (full, 0)), fill (0, full, w) m)#(dyn);
+    let m = ((m, fill (full, 1, tail) m)#(core.ncmp.ne (tail, 0)), fill (full, 1, tail) m)#(dyn);
     let to = lm (q o: «Rn; affine.Index»): «Rp; affine.Index» =
         let od = o#(core.idx 0 Rn d);
         ‹e: Rp; let k = core.idx2nat e; let j = core.idx 0 Rn k;
@@ -2391,7 +2396,7 @@ lam levels_need {N Rn: Nat} (want: Idx N, box: «Rn; Nat» → Nat, fills: Bool)
                 (λ (e: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat e == n#d, acc, core.select (n#dep#e, levels_mul (acc, caps#e), acc)))
                 (‹e: Rn; e›, levels_mul (w, count));
             own (n#slot, go (caps, n#body), panel)
-        | Stage n  => (go (caps, n#body), own (n#slot, go (caps, n#body), box caps))#fills
+        | Stage n  => (go (caps, n#body), own (n#slot, go (caps, n#body), box caps))#(fills)
         | Alloc n  => own (n#slot, go (caps, n#body), 0)
         | Switch n => max (go (at (n#d, min (cap (n#d), core.nat.sub (n#c, 1))), n#small), go (caps, n#big));
 
@@ -2444,8 +2449,8 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
         let corner = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
         let ins_m = ‹i: N; lm (o: IxN): «Ris_c#i; affine.Index» =
             let v = vs#i;
-            ((v#at) (v#q, o), ‹j: v#r; let (h, t) = aff_rel ((v#aff)#rows#j, (v#aff)#vals, o); (affine.lit 0, t)#h›)#(v#flat)›;
-        let ready = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool = core.bit2.and 2 (acc, levels_ready ((vs#i)#prod))) (‹i: N; i›, tt);
+            ((v#at) (v#q, o), ‹j: v#r; let (h, t) = aff_rel ((v#aff)#rows#j, (v#aff)#vals, o); (affine.lit 0, t)#(h)›)#(v#flat)›;
+        let ready = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.bit2.and 2 (acc, b)) (‹i: N; levels_ready ((vs#i)#prod)›, tt);
         let datas = ‹i: N; let v = vs#i;
             (v#data, buffer.shift (v#r, v#s, Ts#i) (v#data, ‹j: v#r; core.idx 0 ((v#s)#j) ((aff_span ((v#aff)#rows#j, (v#aff)#vals, corner, ‹Rn; 1›))#1₃)›))#(v#flat)›;
         let ins_b = refly.check (ready, datas, "SchedTree: a Leaf reads a producer slot that no Stage above it computes");
@@ -2459,13 +2464,13 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                       : [mem.M 0, buffer.Buf (Ro, S, To)] =
             btensor.map_reduce_post @(N, 0) @(To, To, Ro, Rn, btensor.SchedT) (S, sz, btensor.mk_sched (core.select (core.select (vec, Ro < vdim + 1, tt), Rn, vdim), 0))
                 @(Ts, Ris_c, Sis_c, (), (), ()) @[«Ro; Nat», IxN → «Ro; affine.Index», buffer.Buf (Ro, S, To), Bool, To]
-                (f, (S, at, c, fresh, init), (btensor.id @To, post)#whole) at (ins_m, ()) (m, c, ins_b, ());
+                (f, (S, at, c, fresh, init), (btensor.id @To, post)#(whole)) at (ins_m, ()) (m, c, ins_b, ());
         let cells = lm (o: «Ro; affine.Index»): «Ro; affine.Index» = out ‹d: Rn; (affine.lit 0, o#(core.idx 0 Ro (core.idx2nat d)))#(core.idx2nat d < Ro)›;
         // An edge tile computes in a scratch tile whose valid part is copied in and out; whole tiles come from `Peel` without one.
         // It runs up to `cap` only when panels or staged boxes sized by `cap` hold every slot, since a slot's own buffer ends at the extent.
         // Otherwise it runs over its valid part, unvectorized since that extent is a run-time value.
         let edge_tile = λ (_: []): [mem.M 0, D] =
-            let own     = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool = core.select ((vs#i)#own, tt, acc)) (‹i: N; i›, ff);
+            let own     = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc)) (‹i: N; (vs#i)#own›, ff);
             let full_sz = ‹d: Rn; core.select (core.select (core.idx2nat d < Ro, core.select (own, ff, tt), ff), cap#d, size#d)›;
             // The scratch tile is indexed by the output loops, which `map_out` may permute in the output.
             let Sc      = ‹d: Ro; cap#(core.idx 0 Rn (core.idx2nat d))›;
@@ -2513,7 +2518,7 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             let (m, dst) = btensor.map_reduce_post @(1, 0) @(To, To, Ro, Rq, btensor.SchedT)
                 (So, ‹d: Rq; (used, size#(core.idx 0 Rn (core.idx2nat d)))#(core.idx2nat d < Ro)›, btensor.mk_sched (Rq, 0))
                 @(To, Rq, Sp, (), (), ()) @[«Ro; Nat», IxQ → «Ro; affine.Index», D, Bool, To]
-                (merge, (So, cell, dst, fresh, init), (btensor.id @To, post)#whole) cell (read, ()) (m, dst, p, ());
+                (merge, (So, cell, dst, fresh, init), (btensor.id @To, post)#(whole)) cell (read, ()) (m, dst, p, ());
             (buffer.free (Rq, Sp, To) (m, p), dst);
         let red_v = refly.check (core.select (1 < lanes_v, 0 < lanes, tt), 1 < lanes_v, "SchedTree: a Reduce needs a combiner with a merge");
         let edge  = core.select (blk vdim, tt, blk (vdim + 1));
@@ -2521,14 +2526,14 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.idx2nat d < Ro, core.select (cap#d < levels_unbounded, acc, ff), acc)) (‹d: Rn; d›, tt);
         let edge  = refly.check (core.select (edge, held, tt), edge, "SchedTree: a Leaf computes an edge tile of a run-time extent that no Split bounds");
         // Without a slot's own buffer, an edge tile reads up to `cap` of its run-time output loops, which stays in the panel it starts in if that is as wide.
-        let owned = vec.fold.r @(Bool, Idx N) @N (λ (i: Idx N, acc: Bool): Bool = core.select ((vs#i)#own, tt, acc)) (‹i: N; i›, ff);
-        let wide  = vec.fold.r @(Bool, Idx N) @N
-            (λ (i: Idx N, acc: Bool): Bool = vec.fold.r @(Bool, Idx Rn) @Rn
+        let owned = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc)) (‹i: N; (vs#i)#own›, ff);
+        let wide  = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.bit2.and 2 (acc, b))
+            (‹i: N; vec.fold.r @(Bool, Idx Rn) @Rn
                 (λ (d: Idx Rn, acc: Bool): Bool =
                     core.select (core.select (core.idx2nat d < Ro, core.select (dyn_ax#d, ((vs#i)#reads)#d, ff), ff),
-                                 core.select (((vs#i)#unit)#d < cap#d, ff, acc), acc)) (‹d: Rn; d›, acc)) (‹i: N; i›, tt);
+                                 core.select (((vs#i)#unit)#d < cap#d, ff, acc), acc)) (‹d: Rn; d›, tt)›, tt);
         let edge  = refly.check (core.select (edge, core.select (owned, tt, wide), tt), edge, "SchedTree: a Leaf computes an edge tile wider than a panel of a slot it reads along a run-time loop");
-        let plain = (λ (_: []): [mem.M 0, D] = kernel (tt, So, dst, out, size, m), edge_tile)#edge;
+        let plain = (λ (_: []): [mem.M 0, D] = kernel (tt, So, dst, out, size, m), edge_tile)#(edge);
         let (m, dst) = ((plain, rfactor)#(core.select (red_v, core.select (blk vdim, ff, tt), ff))) ();
         // The leaf that ends the reduction of its cells maps them by `epi` while they are still in cache.
         // Then `drain` reads them.
@@ -2539,11 +2544,11 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
         fun finished (m: mem.M 0, dst: D)@tt: [mem.M 0, D] =
             con skip (m: mem.M 0)@tt = return (m, dst);
             con map (m: mem.M 0)@tt =
-                let (m, dst) = ((λ (_: []): [mem.M 0, D] = (m, dst), λ (_: []): [mem.M 0, D] = epi (m, dst, cells, ext))#mapped) ();
+                let (m, dst) = ((λ (_: []): [mem.M 0, D] = (m, dst), λ (_: []): [mem.M 0, D] = epi (m, dst, cells, ext))#(mapped)) ();
                 let m        = ((λ (_: []): mem.M 0 = m, λ (_: []): mem.M 0 = drain (m, dst, ‹d: Ro; corner#(core.idx 0 Rn (core.idx2nat d))›, ext,
-                                                                                ‹d: Ro; cap#(core.idx 0 Rn (core.idx2nat d))›, ‹d: Ro; dyn_ax#(core.idx 0 Rn (core.idx2nat d))›))#drains) ();
+                                                                                ‹d: Ro; cap#(core.idx 0 Rn (core.idx2nat d))›, ‹d: Ro; dyn_ax#(core.idx 0 Rn (core.idx2nat d))›))#(drains)) ();
                 return (m, dst);
-            (skip, map)#last m;
+            (skip, map)#(last) m;
         ((λ (_: []): [mem.M 0, D] = (m, dst), λ (_: []): [mem.M 0, D] = cps.cps2ds finished (m, dst))#(core.select (mapped, tt, drains))) ();
 
     // `rt_tail` lets a static axis count its tiles at run time; `peel` guards a run-time axis' tail by a branch.
@@ -2593,9 +2598,9 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                         tile (k, t, core.select (left < ts, left, ts), bound, tt) (m, x))
                     (λ (s: [mem.M 0, X]): [mem.M 0, X] = s);
             // A run-time extent counts its tiles unless peeled; a static one only for a `Loop` with whole tiles and a tail.
-            let count = (core.bit2.and 2 (rt_tail, core.bit2.and 2 (core.ncmp.ne (full, 0), core.ncmp.ne (tail, 0))), (tt, ff)#peel)#(a#dyn);
+            let count = (core.bit2.and 2 (rt_tail, core.bit2.and 2 (core.ncmp.ne (full, 0), core.ncmp.ne (tail, 0))), (tt, ff)#(peel))#(a#dyn);
             let (m, (dst, _)) = (((λ (k: Body): [mem.M 0, X] = wholes (k, tail_static k),
-                                   λ (k: Body): [mem.M 0, X] = wholes (k, tail_branch k))#(a#dyn), counted)#count) k;
+                                   λ (k: Body): [mem.M 0, X] = wholes (k, tail_branch k))#(a#dyn), counted)#(count)) k;
             (m, dst);
 
     let exec_split = λ (d ts: Nat, mode: SplitMode, k: Body): Body =
@@ -2622,77 +2627,80 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
 
     let exec_pack = λ (d w: Nat, slot: Idx N, dep: «Rn; Bool», k: Body): Body =
         λ (st: State): [mem.M 0, D] =
-            let (axes, vs, m, _) = st;
-            let (_, size, cap, dyn_ax) = cols axes;
-            let w    = refly.check (core.bit2.and 2 (d < Rn, 0 < w), w, "SchedTree: a Pack needs an axis below Rn and a positive width");
-            let v    = vs#slot;
-            let same = vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool = core.select (core.icmp.e (dep#e, (v#reads)#e), acc, ff)) (‹e: Rn; e›, tt);
-            let dep  = refly.check (same, dep, "SchedTree: a Pack's dep must be the loops its slot reads");
-            let dep  = refly.check ((v#reads)#(core.idx 0 Rn d), dep, "SchedTree: a Pack needs a loop its slot reads");
-            let data = refly.check (levels_ready (v#prod), v#data, "SchedTree: a Pack reads a producer slot that no Stage above it computes");
-            let held = vec.fold.r @(Bool, Idx Rn) @Rn
-                (λ (e: Idx Rn, acc: Bool): Bool = core.select (core.select (dep#e, tt, core.idx2nat e == d), core.select (cap#e < levels_unbounded, acc, ff), acc)) (‹e: Rn; e›, tt);
-            let cap  = refly.check (held, cap, "SchedTree: a Pack sizes its panel by a run-time extent that no Split bounds");
-            let (m, sp, p, to) = levels_pack_one @(Ts#slot, Rn) (v#r) (v#s) (v#at) data (d, w, dep, v#q, size, cap, dyn_ax#(core.idx 0 Rn d), v#sn, v#store, m);
-            let unit = ‹e: Rn; (1, w)#(core.idx2nat e == d)›;
-            let none = aff_map @(Rn, Rp, 0) ((), ‹Rp; aff_lit @(Rn, 0) 0›);
-            let v2   = (Rp, sp, unit, zero, to, p, none, (Prod (Rp, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
-            let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
-            ((buffer.free (Rp, sp, Ts#slot) (m, p), m)#(0 < v#sn), dst);
+            levels_slot @N @[mem.M 0, D] (slot, ‹slot: N; λ (_: []): [mem.M 0, D] =
+                let (axes, vs, m, _) = st;
+                let (_, size, cap, dyn_ax) = cols axes;
+                let w    = refly.check (core.bit2.and 2 (d < Rn, 0 < w), w, "SchedTree: a Pack needs an axis below Rn and a positive width");
+                let v    = vs#slot;
+                let same = vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool = core.select (core.icmp.e (dep#e, (v#reads)#e), acc, ff)) (‹e: Rn; e›, tt);
+                let dep  = refly.check (same, dep, "SchedTree: a Pack's dep must be the loops its slot reads");
+                let dep  = refly.check ((v#reads)#(core.idx 0 Rn d), dep, "SchedTree: a Pack needs a loop its slot reads");
+                let data = refly.check (levels_ready (v#prod), v#data, "SchedTree: a Pack reads a producer slot that no Stage above it computes");
+                let held = vec.fold.r @(Bool, Idx Rn) @Rn
+                    (λ (e: Idx Rn, acc: Bool): Bool = core.select (core.select (dep#e, tt, core.idx2nat e == d), core.select (cap#e < levels_unbounded, acc, ff), acc)) (‹e: Rn; e›, tt);
+                let cap  = refly.check (held, cap, "SchedTree: a Pack sizes its panel by a run-time extent that no Split bounds");
+                let (m, sp, p, to) = levels_pack_one @(Ts#slot, Rn) (v#r) (v#s) (v#at) data (d, w, dep, v#q, size, cap, dyn_ax#(core.idx 0 Rn d), v#sn, v#store, m);
+                let unit = ‹e: Rn; (1, w)#(core.idx2nat e == d)›;
+                let none = aff_map @(Rn, Rp, 0) ((), ‹Rp; aff_lit @(Rn, 0) 0›);
+                let v2   = (Rp, sp, unit, zero, to, p, none, (Prod (Rp, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
+                let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
+                ((buffer.free (Rp, sp, Ts#slot) (m, p), m)#(0 < v#sn), dst)›, λ (_: []): [mem.M 0, D] = k st);
 
     let exec_stage = λ (slot: Idx N, k: Body): Body =
         λ (st: State): [mem.M 0, D] =
-            let (axes, vs, m, dst) = st;
-            let (lo, size, cap, dyn_ax) = cols axes;
-            let v = vs#slot;
-            // Both arms are built, so each takes `k` and PE unfolds the body only in the chosen one.
-            let arm = match v#prod with
-                | Plain _ => λ (k: Body): [mem.M 0, D] = k st
-                | Fill make =>
-                    λ (k: Body): [mem.M 0, D] =
-                        let at   = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
-                        let fa   = v#aff;
-                        let rows = fa#rows;
-                        let (blo, bext, bcap) = aff_box fa (at, size, cap);
-                        let linear = ‹i: v#r; (aff_span (rows#i, fa#vals, at, size))#0₃›;
-                        // A row that divides or takes a modulus spans a box whose extent depends on where the tile starts.
-                        let bdyn = ‹i: v#r; vec.fold.r @(Bool, Idx Rn) @Rn
-                            (λ (d: Idx Rn, acc: Bool): Bool = core.select (dyn_ax#d, core.select (aff_mentions (rows#i, d), tt, acc), acc)) (‹d: Rn; d›, core.select (linear#i, ff, tt))›;
-                        let stored = 0 < v#sn;
-                        let held   = vec.fold.r @(Nat, Idx (v#r)) @(v#r) (λ (i: Idx (v#r), acc: Nat): Nat = core.nat.mul (acc, bcap#i)) (‹i: v#r; i›, 1);
-                        let stored = refly.check (core.select (stored, core.select (v#sn < held, ff, tt), tt), stored, "SchedTree: a Stage needs more than its Alloc holds");
-                        let (m, t) = ((λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = buffer.alloc (v#r, bext, Ts#slot) m,
-                                       λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = (m, buffer.view (v#r, bext, Ts#slot) (v#sn, v#store)))#stored) ();
-                        let (m, t) = make (blo, bext, bcap, bdyn) (m, t);
-                        // An affine row reads the box at its linear part; any other row at its value less the box's start.
-                        let rel = lm (q o: IxN): «v#r; affine.Index» =
-                            let x = ‹e: Rn; affine.op.add (q#e, o#e)›;
-                            let y = ‹e: Rn; affine.op.add (affine.lit (at#e), x#e)›;
-                            ‹i: v#r; let (h, t) = aff_rel (rows#i, fa#vals, x);
-                                (affine.op.sub (aff_eval (rows#i, fa#vals, y), affine.lit (blo#i)), (affine.lit 0, t)#h)#(linear#i)›;
-                        let v2 = (v#r, bext, ‹Rn; 1›, zero, rel,
-                                  t, v#aff, (Prod (v#r, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
-                        let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
-                        ((buffer.free (v#r, bext, Ts#slot) (m, t), m)#stored, dst);
-            arm k;
+            levels_slot @N @[mem.M 0, D] (slot, ‹slot: N; λ (_: []): [mem.M 0, D] =
+                let (axes, vs, m, dst) = st;
+                let (lo, size, cap, dyn_ax) = cols axes;
+                let v = vs#slot;
+                // Both arms are built, so each takes `k` and PE unfolds the body only in the chosen one.
+                let arm = match v#prod with
+                    | Plain _ => λ (k: Body): [mem.M 0, D] = k st
+                    | Fill make =>
+                        λ (k: Body): [mem.M 0, D] =
+                            let at   = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
+                            let fa   = v#aff;
+                            let rows = fa#rows;
+                            let (blo, bext, bcap) = aff_box fa (at, size, cap);
+                            let linear = ‹i: v#r; (aff_span (rows#i, fa#vals, at, size))#0₃›;
+                            // A row that divides or takes a modulus spans a box whose extent depends on where the tile starts.
+                            let bdyn = ‹i: v#r; vec.fold.r @(Bool, Idx Rn) @Rn
+                                (λ (d: Idx Rn, acc: Bool): Bool = core.select (dyn_ax#d, core.select (aff_mentions (rows#i, d), tt, acc), acc)) (‹d: Rn; d›, core.select (linear#i, ff, tt))›;
+                            let stored = 0 < v#sn;
+                            let held   = vec.fold.r @(Nat, Idx (v#r)) @(v#r) (λ (i: Idx (v#r), acc: Nat): Nat = core.nat.mul (acc, bcap#i)) (‹i: v#r; i›, 1);
+                            let stored = refly.check (core.select (stored, core.select (v#sn < held, ff, tt), tt), stored, "SchedTree: a Stage needs more than its Alloc holds");
+                            let (m, t) = ((λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = buffer.alloc (v#r, bext, Ts#slot) m,
+                                           λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = (m, buffer.view (v#r, bext, Ts#slot) (v#sn, v#store)))#(stored)) ();
+                            let (m, t) = make (blo, bext, bcap, bdyn) (m, t);
+                            // An affine row reads the box at its linear part; any other row at its value less the box's start.
+                            let rel = lm (q o: IxN): «v#r; affine.Index» =
+                                let x = ‹e: Rn; affine.op.add (q#e, o#e)›;
+                                let y = ‹e: Rn; affine.op.add (affine.lit (at#e), x#e)›;
+                                ‹i: v#r; let (h, t) = aff_rel (rows#i, fa#vals, x);
+                                    (affine.op.sub (aff_eval (rows#i, fa#vals, y), affine.lit (blo#i)), (affine.lit 0, t)#(h))#(linear#i)›;
+                            let v2 = (v#r, bext, ‹Rn; 1›, zero, rel,
+                                      t, v#aff, (Prod (v#r, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
+                            let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
+                            ((buffer.free (v#r, bext, Ts#slot) (m, t), m)#(stored), dst);
+                arm k›, λ (_: []): [mem.M 0, D] = k st);
 
     let exec_alloc = λ (slot: Idx N, t: SchedTree (N, Rn), k: Body): Body =
         λ (st: State): [mem.M 0, D] =
-            let (axes, vs, m, dst) = st;
-            let (_, _, cap, dyn_ax) = cols axes;
-            let v   = vs#slot;
-            let box = λ (c: «Rn; Nat»): Nat = vec.fold.r @(Nat, Idx (v#r)) @(v#r)
-                (λ (i: Idx (v#r), acc: Nat): Nat = levels_mul (acc, core.nat.add (aff_reach ((v#aff)#rows#i, c), 1))) (‹i: v#r; i›, 1);
-            let n   = levels_need @(N, Rn) (slot, box, core.select (levels_ready (v#prod), ff, tt)) (cap, dyn_ax, t);
-            // Without a static bound, each `Pack` and `Stage` allocates its own.
-            let n   = core.select (n < levels_unbounded, n, 0);
-            let T   = Ts#slot;
-            let held = λ (k: Body): [mem.M 0, D] =
-                let (m, b) = buffer.alloc (1, n, T) m;
-                let v2 = (v#r, v#s, v#unit, v#q, v#at, v#data, v#aff, v#prod, v#reads, v#flat, n, b, v#own) inj LevelsView (Rn, T);
-                let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
-                (buffer.free (1, n, T) (m, b), dst);
-            ((held, λ (k: Body): [mem.M 0, D] = k st)#(n == 0)) k;
+            levels_slot @N @[mem.M 0, D] (slot, ‹slot: N; λ (_: []): [mem.M 0, D] =
+                let (axes, vs, m, dst) = st;
+                let (_, _, cap, dyn_ax) = cols axes;
+                let v   = vs#slot;
+                let box = λ (c: «Rn; Nat»): Nat = vec.fold.r @(Nat, Idx (v#r)) @(v#r)
+                    (λ (i: Idx (v#r), acc: Nat): Nat = levels_mul (acc, core.nat.add (aff_reach ((v#aff)#rows#i, c), 1))) (‹i: v#r; i›, 1);
+                let n   = levels_need @(N, Rn) (slot, box, core.select (levels_ready (v#prod), ff, tt)) (cap, dyn_ax, t);
+                // Without a static bound, each `Pack` and `Stage` allocates its own.
+                let n   = core.select (n < levels_unbounded, n, 0);
+                let T   = Ts#slot;
+                let held = λ (k: Body): [mem.M 0, D] =
+                    let (m, b) = buffer.alloc (1, n, T) m;
+                    let v2 = (v#r, v#s, v#unit, v#q, v#at, v#data, v#aff, v#prod, v#reads, v#flat, n, b, v#own) inj LevelsView (Rn, T);
+                    let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
+                    (buffer.free (1, n, T) (m, b), dst);
+                ((held, λ (k: Body): [mem.M 0, D] = k st)#(n == 0)) k›, λ (_: []): [mem.M 0, D] = k st);
 
     let exec_switch = λ (d c: Nat, small big: Body): Body =
         let d = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Switch needs an axis below Rn");
@@ -2703,12 +2711,12 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             let lt  = st#axes#d ← (a#lo, a#size, core.select (a#cap < c, a#cap, core.nat.sub (c, 1)), a#dyn, a#part, a#red);
             let cut = a#size < c;
             // Each arm takes both trees so that PE unfolds only the chosen one.
-            let fixed  = λ (small big: Body): [mem.M 0, D] = ((big, small)#cut) ((st, lt)#cut);
+            let fixed  = λ (small big: Body): [mem.M 0, D] = ((big, small)#(cut)) ((st, lt)#(cut));
             let branch = λ (small big: Body): [mem.M 0, D] =
                 fun pick (m: mem.M 0, out: D)@tt: [mem.M 0, D] =
                     con below (m: mem.M 0)@tt = return (small ((lt#tok ← m)#dst ← out));
                     con above (m: mem.M 0)@tt = return (big ((st#tok ← m)#dst ← out));
-                    (above, below)#cut m;
+                    (above, below)#(cut) m;
                 cps.cps2ds pick (st#tok, st#dst);
             ((fixed, branch)#(a#dyn)) (small, big);
 
@@ -2736,11 +2744,11 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
         con some (m: mem.M 0)@tt = return (run m);
         con none (m: mem.M 0)@tt =
             let m = buffer.set (Ro, So, To) (m, dst, init);
-            let (m, dst) = ((λ (_: []): [mem.M 0, D] = (m, dst), λ (_: []): [mem.M 0, D] = epi (m, dst, each, So))#finish) ();
+            let (m, dst) = ((λ (_: []): [mem.M 0, D] = (m, dst), λ (_: []): [mem.M 0, D] = epi (m, dst, each, So))#(finish)) ();
             let at = λ (v: «Rn; Nat»): «Ro; Nat» = ‹d: Ro; v#(core.idx 0 Rn (core.idx2nat d))›;
-            return (((λ (_: []): mem.M 0 = m, λ (_: []): mem.M 0 = drain (m, dst, at origin, at Sr, at cap0, ‹d: Ro; dyn0#(core.idx 0 Rn (core.idx2nat d))›))#drains) (), dst);
-        (some, none)#empty m;
-    ((λ (_: []): [mem.M 0, D] = run m, λ (_: []): [mem.M 0, D] = cps.cps2ds pick (m, dst0))#red_dyn) ();
+            return (((λ (_: []): mem.M 0 = m, λ (_: []): mem.M 0 = drain (m, dst, at origin, at Sr, at cap0, ‹d: Ro; dyn0#(core.idx 0 Rn (core.idx2nat d))›))#(drains)) (), dst);
+        (some, none)#(empty) m;
+    ((λ (_: []): [mem.M 0, D] = run m, λ (_: []): [mem.M 0, D] = cps.cps2ds pick (m, dst0))#(red_dyn)) ();
 
 /// A map-reduce over `Sr` that reads the result of another one through `f_aff` as a consumer of its finished tiles, by `run_levels` with the tree `tree_of` gives.
 /// Its loop `d` with `tied#d` reads coordinate `scale#d · i + offset#d` of the result and runs over the `i` that the tile along the producer's output loop `ploop#d` holds, any other loop over its whole extent.
@@ -2791,7 +2799,7 @@ anx lam levels_sink {To: *, Ro: Nat, So: «Ro; Nat»} {N: Nat, Tc: *, Rc Rn: Nat
     fun guard (m: mem.M 0)@tt: mem.M 0 =
         con skip (m: mem.M 0)@tt = return m;
         con some (m: mem.M 0)@tt = return (run m);
-        (some, skip)#empty m;
+        (some, skip)#(empty) m;
     ((λ (_: []): mem.M 0 = run m, λ (_: []): mem.M 0 = cps.cps2ds guard m)#(core.select (unit, ff, tt))) ();
 
 /// `run_levels_with` into the buffer `dst`, e.g. one a `Stage` hands a producer.
@@ -2914,11 +2922,11 @@ anx lam pe_select {nis rn ro: Nat}
         let (red_unit, out_unit, rdim, outer) = generic_facts @(nis, rn) (ro, wdim, reads, units);
         let lanes = core.select (and monoid (bytes != 0), core.nat.div (vbytes, bytes), 0);
         (PeRule rn)#Generic (red_unit, out_unit, wdim, rdim, outer, lanes);
-    let other   = (none, generic)#gen_ok;
+    let other   = (none, generic)#(gen_ok);
     let tiled   = λ (_: []): PeRule rn =
         let (covers, a, unit_b) = cpu_facts (rn, ro) (two reads) (two units);
-        ((other, λ (_: []): PeRule rn = (PeRule rn)#Cpu (a, two reads, unit_b))#covers) ();
-    ((other, tiled)#cpu_ok) ();
+        ((other, λ (_: []): PeRule rn = (PeRule rn)#Cpu (a, two reads, unit_b))#(covers)) ();
+    ((other, tiled)#(cpu_ok)) ();
 
 /// The BLIS-style tree for a contraction over `Rn` loops, `Ro` of them parallel, whose operands have element size `bytes` and read the loops `dep`:
 /// outer `N` (`order = 1`: `M`), `K`, pack, cache `M` (`N`), pack, register tile.
@@ -2958,7 +2966,7 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
     let m_dyn  = core.select (swap, ff, core.select (dyn#(core.idx 0 Rn n_ax), ff, core.select (dyn#(core.idx 0 Rn k_ax), ff,
                  core.select (pack_b_o == 0, core.select (unit_b, core.select (b_size <= cache, ff, dyn#(core.idx 0 Rn m_ax)), ff), ff))));
     let build  = λ (keep_b: Bool): T =
-        let pack_b = λ (t: T): T = (sched_pack @(2, Rn) (n_ax, nr, b, dep#b, t), t)#keep_b;
+        let pack_b = λ (t: T): T = (sched_pack @(2, Rn) (n_ax, nr, b, dep#b, t), t)#(keep_b);
         let split = λ (ax: Nat) (ts: Nat) (b: T): T =
             (sched_par @(2, Rn) (on ax ts, b), sched_seq @(2, Rn) (ax, ts, b))#(dyn#(core.idx 0 Rn ax));
         let peel  = λ (ax: Nat) (ts: Nat) (b: T): T =
@@ -2968,12 +2976,12 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
             vec.fold.r @(T, Idx Rn) @Rn
                 (λ (d: Idx Rn, t: T): T =
                     let read = core.select (dep#a#d, tt, dep#b#d);
-                    core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (read, (tt, ff)#read)#inner), split (core.idx2nat d) 1 t, t))
+                    core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (read, (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
                 (‹d: Rn; d›, t);
         let tree  = batch tt (peel m_ax mr (peel n_ax nr (sched_leaf @(2, Rn) m_ax)));
-        let tree  = ((pack_a, pack_b)#swap) tree;
+        let tree  = ((pack_a, pack_b)#(swap)) tree;
         let tree  = split (core.select (swap, n_ax, m_ax)) mc tree;
-        let tree  = ((pack_b, pack_a)#swap) tree;
+        let tree  = ((pack_b, pack_a)#(swap)) tree;
         let tree  = ((λ (t: T): T = sched_par @(2, Rn) (on k_ax kc, t),
                       λ (t: T): T = sched_seq @(2, Rn) (k_ax, kc, t))#(core.select (dyn_k == 1, tt, dyn#(core.idx 0 Rn k_ax)))) tree;
         let tree  = split (core.select (swap, m_ax, n_ax)) nc tree;
@@ -2984,12 +2992,12 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
             let root = core.select (fuse#(slot) == 2, core.select (band < 2 * cache, ff, tt), ff);
             let root = core.select ((cheap (sizes, ax, ts))#slot, root, tt);
             let t = sched_stage @(2, Rn) (slot, t);
-            (split ax ts t, t)#root;
+            (split ax ts t, t)#(root);
         let tree  = (((tree, staged (n_ax, nc, b) tree)#(fuse#(b) != 0)), staged (m_ax, mc, a) tree)#(fuse#(a) != 0);
         batch ff tree;
     // A fused slot's staged boxes are allocated once, outside every loop.
     // Panels keep their own allocation: hoisting it measured no faster, and at 512³ clang then spills in the micro-kernel (Zen 5).
-    let tree = (build keep_b, sched_switch @(2, Rn) (m_ax, 16 * mr + 1, build tt, build ff))#m_dyn;
+    let tree = (build keep_b, sched_switch @(2, Rn) (m_ax, 16 * mr + 1, build tt, build ff))#(m_dyn);
     let held = λ (i: Idx 2, t: SchedTree (2, Rn)): SchedTree (2, Rn) = (t, sched_alloc @(2, Rn) (i, t))#(fuse#i != 0);
     held (0₂, held (1₂, tree));
 
@@ -3007,7 +3015,7 @@ anx lam generic_leaf (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes
     let row  = core.select (row, core.select (dyn_at last, sizes#(core.idx 0 Rn last) < levels_unbounded, tt), ff);
     let inner = core.nat.sub (Rn, 1);
     let split = core.select (row, ff, core.select (Ro < Rn, core.select (red_unit, core.select (1 < lanes, lanes - 1 < sizes#(core.idx 0 Rn inner), ff), ff), ff));
-    (sched_leaf @(N, Rn) (core.select (row, last, Rn)), sched_reduce @(N, Rn) (inner, lanes, sched_leaf @(N, Rn) inner))#split;
+    (sched_leaf @(N, Rn) (core.select (row, last, Rn)), sched_reduce @(N, Rn) (inner, lanes, sched_leaf @(N, Rn) inner))#(split);
 
 /// The tree of a sink: `generic_leaf`, or a leaf vectorized along the last loop of a map without reduction that writes it at unit stride.
 anx lam sink_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
@@ -3035,10 +3043,10 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
     let leaf = sched_leaf @(N, Rn) rows;
     let lane = vec.fold.r @(SchedTree (N, Rn), Idx 5) @5
         (λ (i: Idx 5, t: SchedTree (N, Rn)): SchedTree (N, Rn) =
-            let w = core.nat.div (vl, (1, 2, 4, 8, 16)#i);
+            let w = core.nat.div (vl, (1, 2, 4, 8, 16)#(i));
             (t, sched_split @(N, Rn) (last, w, SplitMode#Fixed, sched_switch @(N, Rn) (last, w, t, leaf)))#(1 < w)) (‹i: 5; i›, leaf);
     let tile = core.select (core.select (outer, trial == 1, ff), core.select (1 < Ro, core.select (dyn_at rows, ff, core.select (dyn_at last, ff, tt)), ff), ff);
-    let base = (base, sched_split @(N, Rn) (rows, mr, SplitMode#Fixed, lane))#tile;
+    let base = (base, sched_split @(N, Rn) (rows, mr, SplitMode#Fixed, lane))#(tile);
     // Fused producers are staged per band of the first loop that fills half the cache, so their inputs stay in it, or once outside the bands where `cheap` forbids it.
     let row    = vec.fold.r @(Nat, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d == 0, acc, core.nat.mul (acc, sizes#d))) (‹d: Rn; d›, nat_or bytes 4);
@@ -3051,7 +3059,7 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
     let banded = stage ff (cuts (‹d: Rn; (0, band)#(core.idx2nat d == 0)›, stage tt base));
     let held   = vec.fold.r @(SchedTree (N, Rn), Idx N) @N
         (λ (i: Idx N, t: SchedTree (N, Rn)): SchedTree (N, Rn) = (t, sched_alloc @(N, Rn) (i, t))#(core.ncmp.ne (fuse#i, 0))) (‹i: N; i›, banded);
-    (base, held)#any
+    (base, held)#(any)
 
 /// `cpu_tree` for a box of the given sizes, `dyn` those known only at run time.
 anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
@@ -3077,7 +3085,7 @@ anx lam fill_of {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «
         let bound  = ‹d: Rn; core.select (out_d d, cap#(o d), Sr#d)›;
         let fresh  = ‹d: Rn; core.select (out_d d, dyn#(o d), ff)›;
         let origin = ‹d: Rn; core.select (out_d d, lo#(o d), 0)›;
-        let epi    = (levels_no_epilogue @(To, Ro, ext), levels_epilogue @(To, Ro, ext) @(0, (), (), ()) (post, (), ()))#finish;
+        let epi    = (levels_no_epilogue @(To, Ro, ext), levels_epilogue @(To, Ro, ext) @(0, (), (), ()) (post, (), ()))#(finish);
         run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (ext, size, origin) (f, init, post) (levels_take_mem @To, 0, finish) (epi, tt, levels_no_drain @(To, Ro, ext), ff) map_out (maps, prods)
             (tree_of (bound, fresh), bound, fresh) (m, dst, xs);
     (Prod (Ro, To))#Fill make;

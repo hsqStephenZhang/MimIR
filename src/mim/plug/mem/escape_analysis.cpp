@@ -189,6 +189,10 @@ void EscapeAnalysis::join(DefVec& carried, const Def* def) const {
 }
 
 void EscapeAnalysis::escape(const Def* def) {
+    // What a function lets escape may be what a caller passed for one of its parameters.
+    for (auto var : def->free_vars())
+        if (auto lam = var->binder()->isa_mut<Lam>(); lam && Pi::isa_returning(lam->type()) && carries(def, var))
+            leak(lam);
     auto carried = DefVec();
     join(carried, def);
     for (auto d : carried)
@@ -224,15 +228,60 @@ void EscapeAnalysis::jump(Lam* k, const App* tail, DefVec& targets) {
         if (Pi::isa_cn(arg->type()))
             control(arg, targets);
         else if (may_hold(var->type()))
-            propagate(k, var, arg);
+            propagate(k, var, arg, borrows(k, tail) ? tail->targ(n - 1)->isa_mut<Lam>() : nullptr);
     }
 }
 
-void EscapeAnalysis::propagate(Lam* k, const Def* var, const Def* val) {
+bool EscapeAnalysis::carries(const Def* def, const Var* var) const {
+    auto done = DefSet();
+    auto todo = DefVec{def};
+    while (!todo.empty()) {
+        auto d = todo.back();
+        todo.pop_back();
+        if (!done.emplace(d).second) continue;
+        if (auto [v, i] = Var::isa_tproj(d); v == var) {
+            // A continuation the function received is no buffer.
+            if (!i || (may_hold(d->type()) && !Pi::isa_cn(d->type()))) return true;
+            continue;
+        }
+        // What a load yields is no longer the handle it was loaded through, and a memory holds none.
+        if (d->isa_mut() || Axm::isa<mem::load>(d) || (d->type() && Axm::isa<mem::M>(d->type()))
+            || !d->has_free_var(var))
+            continue;
+        for (auto op : d->ops())
+            if (op) todo.emplace_back(op);
+    }
+    return false;
+}
+
+bool EscapeAnalysis::borrows(Lam* k, const App* tail) const {
+    if (!Pi::isa_returning(k->type()) || escaping_.contains(k) || leaky_.contains(k)) return false;
+    // Only the continuation it returns to may follow the call; any other could run after the buffer is gone.
+    size_t n = k->num_tvars();
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (Pi::isa_cn(tail->targ(i)->type())) return false;
+    auto back = tail->targ(n - 1)->isa_mut<Lam>();
+    return back && back->is_set() && !escaping_.contains(back);
+}
+
+void EscapeAnalysis::propagate(Lam* k, const Def* var, const Def* val, Lam* back) {
     if (val == var) return;
-    auto cur = lattice(var);
-    if (cur == var) return escape(val);
+    auto cur     = lattice(var);
     auto outside = val->in_scope(k) && !val->free_vars().contains(k->has_var());
+    // A function that returns and retains none of its parameters only borrows a buffer, which its caller holds until
+    // the function is back.
+    if (!outside && back) {
+        auto carried = DefVec();
+        join(carried, val);
+        for (auto d : carried) {
+            if (d->isa_mut<Lam>()) return escape(val);
+            shared_.emplace(d);
+            if (held_[back].emplace(d).second) touch();
+        }
+        if (cur != var) pin(var);
+        return;
+    }
+    if (cur == var) return escape(val);
     if (outside && !cur) {
         lattice(var, val);
         return;

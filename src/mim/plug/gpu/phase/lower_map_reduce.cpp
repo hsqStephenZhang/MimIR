@@ -1632,6 +1632,13 @@ const Def* LowerMapReduce::rewrite_imm_App(const App* app) {
     return Super::rewrite_imm_App(app);
 }
 
+static bool writes_at_loops(World& w, const btensor::MapRedPost& mr, nat_t ro, nat_t rn) {
+    auto domain = w.arr(w.lit_nat(rn), w.annex<affine::Index>());
+    auto probe  = w.mut_lam(domain, domain);
+    auto vars   = probe->var()->projs(rn);
+    return w.app(mr.map_out, probe->var()) == w.tuple(Defs(vars.data(), ro));
+}
+
 /// Builds a SIMT kernel that runs @p tree through `gpu.simt_run`: each input is read at loop coordinates, and the
 /// output written at its coordinates through the epilogue.
 Lam* build_tree_kernel(World& w,
@@ -2089,7 +2096,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             grid   = p.grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
                                        nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1);
-        } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb)) {
+        } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
+                   rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
+            // `simt_reduce_tree` reduces the last loop only, and `build_tree_kernel` writes a cell at its loops.
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
@@ -2124,6 +2133,13 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                               Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.To, mr.map_out, mr.init,
                               global_comb, Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
                               global_post, mr.Tp, out_dptr, grid);
+    }
+
+    // A kernel runs on the device with nothing but its arguments, so it cannot read a variable of the host loops
+    // around it.
+    if (!kernel->is_closed()) {
+        log().w("{} depends on values of the host that a GPU kernel cannot capture", app);
+        return Super::rewrite_imm_App(app);
     }
 
     DefVec kernel_args = kernel_in_args;

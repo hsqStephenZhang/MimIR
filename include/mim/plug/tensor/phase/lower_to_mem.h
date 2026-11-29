@@ -50,9 +50,13 @@ private:
     const Def* lower_map_reduce(const App*);
     const Def* lower_pe_cpu(const App*);
     const Def* lower_pe_generic(const App*);
+    /// The memory and the output @p dst once the shared function that got @p m wrote it.
+    const Def* held(const Def* m, const Def* dst);
+    /// The lowered inputs of the epilogue of @p app.
+    const Def* epilogue_inputs(const App* app);
     /// The epilogue of the old map-reduce @p app for `tensor.run_levels_post`: the `post` a leaf may run, the
     /// `tensor.levels_epilogue` over a tile, and whether the former applies.
-    std::array<const Def*, 3> epilogue(const App* app);
+    std::array<const Def*, 3> epilogue(const App* app, const Def* post_is);
     /// The result of the old map-reduce @p app whose accumulators `run_levels` left in @p out, with its epilogue
     /// applied.
     const Def* apply_post(const App* app, const Def* m, const Def* out);
@@ -153,6 +157,9 @@ private:
     DefMap<fe::Vector<const App*>> consumers_;
     /// Per-lam: a consumer's memory and result that the lowering of its producer filled.
     DefMap<const Def*> drained_;
+    /// The contractions lowered so far that others may share, by their old callee, with the function of their tiled
+    /// loops.
+    fe::Vector<std::pair<const Def*, Lam*>> shared_;
     /// The plain inputs of the fused producers of the consumer being lowered, and how deep the producers nest.
     /// Only a fused producer reads them, within its consumer's loops, where `mem.add_mem` would compute them for each
     /// tile.
@@ -160,6 +167,8 @@ private:
     size_t fuse_depth_ = 0;
     /// A fresh memory after one read of each of the anchors_, so they are computed where the consumer is.
     const Def* anchored_mem();
+    /// Whether the loops that read @p old_def, a tensor operand, could end up computing it.
+    bool floats(const Def* old_def);
 };
 
 } // namespace mim::plug::tensor::phase

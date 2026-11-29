@@ -46,6 +46,11 @@ public:
     bool escaping(Lam* lam) const { return escaping_.contains(lam); }
     /// Is the local @p alloc only mentioned on its home's own memory chain?
     bool confined(const Def* alloc) const { return !shared_.contains(alloc); }
+    /// The allocations a call lent to a function that returns to @p lam.
+    const DefSet* held(Lam* lam) const {
+        auto i = held_.find(lam);
+        return i == held_.end() ? nullptr : &i->second;
+    }
     /// Does a `mem.free` release @p alloc?
     bool freed(const Def* alloc) const { return freed_.contains(alloc); }
     /// The allocation @p def releases if it is a `mem.free` of one; `nullptr` otherwise.
@@ -74,7 +79,12 @@ private:
     void join(DefVec& carried, const Def* def) const;
 
     void escape(Lam* lam) {
-        if (escaping_.emplace(lam).second) taint(lam), touch();
+        if (!escaping_.emplace(lam).second) return;
+        taint(lam), touch();
+        // A closure may keep whatever it captured of the functions around it.
+        for (auto var : lam->free_vars())
+            if (auto home = var->binder()->isa_mut<Lam>(); home && home != lam && Pi::isa_returning(home->type()))
+                leak(home);
     }
     /// Everything @p def may carry escapes.
     void escape(const Def* def);
@@ -82,8 +92,15 @@ private:
     /// The Lam%s a tail jumps to directly - itself or through a jump table - or nothing.
     static fe::Vector<Lam*> jumps(const Def* callee);
     void jump(Lam* k, const App* tail, DefVec& targets);
-    /// Joins @p val into @p k%'s parameter @p var.
-    void propagate(Lam* k, const Def* var, const Def* val);
+    /// Joins @p val into @p k%'s parameter @p var; a call that only borrows it returns to @p back.
+    void propagate(Lam* k, const Def* var, const Def* val, Lam* back);
+    /// Does the call @p tail of @p k only lend it the buffers it passes?
+    bool borrows(Lam* k, const App* tail) const;
+    /// Does @p def depend on a parameter of @p var that may hold a buffer?
+    bool carries(const Def* def, const Var* var) const;
+    void leak(Lam* lam) {
+        if (leaky_.emplace(lam).second) touch();
+    }
     /// A continuation handed to a tail transfers control; anything else escapes.
     void pass(const Def* def, DefVec& targets) { Pi::isa_cn(def->type()) ? control(def, targets) : escape(def); }
     /// Collects the continuations a tail transfers control to; the data along the way escapes.
@@ -94,6 +111,8 @@ private:
     DefSet shared_;
     DefSet freed_;
     LamSet escaping_;
+    LamSet leaky_;        ///< The returning Lam%s that may retain what a parameter carries.
+    LamMap<DefSet> held_; ///< Per continuation a call returns to: the allocations the call borrowed.
 };
 
 } // namespace mim::plug::mem

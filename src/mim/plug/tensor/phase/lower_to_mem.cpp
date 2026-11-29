@@ -237,6 +237,11 @@ const Def* LowerToMem::anchored_mem() {
         if (!rank) continue;
         auto ext = sh->projs(*rank);
         if (std::ranges::any_of(ext, [](const Def* e) { return Lit::isa(e) == 0; })) continue;
+        // A read of a `buffer.lit` folds to its value and would order nothing.
+        if (auto ex = x->isa<Extract>(); ex && Axm::isa<buffer::lit>(ex->tuple())) {
+            m = w.app(w.app(w.annex<buffer::sync>(), {r, sh, T}), {m, x})->proj(2, 0);
+            continue;
+        }
         // The read only orders the memory and is dead, so a run-time extent of 0 never executes it.
         m = buffer::op_read(m, x, btensor::folded_idx(sh, DefVec(*rank, [&](size_t) { return w.lit_i64(0); })))
                 ->proj(2, 0);
@@ -275,6 +280,7 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
     auto _  = fe::Restore(pending_, {});
     auto __ = fe::Restore(fresh_memo_, {});
     auto d_ = fe::Restore(drained_, {});
+    auto s_ = fe::Restore(shared_, {});
     if (shape_poly_.contains(lam)) return uncurry(lam);
     auto new_lam = new_world().mut_lam(rewrite(lam->type())->as<Pi>());
     map(lam, new_lam);
@@ -507,7 +513,10 @@ std::pair<const Def*, u64> LowerToMem::cpu_levels(u64 rn) {
 
 bool LowerToMem::shares(const Def* input, bool contraction, u64 work, bool linear) {
     auto& w = new_world();
-    auto f  = w.app(w.annex<tensor::fuse_shared>(), {w.lit_bool(contraction), w.lit_nat(work)});
+    // Inside a staged producer, each further producer computed again multiplies with the ones around it.
+    bool all = w.driver().arg_nat("tensor", "pe-fuse").value_or(1) == 2;
+    if (!all && fuse_depth_ > 1 && uses_[input] > 1) return false;
+    auto f = w.app(w.annex<tensor::fuse_shared>(), {w.lit_bool(contraction), w.lit_nat(work)});
     return w.app(w.app(f, w.lit_nat(uses_[input])), w.lit_bool(linear)) == w.lit_tt();
 }
 
@@ -597,6 +606,8 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
             work *= *n;
         else
             return {};
+    // A consumer that broadcasts an elementwise producer would compute it once outside its bands anyway.
+    if (auto n = Lit::isa(Rn); !into && ro == rn && n && *Lit::isa(r) < *n) return {};
     // `fill_of` computes a box of the output from loops that start at its corner, so the output loops come first; the
     // output may permute them.
     auto loops = out_loops(btensor::MapRedPost::of(c).map_out, mr.Rn, mr.Ro);
@@ -653,6 +664,13 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
     return Staged{w.app(fill, xs), contraction, work};
+}
+
+bool LowerToMem::floats(const Def* old_def) {
+    // A parameter is there before the loops.
+    while (auto ex = old_def->isa<Extract>())
+        old_def = ex->tuple();
+    return !old_def->isa<Var>();
 }
 
 const Def* LowerToMem::whole(const Def* old_def) {
@@ -854,8 +872,9 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
             sis[i]     = shape;
             prods[i]   = p->prod;
         } else {
-            xs[i] = rewrite(old_is->proj(nis, i));
-            if (fuse_depth_ != 0) anchors_.emplace_back(xs[i]);
+            // Lowering it must not take the anchors of the slots staged before.
+            xs[i] = whole(old_is->proj(nis, i));
+            if (floats(old_is->proj(nis, i))) anchors_.emplace_back(xs[i]);
             sis[i]   = Sis->proj(nis, i);
             prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
         }
@@ -906,11 +925,38 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     bool inner = Check::test_alpha(mr.To, mr.Tp) && !(ranks->nps == 0 && is_identity_post(old_mr.post));
     if (inner) log().i("map the epilogue in the leaf that ends each tile's reduction");
     auto [drain, sunk] = sinks_of(app);
-    const Def* run     = inner || drain ? w.annex<tensor::run_levels_post>() : w.annex<tensor::run_levels_with>();
-    run                = w.app(run, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
-    run                = w.app(run, {mr.So, mr.Sr});
+    auto post_is       = inner ? epilogue_inputs(app) : w.tuple();
+    // Contractions that differ only in their buffers share one function, which holds the tiled loops once.
+    bool staged = std::ranges::any_of(fuse->projs(2), [](const Def* f) { return Lit::isa(f) != 0; });
+    bool share  = w.driver().arg_nat("tensor", "pe-share").value_or(1) != 0 && !staged && !drain && !levels
+               && dyn == w.tuple(DefVec(rn, [&](size_t) { return w.lit_ff(); }));
+    if (share)
+        for (auto [key, shared] : shared_)
+            if (key == app->callee() || Check::test_alpha(key, app->callee())) {
+                log().i("share the tiled loops of the contraction over {}", mr.Sr);
+                auto [am, dst] = buffer::op_alloc(mr.Ro, mr.So, mr.To, anchored_mem())->projs<2>();
+                auto [m, out]  = held(w.app(shared, {am, dst, xs, post_is}), dst)->projs<2>();
+                return inner ? out : apply_post(app, m, out);
+            }
+    auto args = xs, pins = post_is;
+    Lam* fn = nullptr;
+    if (share) {
+        // The caller allocates the output and keeps its handle, so that it also frees it.
+        auto buf = buffer::type_buf(mr.Ro, mr.So, mr.To);
+        auto M   = w.call<mem::M>(0);
+        fn       = w.mut_lam(w.sigma({M, buf, xs->type(), post_is->type()}), M)->set("contraction");
+        xs       = fn->var(4, 2);
+        post_is  = fn->var(4, 3);
+    }
+    const Def* run = inner || drain ? w.annex<tensor::run_levels_post>() : w.annex<tensor::run_levels_with>();
+    if (fn) run = inner ? w.annex<tensor::run_levels_at>() : w.annex<tensor::run_levels_into>();
+    run = w.app(run, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
+    if (fn && inner)
+        run = w.app(run, {mr.So, mr.Sr, w.tuple(DefVec(rn, [&](size_t) { return w.lit_nat_0(); }))});
+    else
+        run = w.app(run, {mr.So, mr.Sr});
     if (inner || drain) {
-        auto [post, epi, eager] = inner ? epilogue(app) : no_epilogue(mr.To, mr.Ro, mr.So);
+        auto [post, epi, eager] = inner ? epilogue(app, post_is) : no_epilogue(mr.To, mr.Ro, mr.So);
         auto take
             = w.app(w.app(w.annex<btensor::lift_mem>(), {mr.To, mr.To, mr.To}), w.app(w.annex<tensor::take>(), mr.To));
         run = w.app(run, {memcomb, mr.init, post});
@@ -919,20 +965,45 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     } else {
         run = w.app(run, {memcomb, mr.init});
     }
-    run           = w.app(run, mr.map_out);
-    run           = w.app(run, {plan.maps, prods});
-    run           = w.app(run, {tree, caps, dyn});
-    auto [m, out] = w.app(run, {anchored_mem(), xs})->projs<2>();
+    run = w.app(run, mr.map_out);
+    run = w.app(run, {plan.maps, prods});
+    run = w.app(run, {tree, caps, dyn});
+    const Def* res;
+    if (fn) {
+        fn->set(false, w.app(run, {fn->var(4, 0), fn->var(4, 1), xs})->proj(2, 0));
+        shared_.emplace_back(app->callee(), fn);
+        auto [am, dst] = buffer::op_alloc(mr.Ro, mr.So, mr.To, anchored_mem())->projs<2>();
+        res            = held(w.app(fn, {am, dst, args, pins}), dst);
+    } else {
+        res = w.app(run, {anchored_mem(), xs});
+    }
+    auto [m, out] = res->projs<2>();
     fill(sunk, m);
     return inner ? out : apply_post(app, m, out);
 }
 
-std::array<const Def*, 3> LowerToMem::epilogue(const App* app) {
+const Def* LowerToMem::held(const Def* m, const Def* dst) {
+    auto& w        = new_world();
+    auto [r, s, T] = Axm::isa<buffer::Buf>(dst->type())->args<3>();
+    return w.app(w.app(w.annex<buffer::sync>(), {r, s, T}), {m, dst});
+}
+
+const Def* LowerToMem::epilogue_inputs(const App* app) {
+    auto old_ps  = app->arg()->proj(2, 1);
+    auto post_is = whole(old_ps);
+    // Only the leaves read an epilogue input, which would compute it again.
+    auto nps = old_ps->num_projs();
+    for (size_t j = 0; j != nps; ++j)
+        if (auto x = post_is->proj(nps, j); floats(old_ps->proj(nps, j)) && Axm::isa<buffer::Buf>(x->type()))
+            anchors_.emplace_back(x);
+    return post_is;
+}
+
+std::array<const Def*, 3> LowerToMem::epilogue(const App* app, const Def* post_is) {
     auto& w              = new_world();
     auto mr              = map_red(rewrite(app->callee())->as<App>());
     auto [pTo, pexts_ty] = mr.post->type()->as<Pi>()->dom()->proj(2, 0)->projs<2>();
     auto mempost         = w.app(w.app(w.annex<btensor::lift_mem>(), {pTo, pexts_ty, mr.Tp}), mr.post);
-    auto post_is         = rewrite(app->arg()->proj(2, 1));
     auto epi             = w.app(
         w.app(w.app(w.annex<tensor::levels_epilogue>(), {mr.To, mr.Ro, mr.So}), {mr.nps, mr.Tps, mr.Rps, mr.Sps}),
         {mempost, mr.post_maps, post_is});
@@ -971,6 +1042,35 @@ const Def* LowerToMem::apply_post(const App* app, const Def* m, const Def* out) 
     return w.app(pass, {m, dst_p, out, post_is})->proj(2, 1);
 }
 
+namespace {
+
+/// Whether @p map_out writes a cell at its loops.
+bool writes_loops(const Def* map_out, const Def* Rn, const Def* Ro) {
+    auto loops = out_loops(map_out, Rn, Ro);
+    if (!loops) return false;
+    for (u64 e = 0; e != loops->size(); ++e)
+        if ((*loops)[e] != e) return false;
+    return true;
+}
+
+/// Whether the coordinates of @p map are loops in their order, which reads the input as it lies in memory.
+bool reads_loops(World& w, const Def* map, const Def* Rn, const Def* r) {
+    auto a  = aff_canon(map, Rn, r);
+    auto rn = Lit::isa(Rn), m = Lit::isa(r);
+    if (!a || !rn || !m) return false;
+    // `aff_loop` gives the number of loops for any row but a loop coordinate.
+    auto loops = w.app(w.app(w.annex<tensor::aff_perm_raw>(), {Rn, r}), a)->proj(2, 1);
+    auto prev  = std::optional<u64>();
+    for (u64 i = 0; i != *m; ++i) {
+        auto l = Lit::isa(loops->proj(*m, i));
+        if (!l || *l >= *rn || (prev && *l <= *prev)) return false;
+        prev = *l;
+    }
+    return true;
+}
+
+} // namespace
+
 const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto& w = new_world();
     // `run_levels` tiles for a CPU; a GPU pipeline launches the map-reduce as a kernel instead.
@@ -989,10 +1089,22 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto nis                           = ranks->nis;
     auto [levels, nlevels]             = cpu_levels(rn);
     auto N                             = w.lit_nat(nis);
+    auto pending                       = anchors_.size();
     auto [xs, sis, prods, fuse, cheap] = generic_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps);
-    bool inner                         = Check::test_alpha(mr.To, mr.Tp);
-    auto lanes                         = inner ? plan.lanes : w.lit_nat_0();
-    auto dyn                           = w.tuple(DefVec(rn, [&](size_t) { return w.lit_ff(); }));
+    // An elementwise map that stages no producer, drains into no consumer and reads its inputs at its loops leaves a
+    // tree nothing to decide.
+    bool staged = std::ranges::any_of(fuse->projs(nis), [](const Def* f) { return Lit::isa(f) != 0; });
+    bool direct = ranks->ro == rn && !staged && !levels && !pushes(app)
+               && writes_loops(btensor::MapRedPost::of(c).map_out, mr.Rn, mr.Ro);
+    for (size_t i = 0; i != nis && direct; ++i)
+        direct = reads_loops(w, plan.maps->proj(nis, i), mr.Rn, mr.Ris->proj(nis, i));
+    if (direct) {
+        anchors_.resize(pending);
+        return nullptr;
+    }
+    bool inner = Check::test_alpha(mr.To, mr.Tp);
+    auto lanes = inner ? plan.lanes : w.lit_nat_0();
+    auto dyn   = w.tuple(DefVec(rn, [&](size_t) { return w.lit_ff(); }));
     auto tree
         = w.app(w.app(w.app(w.annex<tensor::generic_tree>(), {N, mr.Rn, mr.Ro}),
                       {plan.red_unit, plan.out_unit, plan.wdim, plan.rdim, lanes, plan.bytes, plan.outer, fuse, cheap}),
@@ -1023,7 +1135,7 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     run                = w.app(run, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
     run                = w.app(run, {mr.So, mr.Sr});
     if (inner || drain) {
-        auto [post, epi, eager] = inner ? epilogue(app) : no_epilogue(mr.To, mr.Ro, mr.So);
+        auto [post, epi, eager] = inner ? epilogue(app, epilogue_inputs(app)) : no_epilogue(mr.To, mr.Ro, mr.So);
         run                     = w.app(run, {memcomb, mr.init, post});
         run                     = w.app(run, {merge, lanes, w.lit_bool(inner && !plain)});
         run = w.app(run, {epi, eager, drain ? drain : no_drain(mr.To, mr.Ro, mr.So), w.lit_bool(drain)});

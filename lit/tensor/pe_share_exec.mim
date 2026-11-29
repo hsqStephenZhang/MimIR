@@ -1,0 +1,21 @@
+// RUN: %mim -VVV -p opt %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -O2 -fsanitize=address %S/pe_share_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: %mim -VVV -p opt -X tensor:pe-share=0 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim 2>&1 | %FileCheck %s --check-prefix=OFF
+// RUN: clang++ -O2 -fsanitize=address %S/pe_share_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// Products of one shape share the function of the first; the caller frees the intermediates it lends to it.
+// CHECK-COUNT-2: share the tiled loops of the contraction over ‹3; 48›
+// OFF-NOT: share the tiled loops
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun cube (a: tensor.Tensor 2 (48, 48) F32, b: tensor.Tensor 2 (48, 48) F32): tensor.Tensor 2 (48, 48) F32 =
+    let y = tensor.product_2d R (a, b);
+    let z = tensor.product_2d R (y, b);
+    return (tensor.product_2d R (z, b));
