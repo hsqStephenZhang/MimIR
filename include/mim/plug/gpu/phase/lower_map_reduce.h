@@ -1,21 +1,71 @@
 #pragma once
 
+#include <string_view>
+
+#include <fe/vector.h>
+
 #include <mim/phase.h>
 
 namespace mim::plug::gpu::phase {
 
+/// Lowers `btensor.map_reduce_post` and `btensor.pad` to kernel launches.
+///
+/// A buffer stays on the device between the kernels that read it if nothing else may write or keep it and those kernels
+/// sit on one memory chain: the first one uploads it or its producing kernel leaves it there, and the last one frees it.
+/// A kernel copies its result to the host only if the host reads it.
 class LowerMapReduce : public RWPhase {
 public:
     using Super = RWPhase;
     using RWPhase::RWPhase;
 
 private:
+    /// How the old world uses one buffer.
+    struct Uses {
+        fe::Vector<const App*> kernels; ///< The kernels that read it.
+        fe::Vector<const App*> writers; ///< The operations that take it as their destination.
+        bool host   = false;            ///< A host operation reads it.
+        bool opaque = false;            ///< Anything else may read, write or keep it.
+    };
+
+    /// Where an operation sits on its memory chain.
+    struct Pos {
+        const Def* root;
+        size_t depth;
+    };
+
+    /// The host side of one launch.
+    struct Site {
+        const Def* mem;
+        DefVec dptrs;          ///< One per operand, then the output.
+        fe::Vector<bool> owns; ///< Whether the launch frees the corresponding pointer.
+        bool download;
+    };
+
     /// Skips the whole phase if the program already contains an explicit `gpu.init`.
     // TODO: consider different solution to gpu.init vs gpu.auto_init problem
     void start() final;
+    bool analyze() final;
     const Def* rewrite_imm_App(const App*) final;
 
     const Def* lower_map_reduce_post(const App*);
+    const Def* lower_pad(const App*);
+
+    /// Why the old @p app stays on the host; empty if it becomes a kernel.
+    static std::string_view keeps_on_host(const App* app);
+    void escape(const Def*);
+    Pos position(const App*);
+    /// Puts the operands @p bufs of the old @p app and an output of type @p out_ty on the device.
+    Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty);
+
+    DefSet kernels_;
+    DefMap<Uses> uses_;
+    DefMap<Pos> pos_;
+    DefMap<const App*> next_;
+    DefSet forked_;
+    DefMap<const App*> last_; ///< Buffer that stays on the device ↦ the kernel that frees it.
+    DefSet download_;
+    DefSet unallocated_; ///< `buffer.alloc`s whose buffer the host never touches.
+    DefMap<const Def*> mirrors_;
 };
 
 } // namespace mim::plug::gpu::phase

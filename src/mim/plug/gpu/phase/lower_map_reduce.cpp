@@ -129,29 +129,6 @@ InputDesc extract_input_desc(nat_t n, const Def* Rs, const Def* Ss, const Def* T
     return desc;
 }
 
-struct Inputs {
-    const Def* mem;
-    const Def* global;
-    DefVec dptrs;
-};
-
-Inputs alloc_copy_inputs(World& w, const Def* m0, const Def* m1, Defs ris, Defs sis, Defs tis, const Def* inputs) {
-    DefVec dptrs(ris.size());
-    for (size_t i = 0; i != ris.size(); ++i) {
-        auto alloc_copy    = w.app(w.app(w.annex<gpu::buf_alloc_copy>(), {ris[i], sis[i], tis[i]}),
-                                   {m0, m1, inputs->proj(ris.size(), i)});
-        auto [m2, g2, ptr] = alloc_copy->projs<3>();
-        m0                 = m2;
-        m1                 = g2;
-        dptrs[i]           = ptr;
-    }
-    return {m0, m1, dptrs};
-}
-
-std::pair<const Def*, const Def*> alloc_output(World& w, const Def* m1, const Def* elem_ty, const Def* So) {
-    return w.app(w.app(w.annex<gpu::alloc>(gpu::alloc::block), w.arr(So, elem_ty)), m1)->projs<2>();
-}
-
 struct Grid {
     nat_t n_groups, n_items, total;
 };
@@ -1582,36 +1559,87 @@ Lam* build_simt_reduce_kernel(World& w,
     return kernel;
 }
 
+/// The continuation of a launch: copies @p out_dptr to @p host_buf if @p download, frees @p frees and returns.
 Lam* build_teardown(World& w,
-                    const Def* Ro,
-                    const Def* So,
-                    const Def* Tp,
-                    Defs dptrs,
-                    Defs post_dptrs,
+                    const Def* rsT,
+                    Defs frees,
                     const Def* out_dptr,
+                    bool download,
                     const Def* host_buf,
                     const Def* cont) {
     auto global_ty = w.annex<gpu::GlobalM>();
     auto const_ty  = w.annex<gpu::ConstM>();
     auto mem_ty    = w.call<mem::M>(0);
 
-    auto after_launch                        = w.mut_con(Defs{mem_ty, global_ty, const_ty})->set("afterLaunch");
-    auto [post_mem, post_global, post_const] = after_launch->vars<3>();
+    auto after_launch              = w.mut_con(Defs{mem_ty, global_ty, const_ty})->set("afterLaunch");
+    auto [mem, global, post_const] = after_launch->vars<3>();
 
-    auto copy_back
-        = w.app(w.app(w.annex<gpu::buf_copy_to_host>(), {Ro, So, Tp}), {post_mem, post_global, out_dptr, host_buf});
-    auto [cb_mem, cb_global] = copy_back->projs<2>();
+    if (download) {
+        auto copy_back = w.app(w.app(w.annex<gpu::buf_copy_to_host>(), rsT), {mem, global, out_dptr, host_buf});
+        mem            = copy_back->proj(2, 0);
+        global         = copy_back->proj(2, 1);
+    }
+    for (auto dptr : frees)
+        global = w.call(gpu::free::block, Defs{global, dptr});
 
-    auto cur_global = cb_global;
-    for (auto dptr : dptrs)
-        cur_global = w.call(gpu::free::block, Defs{cur_global, dptr});
-    for (auto dptr : post_dptrs)
-        cur_global = w.call(gpu::free::block, Defs{cur_global, dptr});
-    cur_global = w.call(gpu::free::block, Defs{cur_global, out_dptr});
-
-    auto final_mem = w.app(w.annex<gpu::auto_deinit>(), Defs{cb_mem, cur_global, post_const});
+    auto final_mem = w.app(w.annex<gpu::auto_deinit>(), Defs{mem, global, post_const});
     after_launch->app(true, cont, Defs{final_mem, host_buf});
     return after_launch;
+}
+
+/// One work-item per cell of the output: the cell of the input it maps to, or @p value outside of it.
+Lam* build_pad_kernel(World& w,
+                      const Vector<nat_t>& out_dims,
+                      const Def* s_in,
+                      const Def* s_out,
+                      const Def* lo,
+                      bool replicate,
+                      const Def* value,
+                      const Def* in_ty,
+                      const Def* out_ty,
+                      const Grid& grid) {
+    auto global_ty = w.annex<gpu::GlobalM>();
+    auto shared_ty = w.annex<gpu::SharedM>();
+    auto const_ty  = w.annex<gpu::ConstM>();
+    auto local_ty  = w.annex<gpu::LocalM>();
+
+    auto kernel
+        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
+                         w.sigma(Defs{}), w.sigma({in_ty, out_ty}), w.cn({global_ty, shared_ty, const_ty, local_ty})})
+              ->set("padKernel");
+    auto [k_global, k_shared, k_const, k_local, group_id, item_id, _, k_args, k_ret] = kernel->vars<9>();
+    auto [k_in, k_out]                                                                = k_args->projs<2>();
+
+    auto group_i64 = grid.n_groups == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), group_id);
+    auto item_i64  = grid.n_items == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), item_id);
+    auto flat
+        = w.call(core::wrap::add, core::Mode::none,
+                 Defs{w.call(core::wrap::mul, core::Mode::none, Defs{group_i64, w.lit_i64(grid.n_items)}), item_i64});
+
+    auto in_range     = w.call(core::icmp::ul, Defs{flat, w.lit_i64(grid.total)});
+    auto early_return = w.mut_con(w.sigma(Defs{}))->set("outOfRange");
+    early_return->app(true, k_ret, Defs{k_global, k_shared, k_const, k_local});
+    auto body = w.mut_con(w.sigma(Defs{}))->set("inRange");
+    kernel->branch(true, in_range, body, early_return);
+
+    auto [mem, cell]     = unflatten_index(w, flat, out_dims, k_global);
+    auto iters           = DefVec(cell.size(), [&](size_t d) { return w.call(core::conv::u, w.lit_nat_0(), cell[d]); });
+    auto [coords, valid] = btensor::pad_coords(iters, lo, s_in, replicate);
+    auto [rd_mem, elem]  = w.call<mem::load>(Defs{mem, mem::op_lea_tuple(k_in, *Shape(w, coords).fold(s_in))})->projs<2>();
+    if (valid) elem = w.select(valid, elem, value);
+    auto wr_mem = w.call<mem::store>(Defs{rd_mem, mem::op_lea_tuple(k_out, *Shape(w, cell).fold(s_out)), elem});
+    body->app(true, k_ret, Defs{wr_mem, k_shared, k_const, k_local});
+    return kernel;
+}
+
+/// `gpu.launch` of @p kernel with @p args on a grid of @p n_groups by @p n_items.
+const Def* launch_kernel(World& w, Lam* kernel, Defs args, nat_t n_groups, nat_t n_items) {
+    DefVec arg_tys(args.size(), [&](size_t i) { return args[i]->type(); });
+    auto launch = w.app(w.annex<gpu::launch>(), Defs{w.lit_nat(args.size()), w.tuple(arg_tys)});
+    launch      = w.app(launch, Defs{w.lit_nat(n_groups), w.lit_nat(n_items), w.annex<gpu::default_stream>(), w.lit_ff(),
+                                     w.tuple()});
+    launch      = w.app(launch, kernel);
+    return w.app(launch, args);
 }
 
 } // namespace
@@ -1627,9 +1655,261 @@ void LowerMapReduce::start() {
     Super::start();
 }
 
+std::string_view LowerMapReduce::keeps_on_host(const App* app) {
+    auto shape_known = [](const Def* shape, nat_t rank, nat_t n) {
+        nat_t total = 1;
+        for (nat_t d = 0; d != n; ++d) {
+            auto l = Lit::isa<nat_t>(shape->proj(rank, d));
+            if (!l) return "doesn't have a lowering-time known output (grid) shape";
+            total *= *l;
+        }
+        return total == 0 ? "has a zero-sized output, skipping GPU lowering" : "";
+    };
+    // A kernel runs on the device with nothing but its arguments, so it cannot read a variable of the host loops
+    // around it.
+    auto captures = "depends on values of the host that a GPU kernel cannot capture";
+
+    if (Axm::isa<btensor::pad>(app)) {
+        auto [Tr, s_in, params, s_out] = app->callee()->as<App>()->uncurry_args<4>();
+        auto rank                      = Lit::isa<nat_t>(Tr->proj(2, 1));
+        if (!rank || !Lit::isa(params->proj(3, 0))) return "doesn't have a lowering-time known rank or mode";
+        if (auto why = std::string_view(shape_known(s_out, *rank, *rank)); !why.empty()) return why;
+        return app->callee()->is_closed() && app->arg(4, 3)->is_closed() ? "" : captures;
+    }
+
+    auto mr    = btensor::MapRedPost::of_btensor(app->callee()->as<App>());
+    auto ranks = mr.ranks();
+    if (!ranks) return "doesn't have lowering-time known rank counts (nis/nps/Ro/Rn)";
+    if (!Check::test_alpha(mr.init_type, mr.To))
+        return "seeds its cells from memory, which the GPU lowering does not support";
+    if (auto why = std::string_view(shape_known(mr.Sr, ranks->nloops(), ranks->ro)); !why.empty()) return why;
+    if (!mr.comb->isa_mut<Lam>() || !mr.post->isa_mut<Lam>())
+        return "doesn't have a lowering-time known combiner/epilogue";
+    return app->callee()->is_closed() ? "" : captures;
+}
+
+static bool holds_buf(const Def* type) {
+    if (Axm::isa<buffer::Buf>(type)) return true;
+    if (auto sigma = type->isa<Sigma>()) return std::ranges::any_of(sigma->ops(), holds_buf);
+    if (auto arr = type->isa<Arr>()) return holds_buf(arr->body());
+    return false;
+}
+
+void LowerMapReduce::escape(const Def* def) {
+    auto type = def->type();
+    if (!type) return;
+    if (Axm::isa<buffer::Buf>(type)) {
+        uses_[def].opaque = true;
+    } else if (def->isa<Tuple>() || def->isa<Pack>()) {
+        for (auto op : def->ops())
+            escape(op);
+    } else if (auto n = Lit::isa(def->arity()); n && *n > 1 && holds_buf(type)) {
+        for (nat_t i = 0; i != *n; ++i)
+            escape(def->proj(*n, i));
+    }
+}
+
+LowerMapReduce::Pos LowerMapReduce::position(const App* op) {
+    auto path = fe::Vector<const App*>();
+    auto base = Pos{op, 0};
+    for (auto cur = op; cur;) {
+        if (auto i = pos_.find(cur); i != pos_.end()) {
+            base = i->second;
+            break;
+        }
+        auto mem = mem::mem_def(cur->arg());
+        if (!mem) {
+            base = pos_[cur] = Pos{cur, 0};
+            break;
+        }
+        path.emplace_back(cur);
+        // Two operations on one memory are no chain: neither is known to run before the other.
+        if (auto [i, ins] = next_.emplace(mem, cur); !ins && i->second != cur) forked_.emplace(mem);
+        auto ex = mem->isa<Extract>();
+        cur     = ex ? ex->tuple()->isa<App>() : mem->isa<App>();
+        if (!cur) base = Pos{mem, 0};
+    }
+    for (auto p : path | std::views::reverse) pos_[p] = base = Pos{base.root, base.depth + 1};
+    return base;
+}
+
+bool LowerMapReduce::analyze() {
+    auto defs = DefVec();
+    auto seen = DefSet();
+    auto todo = DefVec();
+    for (auto mut : old_world().externals().muts())
+        todo.emplace_back(mut);
+    while (!todo.empty()) {
+        auto def = todo.back();
+        todo.pop_back();
+        if (!seen.emplace(def).second) continue;
+        defs.emplace_back(def);
+        for (auto dep : def->deps())
+            todo.emplace_back(dep);
+    }
+
+    // The operand tuples of the operations below, which use their buffers in a known way.
+    auto known = DefSet();
+    for (auto def : defs) {
+        auto app = def->isa<App>();
+        if (!app) continue;
+        auto ins = DefVec();
+        if (Axm::isa<btensor::map_reduce_post>(app)) {
+            auto ranks = btensor::MapRedPost::of_btensor(app->callee()->as<App>()).ranks();
+            if (!ranks) continue;
+            auto [_, dst, is, ps] = app->args<4>();
+            for (auto tuple : {is, ps})
+                if (tuple->isa<Tuple>() || tuple->isa<Pack>()) known.emplace(tuple);
+            for (auto in : is->projs(ranks->nis))
+                ins.emplace_back(in);
+            for (auto in : ps->projs(ranks->nps))
+                ins.emplace_back(in);
+        } else if (Axm::isa<btensor::pad>(app)) {
+            ins.emplace_back(app->arg(4, 2));
+        } else {
+            continue;
+        }
+        known.emplace(app);
+        known.emplace(app->arg());
+        uses_[app->arg(4, 1)].writers.emplace_back(app);
+        bool device = keeps_on_host(app).empty();
+        if (device) kernels_.emplace(app);
+        for (auto in : ins)
+            if (device)
+                uses_[in].kernels.emplace_back(app);
+            else
+                uses_[in].host = true;
+    }
+
+    for (auto def : defs) {
+        if (known.contains(def) || def->isa<Var>()) continue;
+        // Projecting a buffer out of a value does not use the buffer.
+        if (auto ex = def->isa<Extract>(); ex && !ex->tuple()->isa<Tuple>() && !ex->tuple()->isa<Pack>()) continue;
+        for (auto op : def->ops())
+            if (op) escape(op);
+    }
+
+    for (auto kernel : kernels_)
+        position(kernel->as<App>());
+    auto forked = DefSet();
+    for (auto mem : forked_)
+        forked.emplace(pos_.at(next_.at(mem)).root);
+
+    for (const auto& [buf, uses] : uses_) {
+        if (uses.kernels.empty() || uses.opaque || !uses.writers.empty()) continue;
+        auto ex       = buf->isa<Extract>();
+        auto producer = ex && Lit::isa(ex->index()) == 1 && kernels_.contains(ex->tuple()) ? ex->tuple()->as<App>() : nullptr;
+        if (!producer && !Var::isa_tproj(buf).first) continue;
+
+        auto last  = uses.kernels.front();
+        auto where = position(last);
+        auto chain = !forked.contains(where.root) && (!producer || position(producer).root == where.root);
+        for (auto kernel : uses.kernels) {
+            auto pos = position(kernel);
+            chain &= pos.root == where.root;
+            if (pos.depth > where.depth) last = kernel, where = pos;
+        }
+        if (chain) last_[buf] = last;
+    }
+
+    for (auto def : kernels_) {
+        auto kernel = def->as<App>();
+        auto res    = kernel->proj(2, 1);
+        auto dst    = kernel->arg(4, 1);
+        auto alloc  = dst->isa<Extract>() ? Axm::isa<buffer::alloc>(dst->as<Extract>()->tuple()) : nullptr;
+        auto fresh  = false;
+        if (auto i = uses_.find(dst); alloc && i != uses_.end())
+            fresh = i->second.writers.size() == 1 && i->second.kernels.empty() && !i->second.host && !i->second.opaque;
+        auto host = !fresh;
+        if (auto i = uses_.find(res); i != uses_.end()) {
+            const auto& uses = i->second;
+            host |= uses.host || uses.opaque || !uses.writers.empty() || (!uses.kernels.empty() && !last_.contains(res));
+        }
+        if (host)
+            download_.emplace(kernel);
+        else
+            unallocated_.emplace(alloc);
+    }
+    log().d("{} kernels: {} copy their result to the host, {} buffers stay on the device", kernels_.size(),
+            download_.size(), last_.size());
+    return false;
+}
+
+LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty) {
+    auto& w              = new_world();
+    auto site            = Site{};
+    auto [m, g, c]       = w.app(w.annex<gpu::auto_init>(), mem)->projs<3>();
+    auto global_as       = w.annex<gpu::addr_space_global>();
+    auto freed           = DefSet();
+    for (auto buf : bufs) {
+        auto host      = rewrite(buf);
+        auto [r, s, T] = Axm::as<buffer::Buf>(host->type())->args<3>();
+        auto last      = last_.find(buf);
+        auto mirror    = last == last_.end() ? mirrors_.end() : mirrors_.find(buf);
+        auto dptr      = mirror == mirrors_.end() ? nullptr : mirror->second;
+        if (!dptr) {
+            auto copy = w.app(w.app(w.annex<gpu::buf_alloc_copy>(), {r, s, T}), {m, g, host});
+            m         = copy->proj(3, 0);
+            g         = copy->proj(3, 1);
+            dptr      = copy->proj(3, 2);
+            if (last != last_.end()) mirrors_[buf] = dptr;
+        }
+        auto ptr_ty = w.call<mem::Ptr>(Defs{w.arr(s, T), global_as});
+        site.dptrs.emplace_back(dptr->type() == ptr_ty ? dptr : w.call<core::bitcast>(ptr_ty, dptr));
+        site.owns.emplace_back(last == last_.end() || (last->second == app && freed.emplace(buf).second));
+    }
+
+    auto [g2, out] = w.app(w.app(w.annex<gpu::alloc>(gpu::alloc::block), out_ty), g)->projs<2>();
+    auto res       = app->proj(2, 1);
+    auto stays     = last_.contains(res);
+    if (stays) mirrors_[res] = out;
+    site.dptrs.emplace_back(out);
+    site.owns.emplace_back(!stays);
+    site.mem      = w.app(w.annex<gpu::auto_deinit>(), Defs{m, g2, c});
+    site.download = download_.contains(app);
+    return site;
+}
+
 const Def* LowerMapReduce::rewrite_imm_App(const App* app) {
-    if (Axm::isa<btensor::map_reduce_post>(app)) return lower_map_reduce_post(app);
+    if (Axm::isa<btensor::map_reduce_post>(app) || Axm::isa<btensor::pad>(app)) {
+        if (kernels_.contains(app)) return Axm::isa<btensor::pad>(app) ? lower_pad(app) : lower_map_reduce_post(app);
+        if (auto why = keeps_on_host(app); !why.empty() && Axm::isa<btensor::map_reduce_post>(app))
+            log().w("{} {}", app, why);
+    } else if (unallocated_.contains(app)) {
+        auto& w = new_world();
+        return w.tuple({rewrite(app->arg()), w.bot(rewrite(app->type())->proj(2, 1))});
+    }
     return Super::rewrite_imm_App(app);
+}
+
+const Def* LowerMapReduce::lower_pad(const App* app) {
+    auto& w                        = new_world();
+    auto [Tr, s_in, params, s_out] = rewrite(app->callee())->as<App>()->uncurry_args<4>();
+    auto [T, r]                    = Tr->projs<2>();
+    auto [mode, lo, hi]            = params->projs<3>();
+    auto rank                      = Lit::as<nat_t>(r);
+    auto out_dims                  = Vector<nat_t>(rank, [&](size_t d) { return Lit::as<nat_t>(s_out->proj(rank, d)); });
+    auto grid                      = grid_layout(out_dims);
+
+    auto [old_mem, old_dst, old_in, old_value] = app->args<4>();
+    auto site                                  = enter(app, rewrite(old_mem), Defs{old_in}, w.arr(s_out, T));
+    auto arg                                   = w.tuple({site.mem, rewrite(old_dst), w.tuple(site.dptrs)});
+    auto [fun, call]                           = btensor::ds_splice(arg, rewrite(app->type()), "padGpu");
+    auto [fun_mem, host_buf, dptrs]            = fun->var(2, 0)->projs<3>();
+    auto [in_dptr, out_dptr]                   = dptrs->projs<2>();
+
+    auto kernel = build_pad_kernel(w, out_dims, s_in, s_out, lo, Lit::as(mode) != 0, rewrite(old_value),
+                                   in_dptr->type(), out_dptr->type(), grid);
+    if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
+
+    auto frees = DefVec();
+    if (site.owns[0]) frees.emplace_back(in_dptr);
+    if (site.owns[1]) frees.emplace_back(out_dptr);
+    auto after = build_teardown(w, w.tuple({r, s_out, T}), frees, out_dptr, site.download, host_buf, fun->var(2, 1));
+    auto mems  = w.app(w.annex<gpu::auto_init>(), fun_mem);
+    fun->set(true, w.app(launch_kernel(w, kernel, Defs{in_dptr, out_dptr}, grid.n_groups, grid.n_items),
+                         Defs{mems, after}));
+    return call;
 }
 
 static bool writes_at_loops(World& w, const btensor::MapRedPost& mr, nat_t ro, nat_t rn) {
@@ -1967,70 +2247,46 @@ Lam* build_tc_tree_kernel(World& w,
 }
 
 const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
-    auto& w        = new_world();
-    auto mr        = btensor::MapRedPost::of_btensor(rewrite(app->callee())->as<App>());
-    auto Sr        = mr.Sr;
-    auto result_ty = rewrite(app->type());
+    auto& w                     = new_world();
+    auto mr                     = btensor::MapRedPost::of_btensor(rewrite(app->callee())->as<App>());
+    auto Sr                     = mr.Sr;
+    auto [nis_n, nps_n, ro, rr] = *mr.ranks();
+    auto out_dims               = Vector<nat_t>(ro, [&](size_t d) { return Lit::as<nat_t>(Sr->proj(ro + rr, d)); });
+    auto comb_lam               = mr.comb->as_mut<Lam>();
+    auto post_lam               = mr.post->as_mut<Lam>();
 
-    auto ranks = mr.ranks();
-    if (!ranks) {
-        log().w("{} doesn't have lowering-time known rank counts (nis/nps/Ro/Rn)", app);
-        return Super::rewrite_imm_App(app);
-    }
-    if (!Check::test_alpha(mr.init_type, mr.To)) {
-        log().w("{} seeds its cells from memory, which the GPU lowering does not support", app);
-        return Super::rewrite_imm_App(app);
-    }
-    auto [nis_n, nps_n, ro, rr] = *ranks;
+    auto [old_mem, old_dst, old_is, old_ps] = app->args<4>();
+    auto bufs                               = DefVec(old_is->projs(nis_n));
+    for (auto buf : old_ps->projs(nps_n))
+        bufs.emplace_back(buf);
+    auto site = enter(app, rewrite(old_mem), bufs, w.arr(mr.So, mr.Tp));
 
-    Vector<nat_t> out_dims(ro);
-    nat_t out_total = 1;
-    for (nat_t d = 0; d != ro; ++d) {
-        auto l = Lit::isa<nat_t>(Sr->proj(ro + rr, d));
-        if (!l) {
-            log().w("{} doesn't have a lowering-time known output (grid) shape", app);
-            return Super::rewrite_imm_App(app);
-        }
-        out_dims[d] = *l;
-        out_total *= *l;
-    }
-    if (out_total == 0) {
-        log().w("{} has a zero-sized output, skipping GPU lowering", app);
-        return Super::rewrite_imm_App(app);
-    }
-
-    auto comb_lam = mr.comb->isa_mut<Lam>();
-    auto post_lam = mr.post->isa_mut<Lam>();
-    if (!comb_lam || !post_lam) {
-        log().w("{} doesn't have a lowering-time known combiner/epilogue", app);
-        return Super::rewrite_imm_App(app);
-    }
-
-    auto [fun, call] = btensor::ds_splice(rewrite(app->arg()), result_ty, "mapReduceAffGpu");
-    auto [fun_mem, host_buf, new_inputs, new_post_ins] = fun->var(2, 0)->projs<4>();
-    auto cont                                          = fun->var(2, 1);
-
+    auto arg                        = w.tuple({site.mem, rewrite(old_dst), w.tuple(site.dptrs)});
+    auto [fun, call]                = btensor::ds_splice(arg, rewrite(app->type()), "mapReduceAffGpu");
+    auto [fun_mem, host_buf, ptrs]  = fun->var(2, 0)->projs<3>();
+    auto cont                       = fun->var(2, 1);
+    auto dptrs                      = ptrs->projs(nis_n + nps_n + 1);
     auto [h_mem, h_global, h_const] = w.app(w.annex<gpu::auto_init>(), fun_mem)->projs<3>();
+    auto out_global                 = h_global;
+    auto out_dptr                   = dptrs.back();
 
-    auto in_desc = extract_input_desc(nis_n, mr.Ris, mr.Sis, mr.Tis, mr.maps);
-    auto inputs  = alloc_copy_inputs(w, h_mem, h_global, in_desc.rs, in_desc.ss, in_desc.ts, new_inputs);
-
+    auto in_dptrs                   = DefVec(dptrs.begin(), dptrs.begin() + nis_n);
+    auto post_dptrs                 = DefVec(dptrs.begin() + nis_n, dptrs.end() - 1);
+    auto in_desc   = extract_input_desc(nis_n, mr.Ris, mr.Sis, mr.Tis, mr.maps);
     auto post_desc = extract_input_desc(nps_n, mr.Rps, mr.Sps, mr.Tps, mr.post_maps);
-    auto post_inputs
-        = alloc_copy_inputs(w, inputs.mem, inputs.global, post_desc.rs, post_desc.ss, post_desc.ts, new_post_ins);
-
-    auto [out_global, out_dptr] = alloc_output(w, post_inputs.global, mr.Tp, mr.So);
 
     auto global_comb = rebuild_lam_global_mem(comb_lam, mr.To, w.sym("combGlobal"));
     auto global_post = rebuild_lam_global_mem(post_lam, mr.Tp, w.sym("postGlobal"));
 
     Grid grid;
     Lam* kernel           = nullptr;
-    DefVec kernel_in_args = inputs.dptrs;
-    DefVec free_dptrs     = inputs.dptrs;
+    DefVec kernel_in_args = in_dptrs;
+    DefVec free_dptrs;
+    for (size_t i = 0, e = dptrs.size(); i != e; ++i)
+        if (site.owns[i]) free_dptrs.emplace_back(dptrs[i]);
     bool tree             = w.driver().arg_nat("gpu", "pe-tree").value_or(0) != 0;
-    auto in_map           = Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps};
-    auto post_map         = Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps};
+    auto in_map           = Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps};
+    auto post_map         = Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps};
     auto rn               = ro + rr;
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
         // A tree runs one tile per work-group with every warpgroup computing.
@@ -2042,10 +2298,10 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             wg_plan->ws ? ", warp-specialized" : "",
             wg_plan->ctas ? std::format(", persistent over {} CTAs", wg_plan->ctas) : std::string());
         auto Ta          = mr.Tis->proj(2, 0);
-        auto a_point     = Axm::expect<mem::Ptr>(inputs.dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
-        auto b_point     = Axm::expect<mem::Ptr>(inputs.dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
+        auto a_point     = Axm::expect<mem::Ptr>(in_dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
+        auto b_point     = Axm::expect<mem::Ptr>(in_dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
         auto [g1, map_a] = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), a_point),
-                                 {out_global, inputs.dptrs[0], w.lit_nat(wg_plan->M), w.lit_nat(wg_plan->K),
+                                 {out_global, in_dptrs[0], w.lit_nat(wg_plan->M), w.lit_nat(wg_plan->K),
                                   w.lit_nat(wg_plan->BM), w.lit_nat(64)})
                                ->projs<2>();
         nat_t b_rows     = wg_plan->b_k_major ? wg_plan->N : wg_plan->K;
@@ -2053,7 +2309,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         nat_t b_box_rows = wg_plan->b_k_major ? wg_plan->BN : 64;
         auto [g2, map_b]
             = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), b_point),
-                    {g1, inputs.dptrs[1], w.lit_nat(b_rows), w.lit_nat(b_cols), w.lit_nat(b_box_rows), w.lit_nat(64)})
+                    {g1, in_dptrs[1], w.lit_nat(b_rows), w.lit_nat(b_cols), w.lit_nat(b_box_rows), w.lit_nat(64)})
                   ->projs<2>();
         out_global     = g2;
         kernel_in_args = {map_a, map_b};
@@ -2077,7 +2333,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         grid    = tc_plan->grid();
         auto tt = TcTree{0,           tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,
                          tc_plan->WX, tc_plan->Stages, tc_plan->N,  8,           tc_plan->is_bf16};
-        DefVec in_tys(inputs.dptrs.size(), [&](size_t i) { return inputs.dptrs[i]->type(); });
+        DefVec in_tys(in_dptrs.size(), [&](size_t i) { return in_dptrs[i]->type(); });
         kernel = tree ? build_tc_tree_kernel(w, tt, in_tys, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map,
                                              global_post, out_dptr, grid)
                       : build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
@@ -2116,47 +2372,35 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
         grid   = plan->grid();
         kernel = build_simt_kernel(w, *plan, mr.Ro, Sr, mr.So,
-                                   Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,
-                                   global_comb, Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
+                                   Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,
+                                   global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps},
                                    global_post, out_dptr, grid);
     } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb)) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);
         grid   = rplan->grid();
         kernel = build_simt_reduce_kernel(
-            w, *rplan, mr.Ro, out_dims, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.To,
-            mr.map_out, mr.init, global_comb, Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
+            w, *rplan, mr.Ro, out_dims, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.To,
+            mr.map_out, mr.init, global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps},
             global_post, out_dptr, grid);
     } else {
         grid   = grid_layout(out_dims);
         kernel = build_kernel(w, mr.Ro, rr, out_dims, Sr, mr.So,
-                              Mapped{in_desc.rs, in_desc.ss, inputs.dptrs, in_desc.maps}, mr.To, mr.map_out, mr.init,
-                              global_comb, Mapped{post_desc.rs, post_desc.ss, post_inputs.dptrs, post_desc.maps},
+                              Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.To, mr.map_out, mr.init,
+                              global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps},
                               global_post, mr.Tp, out_dptr, grid);
     }
 
-    // A kernel runs on the device with nothing but its arguments, so it cannot read a variable of the host loops
-    // around it.
-    if (!kernel->is_closed()) {
-        log().w("{} depends on values of the host that a GPU kernel cannot capture", app);
-        return Super::rewrite_imm_App(app);
-    }
+    if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
 
     DefVec kernel_args = kernel_in_args;
-    kernel_args.insert(kernel_args.end(), post_inputs.dptrs.begin(), post_inputs.dptrs.end());
+    kernel_args.insert(kernel_args.end(), post_dptrs.begin(), post_dptrs.end());
     kernel_args.push_back(out_dptr);
-    DefVec kernel_arg_tys(kernel_args.size(), [&](size_t i) { return kernel_args[i]->type(); });
 
-    auto launch = w.app(w.annex<gpu::launch>(), Defs{w.lit_nat(kernel_args.size()), w.tuple(kernel_arg_tys)});
-    launch      = w.app(launch, Defs{w.lit_nat(grid.n_groups), w.lit_nat(grid.n_items), w.annex<gpu::default_stream>(),
-                                     w.lit_ff(), w.tuple()});
-    launch      = w.app(launch, kernel);
-    launch      = w.app(launch, kernel_args);
-
-    auto after_launch = build_teardown(w, mr.Ro, mr.So, mr.Tp, free_dptrs, post_inputs.dptrs, out_dptr, host_buf, cont);
-    auto launch_call  = w.app(launch, Defs{w.tuple({post_inputs.mem, out_global, h_const}), after_launch});
-    fun->set(true, launch_call);
-
+    auto after
+        = build_teardown(w, w.tuple({mr.Ro, mr.So, mr.Tp}), free_dptrs, out_dptr, site.download, host_buf, cont);
+    fun->set(true, w.app(launch_kernel(w, kernel, kernel_args, grid.n_groups, grid.n_items),
+                         Defs{w.tuple({h_mem, out_global, h_const}), after}));
     return call;
 }
 
