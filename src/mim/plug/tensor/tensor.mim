@@ -2883,7 +2883,7 @@ anx lam generic_facts {nis Rn: Nat} (Ro wdim: Nat, reads units: «nis; «Rn; Boo
         let i = core.idx2nat j;
         core.select (core.select (r == wdim, core.select (at reads i wdim, core.select (at units i wdim, ff, tt), ff), ff), last i r, r);
     let op    = λ (a: Nat) (b: Nat): Bool =
-        core.select (at reads a (Ro - 2), core.select (at reads a (Ro - 1), ff, core.select (at units b (Ro - 1), core.select (at reads b (Ro - 2), ff, tt), ff)), ff);
+        core.select (at reads a (Ro - 2), core.select (at reads a (Ro - 1), ff, core.select (at reads b (Ro - 1), core.select (at reads b (Ro - 2), ff, tt), ff)), ff);
     let outer = core.select (nis == 2, core.select (Ro < 2, ff, core.select (op 0 1, tt, op 1 0)), ff);
     (all (Rn - 1), all (Ro - 1), vec.fold.l step (wdim, ‹i: nis; i›), outer);
 
@@ -2960,8 +2960,12 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
     let few    = core.select (m_ext <= 16 * mr, tt, core.select (b_size <= cache, tt, core.select (m_ext <= 64 * mr, core.select (alias, ff, tt), ff)));
     // An edge tile over a run-time extent reads whole panels, so B is packed whenever a shape is unknown.
     let known  = core.select (dyn#(core.idx 0 Rn m_ax), ff, core.select (dyn#(core.idx 0 Rn n_ax), ff, core.select (dyn#(core.idx 0 Rn k_ax), ff, tt)));
+    // A window that slides along a loop before `M` besides the batch (a convolution's input over its rows) packs once its rows span several register tiles: measured on Zen 5, 2.3-5 times faster from 112 columns on and even up to 56.
+    let slides = vec.fold.r @(Nat, Idx Rn) @Rn
+        (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d < m_ax, core.select (dep#b#d, core.select (dep#a#d, acc, acc + 1), acc), acc)) (‹d: Rn; d›, 0);
+    let window = core.select (1 < slides, 2 * nr < n_ext, ff);
     // A strided read along `N` (a strided convolution's input) packs, so the gather happens once per panel.
-    let keep_b = core.select (swap, ff, core.select (known, core.select (pack_b_o == 0, core.select (unit_b, few, ff), pack_b_o == 2), ff));
+    let keep_b = core.select (swap, ff, core.select (known, core.select (pack_b_o == 0, core.select (unit_b, core.select (window, ff, few), ff), pack_b_o == 2), ff));
     // With only `M` unknown, a few rows of `A` branch to an unpacked `B` at run time.
     let m_dyn  = core.select (swap, ff, core.select (dyn#(core.idx 0 Rn n_ax), ff, core.select (dyn#(core.idx 0 Rn k_ax), ff,
                  core.select (pack_b_o == 0, core.select (unit_b, core.select (b_size <= cache, ff, dyn#(core.idx 0 Rn m_ax)), ff), ff))));
