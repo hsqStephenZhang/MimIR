@@ -1796,12 +1796,23 @@ bool LowerMapReduce::analyze() {
     for (auto mem : forked_)
         forked.emplace(pos_.at(next_.at(mem)).root);
 
+    // A kernel's destination that nothing else mentions cannot be read or written behind the kernel's back.
+    auto fresh = [&](const App* kernel) -> const App* {
+        auto dst   = kernel->arg(4, 1)->isa<Extract>();
+        auto alloc = dst ? Axm::isa<buffer::alloc>(dst->tuple()) : nullptr;
+        auto uses  = alloc ? fe::lookup(uses_, dst) : nullptr;
+        bool sole  = uses && uses->writers.size() == 1 && uses->kernels.empty() && !uses->host && !uses->opaque;
+        return sole ? dst->tuple()->as<App>() : nullptr;
+    };
+
     for (const auto& [buf, uses] : uses_) {
         if (uses.kernels.empty() || uses.opaque || !uses.writers.empty()) continue;
         auto ex = buf->isa<Extract>();
         auto producer
             = ex && Lit::isa(ex->index()) == 1 && kernels_.contains(ex->tuple()) ? ex->tuple()->as<App>() : nullptr;
-        if (!producer && !Var::isa_tproj(buf).first) continue;
+        // A parameter of a closed function has no other name within it.
+        auto var = Var::isa_tproj(buf).first;
+        if (producer ? !fresh(producer) : !var || !var->binder()->is_closed()) continue;
 
         auto last  = uses.kernels.front();
         auto where = position(last);
@@ -1817,21 +1828,15 @@ bool LowerMapReduce::analyze() {
     for (auto def : kernels_) {
         auto kernel = def->as<App>();
         auto res    = kernel->proj(2, 1);
-        auto dst    = kernel->arg(4, 1);
-        auto alloc  = dst->isa<Extract>() ? Axm::isa<buffer::alloc>(dst->as<Extract>()->tuple()) : nullptr;
-        auto fresh  = false;
-        if (auto i = uses_.find(dst); alloc && i != uses_.end())
-            fresh = i->second.writers.size() == 1 && i->second.kernels.empty() && !i->second.host && !i->second.opaque;
-        auto host = !fresh;
-        if (auto i = uses_.find(res); i != uses_.end()) {
-            const auto& uses = i->second;
-            host
-                |= uses.host || uses.opaque || !uses.writers.empty() || (!uses.kernels.empty() && !last_.contains(res));
-        }
-        if (host)
-            download_.emplace(kernel);
-        else
+        auto alloc  = fresh(kernel);
+        auto uses   = fe::lookup(uses_, res);
+        bool host   = uses
+                   && (uses->host || uses->opaque || !uses->writers.empty()
+                       || (!uses->kernels.empty() && !last_.contains(res)));
+        if (alloc && !host)
             unallocated_.emplace(alloc);
+        else
+            download_.emplace(kernel);
     }
     log().i("{} kernels: {} copy their result to the host, {} buffers stay on the device", kernels_.size(),
             download_.size(), last_.size());
