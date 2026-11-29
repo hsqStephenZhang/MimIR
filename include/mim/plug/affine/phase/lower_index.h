@@ -67,9 +67,10 @@ private:
     const Def* mem_ = nullptr;
     Domain dom_;
 
-    /// Rewritten access-map lams, keyed by `f` and then `sin`: shared annex lams like `tensor.proj_map` are reached
-    /// from `affine.map`s over different domains, and a fold only holds for the extents that justified it.
-    DefMap<DefMap<Lam*>> specialized_;
+    /// Rewritten access-map lams, keyed by `f`, then `sin`, then the memory type: shared annex lams like
+    /// `tensor.proj_map` are reached from `affine.map`s over different domains, and a fold only holds for the extents
+    /// that justified it.
+    DefMap<DefMap<DefMap<Lam*>>> specialized_;
     DefMap<Lam*> etas_;
 };
 

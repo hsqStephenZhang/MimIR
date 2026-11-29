@@ -11,7 +11,7 @@
 // in the default `embed` mode its definition is spliced into the host module (issue #486).
 // HOST: define{{.*}}@mim_cu_check
 // HOST: define i32 @main(
-// HOST-DAG: call i8* @malloc(i64 4)
+// HOST-DAG: .slot = alloca
 // HOST-DAG: call i32 @cuInit(i32 0)
 // HOST-DAG: call i32 @cuCtxCreate
 // HOST-DAG: call i32 @cuModuleLoad
@@ -21,7 +21,6 @@
 // HOST: call i32 @cuLaunchKernel
 // HOST: call i32 @cuMemcpyDtoH
 // HOST: call i32 @cuMemFree
-// HOST-DAG: call void @free
 // HOST-DAG: call i32 @cuModuleUnload
 // HOST-DAG: call i32 @cuCtxDestroy
 // HOST: ret i32

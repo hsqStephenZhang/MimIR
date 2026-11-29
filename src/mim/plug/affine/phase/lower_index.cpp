@@ -362,20 +362,21 @@ const Def* LowerIndex::rewrite_imm_App(const App* app) {
 
         Lam* idx_map_lam = nullptr;
         Lam* rw_idx_lam  = nullptr;
-        if (auto it = specialized_[f_lam].find(sin); it != specialized_[f_lam].end()) {
+        // A host loop and a kernel may share one map, each threading its own memory.
+        const auto& of_mem = specialized_[f_lam][sin];
+        if (auto it = of_mem.find(mem->type()); it != of_mem.end()) {
             idx_map_lam = it->second;
         } else if (auto idx_lam = lookup(f_lam)) {
             // Anything already carrying a mem was rewritten for a *different* `sin` and gets its own specialization
             // below; anything else was rewritten as part of an annex and needs the mem parameter added.
-            if (auto mut = idx_lam->isa_mut<Lam>();
-                !(mut && mut->num_vars() == 2 && mut->var(2, 0)->type() == mem->type()))
+            if (auto mut = idx_lam->isa_mut<Lam>(); !(mut && mut->num_vars() == 2 && core::isa_mem(mut->var(2, 0))))
                 rw_idx_lam = idx_lam->as_mut<Lam>();
         }
         if (!idx_map_lam) {
             auto lam_pi = rewrite(f_lam->type())->as<Pi>();
 
-            idx_map_lam              = w.mut_lam(w.pi({mem->type(), lam_pi->dom()}, {mem->type(), lam_pi->codom()}));
-            specialized_[f_lam][sin] = idx_map_lam;
+            idx_map_lam = w.mut_lam(w.pi({mem->type(), lam_pi->dom()}, {mem->type(), lam_pi->codom()}));
+            specialized_[f_lam][sin][mem->type()] = idx_map_lam;
             if (!lookup(f_lam)) map(f_lam, idx_map_lam);
 
             push();

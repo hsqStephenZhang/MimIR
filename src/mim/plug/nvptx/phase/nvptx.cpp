@@ -42,7 +42,6 @@ public:
     void find_kernels(const Def*);
 
     std::string prepare() override;
-    void emit_epilogue(Lam*) override;
 
     std::optional<std::string> isa_targetspecific_intrinsic(ll::BB&, const Def*) final;
 
@@ -55,10 +54,13 @@ private:
     static constexpr std::string_view fatbin_name_       = "@.fatbin";
     static constexpr std::string_view kernel_array_name_ = "@.mimir_kernels";
     static constexpr std::string_view kernel_name_prefix = "@.kname.";
+    static constexpr std::string_view session_name_      = "@.mimir_gpu_session";
 
     void emit_cu_error_handling(ll::BB&, const std::string&);
     void emit_gpu_setup(ll::BB&, const std::string& name);
     void emit_gpu_teardown(ll::BB&, const std::string& name);
+    /// Defines the function that sets the GPU up on its first call and only makes the context current afterwards.
+    void emit_gpu_session();
 
     std::optional<std::string> device_fatbin_file_;
     std::map<std::string, u64> dynamic_shared_;
@@ -66,8 +68,9 @@ private:
     bool cu_globals_declared_ = false;
 
     DefSet analyzed_;
-    /// Externals wrapped in their own GPU setup/teardown - see HostEmitter::start().
+    /// Externals that enter the GPU session of the process - see HostEmitter::start().
     LamSet gpu_externals_;
+    bool session_emitted_ = false;
 };
 
 class DeviceEmitter : public ll::Emitter {
@@ -323,21 +326,36 @@ void HostEmitter::emit_gpu_teardown(ll::BB& bb, const std::string& name) {
     emit_cu_error_handling(bb, name + "_ctx_destroy_res");
 }
 
-std::string HostEmitter::prepare() {
-    auto name = Super::prepare();
-    // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
-    if (gpu_externals_.contains(root())) emit_gpu_setup(lam2bb_[root()], "%" + root()->unique_name());
-    return name;
+void HostEmitter::emit_gpu_session() {
+    if (std::exchange(session_emitted_, true)) return;
+
+    auto setup = ll::BB();
+    emit_gpu_setup(setup, "%setup");
+    declare("i32 @cuCtxSetCurrent(ptr)");
+
+    std::println(func_impls_, "define internal void {}() {{", session_name_);
+    std::println(func_impls_, "entry:");
+    std::println(func_impls_, "    %ctx = load ptr, ptr {}", ctx_name_);
+    std::println(func_impls_, "    %live = icmp ne ptr %ctx, null");
+    std::println(func_impls_, "    br i1 %live, label %current, label %setup");
+    std::println(func_impls_, "current:");
+    std::println(func_impls_, "    %res = call i32 @cuCtxSetCurrent(ptr %ctx)");
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %res)");
+    std::println(func_impls_, "    ret void");
+    std::println(func_impls_, "setup:");
+    for (const auto& part : setup.body())
+        std::println(func_impls_, "    {}", part.str());
+    std::println(func_impls_, "    ret void");
+    std::println(func_impls_, "}}\n");
 }
 
-void HostEmitter::emit_epilogue(Lam* lam) {
-    // Must run first to force emission of the return value's own dependencies (e.g. gpu.free) into bb.body().
-    Super::emit_epilogue(lam);
-    if (gpu_externals_.contains(root())) {
-        // lam, not root(): a function can have several return blocks, and LLVM names are function-scoped.
-        if (auto app = lam->body()->isa<App>(); app && app->callee() == root()->ret_var())
-            emit_gpu_teardown(lam2bb_[lam], "%" + lam->unique_name());
-    }
+std::string HostEmitter::prepare() {
+    bool gpu = gpu_externals_.contains(root());
+    if (gpu) emit_gpu_session();
+    auto name = Super::prepare();
+    // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
+    if (gpu) std::print(lam2bb_[root()].body().emplace_back(), "call void {}()", session_name_);
+    return name;
 }
 
 std::string HostEmitter::convert(const Def* type, bool simd) {

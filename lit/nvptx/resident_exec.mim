@@ -1,0 +1,48 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t_tree.ll %t_tree_dev.ll %t_tree
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=INIT
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/resident_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t_tree.ll -X nvptx:o-dev=%t_tree_dev.ll 2>&1 | %FileCheck %s
+// RUN: %FileCheck %s --input-file=%t_tree.ll --check-prefix=HOST
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/resident_aux.cpp %t_tree.ll -lcuda -o %t_tree -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t_tree %}
+
+// A buffer that only kernels read stays on the device: each parameter is uploaded once and only what the host reads
+// comes back.
+// CHECK: 10 kernels: 4 copy their result to the host, 13 buffers stay on the device
+// HOST-COUNT-7: call i32 @cuMemcpyHtoD_v2
+// HOST-NOT: call i32 @cuMemcpyHtoD_v2
+
+// The device is set up by the first call and stays for the process.
+// INIT-NOT: call i32 @cuCtxDestroy
+// INIT: call i32 @cuInit(i32 0)
+// INIT-NOT: call i32 @cuInit(i32 0)
+// INIT-NOT: call i32 @cuCtxDestroy
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let M   = tensor.Tensor 2 (48, 48) F32;
+
+extern fun chain (a b: M): M =
+    let y = tensor.product_2d R (a, b);
+    let z = tensor.product_2d R (y, b);
+    return (tensor.product_2d R (z, b));
+
+// The padded product never leaves the device: a constant pad, then a replicating one.
+extern fun padded (a b: M): tensor.Tensor 2 (53, 51) F32 =
+    let y = tensor.product_2d R (a, b);
+    let p = tensor.pad (48, 48) (0, (1, 2), (3, 0)) (y, 7.0:F32);
+    let q = tensor.pad (52, 50) (1, (1, 0), (0, 1)) (p, 0:F32);
+    return (tensor.unary (λ (x: F32): F32 = math.arith.mul 0 (x, 2.0:F32)) q);
+
+// The host reads `y` for an epilogue with `s`, which no kernel can capture, while a kernel multiplies `y` on.
+extern fun both (a b: M, s: F32): M =
+    let y = tensor.product_2d R (a, b);
+    let h = tensor.unary (λ (x: F32): F32 = math.arith.mul 0 (x, s)) y;
+    let g = tensor.product_2d R (y, a);
+    return (tensor.product_2d R (h, g));

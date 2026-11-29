@@ -20,7 +20,6 @@
 // HOST: call i32 @cuMemcpyDtoH
 // HOST: call i32 @cuMemFree
 // HOST: call i32 @cuMemFree
-// HOST-DAG: call void @free
 // HOST-DAG: call i32 @cuModuleUnload
 // HOST-DAG: call i32 @cuCtxDestroy
 // HOST: ret i32

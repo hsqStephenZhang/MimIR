@@ -6,6 +6,8 @@
 
 #include <mim/tuple.h>
 
+#include <mim/plug/gpu/gpu.h>
+
 namespace mim::plug::mem {
 
 namespace {
@@ -94,7 +96,8 @@ void EscapeAnalysis::leave() {
         // A pointer stored into memory may be loaded again anywhere.
         if (auto store = Axm::isa<mem::store>(op)) {
             escape(store->arg(3, 2));
-        } else if (!Axm::isa<mem::load>(op) && !freed_alloc(op)) {
+        } else if (!Axm::isa<mem::load>(op) && !freed_alloc(op) && !Axm::isa<gpu::copy_to_host>(op)
+                   && !Axm::isa<gpu::copy_to_device>(op)) {
             escape(op->callee());
             escape(op->arg());
         }

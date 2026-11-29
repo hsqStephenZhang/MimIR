@@ -13,10 +13,10 @@ namespace mim::plug::mem {
 /// The *home* of an allocation is the Lam on whose memory chain it sits.
 /// An allocation *escapes* if it flows into the data of a tail call - returned, or handed to a callee or continuation -
 /// or if an escaping Lam mentions it.
-/// Any op but `mem.load`, the address of a `mem.store`, and a `mem.free` of the allocation itself may retain the
-/// pointers it is handed, so they escape there. A Lam escapes if its use is *unknown* - it is used as a value - or if
-/// an escaping Lam jumps to it. An axiom in control position is assumed to only pass control on to the continuations it
-/// receives.
+/// Any op but `mem.load`, the address of a `mem.store`, a `mem.free` of the allocation itself, and a copy between host
+/// and device may retain the pointers it is handed, so they escape there. A Lam escapes if its use is *unknown* - it is
+/// used as a value - or if an escaping Lam jumps to it. An axiom in control position is assumed to only pass control on
+/// to the continuations it receives.
 ///
 /// A buffer-typed parameter of a Lam takes on the value its known call sites pass, as in SCCP.
 /// An external Lam has unknown call sites, so whatever is passed to it escapes.

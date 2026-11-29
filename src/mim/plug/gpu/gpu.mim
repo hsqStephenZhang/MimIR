@@ -74,6 +74,7 @@ axm deinit: [mem.M 0, GlobalM, ConstM] → mem.M 0;
 /// The compiler-inserted counterparts of gpu.init / gpu.deinit.
 /// gpu.lower_btensor_map_reduce uses these instead of calling gpu.init / gpu.deinit directly, so a
 /// backend can recognize and collapse the sessions it creates without touching one that the user opened by hand.
+/// The `nvptx` backend sets the device up on the first call of a function that uses them and keeps it for the process.
 axm auto_init: mem.M 0 → [mem.M 0, GlobalM, ConstM];
 axm auto_deinit: [mem.M 0, GlobalM, ConstM] → mem.M 0;
 ///
@@ -368,8 +369,10 @@ axm split_apply: compile.Phase;
 ///
 /// ### lower_btensor_map_reduce
 ///
-/// Lowers `btensor.map_reduce_post` to a kernel launch; skipped if the program already contains an
+/// Lowers `btensor.map_reduce_post` and `btensor.pad` to kernel launches; skipped if the program already contains an
 /// explicit `init`.
+/// A buffer that only kernels on one memory chain read stays on the device between them, and a result returns to the
+/// host only if the host reads it.
 ///
 axm lower_btensor_map_reduce: compile.Phase;
 ///
