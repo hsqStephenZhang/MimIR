@@ -1208,6 +1208,14 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         uses_libdevice = true;
         bb.assign(name, "call {} @{}({} {})", type, libdevice_func_name, type, arg);
         return name;
+    } else if (auto er = Axm::isa<math::er>(def)) {
+        auto arg  = emit(er->arg());
+        auto type = convert(er->type());
+        auto func = er.id() == math::er::f ? "__nv_erf"s : "__nv_erfc"s;
+        func += ll::detail::math_suffix(er->type());
+        declare("{} @{}({})", type, func, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
     } else if (auto exp = Axm::isa<math::exp>(def)) {
         auto arg       = emit(exp->arg());
         auto type      = convert(exp->arg()->type());
