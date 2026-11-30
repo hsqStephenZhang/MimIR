@@ -33,8 +33,13 @@ bool FreeLocals::analyze() {
 
         const auto nest = Nest(old_world(), roots);
         mentions(nest.root());
-        for (auto [lam, alloc] : shared)
-            place(nest[lam], nest[lam], alloc);
+        for (auto [lam, alloc] : shared) {
+            // A continuation outside the home holds the buffer where no free below the home can wait for it.
+            bool outside = std::ranges::any_of(escape_.held(), [&](const auto& held) {
+                return held.second.contains(alloc) && !lam->nests(held.first);
+            });
+            if (!outside) place(nest[lam], nest[lam], alloc);
+        }
     }
 
     log().d("free_locals: frees before {} ops, on {} edges", frees_.size(), edges_.size());

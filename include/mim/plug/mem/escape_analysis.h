@@ -46,6 +46,8 @@ public:
     bool escaping(Lam* lam) const { return escaping_.contains(lam); }
     /// Is the local @p alloc only mentioned on its home's own memory chain?
     bool confined(const Def* alloc) const { return !shared_.contains(alloc); }
+    /// Per continuation a call returns to: the allocations the call lent.
+    const LamMap<DefSet>& held() const { return held_; }
     /// The allocations a call lent to a function that returns to @p lam.
     const DefSet* held(Lam* lam) const {
         auto i = held_.find(lam);
