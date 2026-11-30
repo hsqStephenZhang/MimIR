@@ -1,0 +1,18 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+
+// A linear layer's weight is contiguous along the reduction, which the tree loads fastest; the kernel takes the other layout.
+// CHECK-DAG: tile the contraction over (64, 96, 128) on GPU with gpu.simt_run
+// CHECK-DAG: tile the contraction over (64, 128, 96) on GPU with gpu.simt_tiled_kernel_v4
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun linear (x: tensor.Tensor 2 (64, 128) F32, w: tensor.Tensor 2 (96, 128) F32): tensor.Tensor 2 (64, 96) F32 =
+    return (tensor.product_2d R (x, tensor.transpose_2d w));
+
+extern fun plain (x: tensor.Tensor 2 (64, 96) F32, w: tensor.Tensor 2 (96, 128) F32): tensor.Tensor 2 (64, 128) F32 =
+    return (tensor.product_2d R (x, w));

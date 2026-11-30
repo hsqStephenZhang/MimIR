@@ -71,7 +71,7 @@ static void reg_phases(Flags2Phases& phases) {
 
 // clang-format off
 static constexpr PluginArg known_args[] = {
-    {"pe-tree=<n>", "Run the SIMT contraction and reduction kernels as `tensor.SchedTree`s through `gpu.simt_run` (`0` by default; `1` without split-K and 4-wide accesses)."},
+    {"pe-tree=<n>", "Run the SIMT contraction and reduction kernels as `tensor.SchedTree`s through `gpu.simt_run`: `1` always (without split-K and 4-wide accesses), `0` never; by default only a contraction whose second input is contiguous along the reduction."},
     {"resident=<names>", "Keep the device copy of every parameter of an external function whose name starts with one of the comma-separated `names` for the whole process: uploaded at the first call, never freed, and assumed not to change on the host."},
     {"reduce-cells=<n>", "A reduction of at least `n` cells runs one thread per cell instead of a block per cell reducing in parallel (`8192` by default)."},
     {"pe-simt=<n>", "Lower static GPU contractions through the compositional SIMT PE combinators (`1` on by default, `0` to fall back to the 1-thread-per-output kernel)."},

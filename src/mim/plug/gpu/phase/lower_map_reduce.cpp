@@ -934,7 +934,7 @@ Lam* build_wgmma_kernel(World& w,
 struct SimtPlan {
     nat_t B, M, N, K;
     nat_t BM, BN, BK, TM, TN, Pad, Dbuf, Split;
-    bool vec4, a_v4, b_v4;
+    bool vec4, a_v4, b_v4, b_k4;
     Vector<nat_t> batch_dims;
 
     Grid grid() const {
@@ -1103,11 +1103,12 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
 
     bool a_v4 = vec4 && is_inner_contig(0, ro, K);
     bool b_v4 = vec4 && is_inner_contig(1, n_ax, N);
+    bool b_k4 = vec4 && !b_v4 && is_inner_contig(1, ro, K);
 
     if (auto s = w.driver().arg_nat("gpu", "split-k")) split = *s;
     if (!vec4 || !split_ok || split == 0 || K % (bk * split) != 0) split = 1;
 
-    return SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, pad, dbuf, split, vec4, a_v4, b_v4, std::move(batch_dims)};
+    return SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, pad, dbuf, split, vec4, a_v4, b_v4, b_k4, std::move(batch_dims)};
 }
 
 /// Builds a shared-memory + register-tiled SIMT contraction kernel via `gpu.simt_tiled_kernel`.
@@ -2414,7 +2415,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     DefVec free_dptrs;
     for (size_t i = 0, e = dptrs.size(); i != e; ++i)
         if (site.owns[i]) free_dptrs.emplace_back(dptrs[i]);
-    bool tree     = w.driver().arg_nat("gpu", "pe-tree").value_or(0) != 0;
+    auto pe_tree  = w.driver().arg_nat("gpu", "pe-tree");
+    bool tree     = pe_tree.value_or(0) != 0;
     auto in_map   = Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps};
     auto post_map = Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps};
     auto rn       = ro + rr;
@@ -2468,8 +2470,11 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                                              global_post, out_dptr, grid)
                       : build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
                                         out_dptr, grid);
-    } else if (tree) {
-        if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n))) {
+    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
+               // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
+               // kernel.
+               plan && (tree || (!pe_tree && plan->a_v4 && plan->b_k4))) {
+        {
             auto p = *plan;
             log().i(
                 "tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, split={})",
@@ -2482,8 +2487,10 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             grid   = p.grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
                                        nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1);
-        } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
-                   rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
+        }
+    } else if (tree) {
+        if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
+            rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
             // `simt_reduce_tree` reduces the last loop only, and `build_tree_kernel` writes a cell at its loops.
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
