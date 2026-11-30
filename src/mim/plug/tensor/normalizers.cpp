@@ -598,6 +598,168 @@ std::optional<u64> aff_last_dim(const Def* aff, const Def* n, const Def* m) {
     return loop;
 }
 
+namespace {
+
+/// Rewrites the divisions and remainders of an `AffE` that the extents of its loops decide.
+class AffDigits {
+public:
+    using E = AffE_ctor;
+
+    struct Lin {
+        std::vector<u64> coefs;
+        u64 offset = 0;
+    };
+
+    AffDigits(World& w, const Def* n, const Def* s, std::vector<std::optional<u64>> extents)
+        : w_(w)
+        , n_(n)
+        , s_(s)
+        , extents_(std::move(extents)) {}
+
+    const Def* build(const Def* e) {
+        auto inj = decode(e);
+        if (!inj || inj->index() < E::Add) return e;
+        if (divides(e))
+            if (auto l = lin(e)) return emit(*l);
+        auto v = inj->value();
+        auto x = build(v->proj(2, 0));
+        auto y = inj->index() == E::Add || inj->index() == E::Sub ? build(v->proj(2, 1)) : v->proj(2, 1);
+        if (x == v->proj(2, 0) && y == v->proj(2, 1)) return e;
+        switch (inj->index()) {
+            case E::Add: return ctor<tensor::aff_add>({x, y});
+            case E::Sub: return ctor<tensor::aff_sub>({x, y});
+            case E::Mul: return ctor<tensor::aff_mul>({x, y});
+            case E::FDiv: return ctor<tensor::aff_fdiv>({x, y});
+            case E::CDiv: return ctor<tensor::aff_cdiv>({x, y});
+            default: return ctor<tensor::aff_mod>({x, y});
+        }
+    }
+
+private:
+    static const Inj* decode(const Def* e) {
+        auto name = e->isa<Name>();
+        return name ? name->op()->isa<Inj>() : nullptr;
+    }
+
+    static std::optional<u64> num(const Def* k) {
+        auto inj = decode(k);
+        return inj && inj->index() == AffK_ctor::Num ? Lit::isa(inj->value()) : std::nullopt;
+    }
+
+    bool divides(const Def* e) const {
+        auto inj = decode(e);
+        if (!inj || inj->index() < E::Add) return false;
+        if (inj->index() == E::FDiv || inj->index() == E::Mod) return true;
+        auto v = inj->value();
+        return divides(v->proj(2, 0)) || ((inj->index() == E::Add || inj->index() == E::Sub) && divides(v->proj(2, 1)));
+    }
+
+    std::optional<Lin> lin(const Def* e) const {
+        auto inj = decode(e);
+        if (!inj) return {};
+        auto v   = inj->value();
+        auto res = Lin{std::vector<u64>(extents_.size(), 0), 0};
+        switch (inj->index()) {
+            case E::Dim: {
+                auto k = Lit::isa(v);
+                if (!k || *k >= extents_.size()) return {};
+                res.coefs[*k] = 1;
+                return res;
+            }
+            case E::Lit: {
+                auto c = Lit::isa(v);
+                if (!c) return {};
+                res.offset = *c;
+                return res;
+            }
+            case E::Add: {
+                auto x = lin(v->proj(2, 0)), y = lin(v->proj(2, 1));
+                if (!x || !y) return {};
+                for (size_t i = 0; i != extents_.size(); ++i)
+                    res.coefs[i] = x->coefs[i] + y->coefs[i];
+                res.offset = x->offset + y->offset;
+                return res;
+            }
+            case E::Mul:
+            case E::FDiv:
+            case E::Mod: {
+                auto x = lin(v->proj(2, 0));
+                auto c = num(v->proj(2, 1));
+                if (!x || !c) return {};
+                if (inj->index() == E::Mul) {
+                    for (auto& coef : x->coefs)
+                        coef *= *c;
+                    x->offset *= *c;
+                    return x;
+                }
+                if (*c == 0) return {};
+                // `c·a + b` with `0 ≤ b < c` has the quotient `a` and the remainder `b`.
+                auto quot = res, rem = res;
+                quot.offset = x->offset / *c, rem.offset = x->offset % *c;
+                auto hi = rem.offset;
+                for (size_t i = 0; i != extents_.size(); ++i) {
+                    if (x->coefs[i] % *c == 0) {
+                        quot.coefs[i] = x->coefs[i] / *c;
+                    } else {
+                        if (!extents_[i] || *extents_[i] == 0) return {};
+                        rem.coefs[i] = x->coefs[i];
+                        hi += x->coefs[i] * (*extents_[i] - 1);
+                    }
+                }
+                if (hi >= *c) return {};
+                return inj->index() == E::FDiv ? quot : rem;
+            }
+            default: return {};
+        }
+    }
+
+    const Def* emit(const Lin& l) {
+        const Def* res = nullptr;
+        auto add       = [&](const Def* x) { res = res ? ctor<tensor::aff_add>({res, x}) : x; };
+        for (size_t i = 0; i != l.coefs.size(); ++i) {
+            if (l.coefs[i] == 0) continue;
+            auto dim = ctor<tensor::aff_dim>(w_.lit_idx(l.coefs.size(), i));
+            auto k   = w_.app(w_.app(w_.annex<tensor::aff_num>(), s_), w_.lit_nat(l.coefs[i]));
+            add(l.coefs[i] == 1 ? dim : ctor<tensor::aff_mul>({dim, k}));
+        }
+        if (l.offset != 0 || !res) add(ctor<tensor::aff_lit>(w_.lit_nat(l.offset)));
+        return res;
+    }
+
+    template<class Id>
+    const Def* ctor(Defs args) {
+        return w_.app(w_.app(w_.annex<Id>(), {n_, s_}), args);
+    }
+    template<class Id>
+    const Def* ctor(const Def* arg) {
+        return w_.app(w_.app(w_.annex<Id>(), {n_, s_}), arg);
+    }
+
+    World& w_;
+    const Def* n_;
+    const Def* s_;
+    std::vector<std::optional<u64>> extents_;
+};
+
+} // namespace
+
+const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* extents) {
+    auto& w   = n->world();
+    auto rn   = Lit::isa(n);
+    auto r    = Lit::isa(m);
+    auto data = rn && r ? aff_canon(aff, n, m) : nullptr;
+    auto name = data ? data->isa<Name>() : nullptr;
+    if (!name || name->op()->num_projs() != 3) return aff;
+    auto [s, vals, rows] = name->op()->projs<3>();
+    auto ext             = std::vector<std::optional<u64>>(*rn);
+    for (size_t i = 0; i != *rn; ++i)
+        ext[i] = Lit::isa(extents->proj(*rn, i));
+    auto digits   = AffDigits(w, n, s, std::move(ext));
+    auto new_rows = DefVec(*r, [&](size_t j) { return digits.build(rows->proj(*r, j)); });
+    if (std::ranges::equal(new_rows, DefVec(*r, [&](size_t j) { return rows->proj(*r, j); }))) return aff;
+    return w.app(w.app(w.annex<tensor::aff_map>(), {n, m, s}), {vals, w.tuple(new_rows)});
+}
+
 const Def* aff_lam(const Def* f, const Def* n, const Def* m) {
     auto& w = f->world();
     // `aff_eval` unfolds only static rows.

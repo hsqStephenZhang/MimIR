@@ -560,7 +560,8 @@ const Def* Fuse::fuse_read_through(const App* callee, const Def* arg) {
     auto [is, ps] = arg->projs<2>();
 
     bool changed = false;
-    auto rewire = [&](u64 n, const Def* Rd, const Def* Ts, const Def* Rs, const Def* Ss, const Def* ms, const Def* vs) {
+    auto rewire  = [&](u64 n, const Def* Rd, const Def* Sd, const Def* Ts, const Def* Rs, const Def* Ss, const Def* ms,
+                       const Def* vs) {
         auto slots = Slots();
         for (u64 i = 0; i < n; ++i) {
             auto T = Ts->proj(n, i), R = Rs->proj(n, i), S = Ss->proj(n, i);
@@ -570,7 +571,7 @@ const Def* Fuse::fuse_read_through(const App* callee, const Def* arg) {
                 // The bypassed read forwards its consumers to the source: a shared (or uncounted,
                 // e.g. broadcast) read leaves the source multiply-consumed for the epilogue guard.
                 if (!sole_consumer(v)) shared_.insert(rt->src);
-                m = compose_map(w, rt->aff, m, Rd, R, rt->R);
+                m = aff_digits(compose_map(w, rt->aff, m, Rd, R, rt->R), Rd, rt->R, Sd);
                 T = rt->T, R = rt->R, S = rt->S, v = rt->src;
                 changed = true;
             }
@@ -579,8 +580,8 @@ const Def* Fuse::fuse_read_through(const App* callee, const Def* arg) {
         return slots;
     };
 
-    auto ins = rewire(nis_nat, mr.Rn, mr.Tis, mr.Ris, mr.Sis, mr.maps, is);
-    auto eps = rewire(nps_nat, mr.Ro, mr.Tps, mr.Rps, mr.Sps, mr.post_maps, ps);
+    auto ins = rewire(nis_nat, mr.Rn, mr.Sr, mr.Tis, mr.Ris, mr.Sis, mr.maps, is);
+    auto eps = rewire(nps_nat, mr.Ro, mr.So, mr.Tps, mr.Rps, mr.Sps, mr.post_maps, ps);
     if (!changed) return nullptr;
 
     auto res = w.annex<tensor::map_reduce_post>();

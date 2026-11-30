@@ -67,7 +67,8 @@ inline const Def* op_set(const Def* tensor, const Def* index, const Def* value) 
 /// The map from `«n; affine.Index»` to `«m; affine.Index»` that the `tensor.Aff` @p f describes, as a function.
 const Def* aff_lam(const Def* f, const Def* n, const Def* m);
 
-/// `aff` with the literal values in its rows and its run-time values as symbols, which the static analyses of an `Aff` expect, or `nullptr` unless it is data of a literal rank whose rows decode.
+/// `aff` with the literal values in its rows and its run-time values as symbols, which the static analyses of an `Aff`
+/// expect, or `nullptr` unless it is data of a literal rank whose rows decode.
 const Def* aff_canon(const Def* aff, const Def* n, const Def* m);
 
 /// The loop each coordinate of the output map @p map_out over @p Rn loops writes, if they are distinct ones of the
@@ -77,11 +78,16 @@ std::optional<fe::Vector<u64>> out_loops(const Def* map_out, const Def* Rn, cons
 /// Whether the `tensor.Aff` @p aff over @p n loops is the identity.
 bool aff_identity(const Def* aff, const Def* n, const Def* m);
 
-/// Whether the `tensor.Aff` @p aff over @p n loops reads every loop and each row one injectively, so that it reads each element at most once.
+/// Whether the `tensor.Aff` @p aff over @p n loops reads every loop and each row one injectively, so that it reads each
+/// element at most once.
 bool aff_reads_once(const Def* aff, const Def* n, const Def* m);
 
 /// The loop the last row of the `tensor.Aff` @p aff is, if it is one.
 std::optional<u64> aff_last_dim(const Def* aff, const Def* n, const Def* m);
+
+/// @p aff over @p n loops of the sizes @p extents, with every division and remainder that these sizes decide as an
+/// affine expression.
+const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* extents);
 
 /// The meta of a `tensor.map_reduce_post` with its access maps as functions, so that they can be applied and inspected.
 /// The maps stay `tensor.Aff` where the number of inputs is not a literal.
@@ -124,7 +130,8 @@ inline std::optional<PureRead> is_pure_read(const Def* value) {
     if (!is_copy_comb(comb) || !is_identity_post(post)) return {};
 
     auto sole = [](const Def* d, u64 n, u64 i) { return d->proj(n, i)->proj(1, 0); };
-    return PureRead{sole(is_all, 2, 0), sole(maps_all, 2, 0), Rn, sole(in_tys, 6, 0), sole(in_tys, 6, 1), sole(in_tys, 6, 2)};
+    return PureRead{sole(is_all, 2, 0), sole(maps_all, 2, 0), Rn,
+                    sole(in_tys, 6, 0), sole(in_tys, 6, 1),   sole(in_tys, 6, 2)};
 }
 
 /// The literal values of @p def's @p n projections, or nothing if one of them is not a literal.
