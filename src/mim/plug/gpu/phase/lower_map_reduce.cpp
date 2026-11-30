@@ -1434,6 +1434,8 @@ std::optional<SimtReducePlan> plan_simt_reduction(World& w,
     nat_t OutN = 1;
     for (auto d : out_dims)
         OutN *= d;
+    // Enough cells fill the device with one thread each, and a block per cell only adds its overhead.
+    if (nt_override == 0 && OutN >= w.driver().arg_nat("gpu", "reduce-cells").value_or(8192)) return std::nullopt;
 
     nat_t NT = nt_override;
     if (NT == 0) {
