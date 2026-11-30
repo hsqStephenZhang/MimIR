@@ -2520,7 +2520,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
                // kernel.
                // Measured: a tile of a single row (a depthwise convolution) is slower than a thread per cell.
-               plan && (tree || (!pe_tree && ((plan->permuted() && plan->M >= 16) || (plan->a_v4 && plan->b_k4))))) {
+               plan && (tree || (!pe_tree && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
         {
             auto p = *plan;
             log().i(
