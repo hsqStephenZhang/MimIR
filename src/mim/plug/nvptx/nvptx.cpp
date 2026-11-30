@@ -203,7 +203,8 @@ public:
             try {
                 if (c.compute_cap.empty()) c.compute_cap = get_compute_capability();
                 if (device_flags.uses_wgmma && c.compute_cap == "90") c.compute_cap = "90a";
-                bool run_opt = device_flags.uses_libdevice || device_flags.uses_wgmma;
+                bool run_opt = device_flags.uses_libdevice || device_flags.uses_wgmma
+                            || driver().arg_nat("nvptx", "opt").value_or(1) != 0;
                 if (device_flags.uses_libdevice) {
                     if (c.libdevice_path.empty()) c.libdevice_path = find_libdevice();
                     link_libdevice(c);
@@ -244,11 +245,12 @@ static constexpr PluginArg known_args[] = {
     {"embed, no-embed",                 "Embeds the compiled device binary into the host LLVM IR, or doesn't; the default is `embed` on Linux and `no-embed` elsewhere."},
     {"no-ptx-embed",                    "When embedding: omits the PTX image from the fat binary (default: both PTX and CUBIN)."},
     {"no-cubin-embed",                  "When embedding: omits the CUBIN image from the fat binary (default: both PTX and CUBIN)."},
+    {"opt=<n>",                         "When embedding: runs `opt` with `Xopt` over the device module (`1` by default); with `0` only a module that links libdevice goes through it."},
     {"pool=<n>",                        "With `1`, a freed device block is kept for the next allocation of its size instead of going back to the driver; the process holds its peak device memory."},
     {"sm=<SM>",                         "When embedding: compiles the device binary for compute capability `sm_<SM>`."},
     {"libdevice=<path>",                "When embedding and linking libdevice: uses the NVVM library at `<path>` instead of locating it via the CUDA paths."},
     {"Xlink_llvm=<args>",               "When embedding and linking libdevice: passes `<args>` to `link_llvm` (default: none)."},
-    {"Xopt=<args>",                     "When embedding and linking libdevice: passes `<args>` to `opt` (default: `-passes=\"default<O2>,nvvm-reflect\"`)."},
+    {"Xopt=<args>",                     "When embedding: passes `<args>` to `opt` (default: `-passes=\"default<O2>,nvvm-reflect\"`)."},
     {"Xllc=<args>",                     "When embedding: passes `<args>` to `llc` (default: none)."},
     {"Xptxas=<args>",                   "When embedding: passes `<args>` to `ptxas` (default: none); also passed to `fatbinary` via `--cmdline` when the PTX image is embedded."},
     {"Xfatbinary=<args>",               "When embedding: passes `<args>` to `fatbinary` (default: none)."},
