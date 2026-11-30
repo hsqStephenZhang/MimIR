@@ -1,0 +1,23 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -p opt -p gpu -X gpu:resident=weight %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
+// RUN: %FileCheck %s --input-file=%t.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/weights_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// The parameter named by `-X gpu:resident` is looked up instead of uploaded, and only the other one is freed.
+// CHECK-LABEL: @layer(
+// CHECK: call i64 @.mimir_gpu_resident(ptr %weight
+// CHECK-NOT: call i64 @.mimir_gpu_resident
+// CHECK: call i32 @cuMemFree_v2
+// CHECK: call i32 @cuMemFree_v2
+// CHECK-NOT: call i32 @cuMemFree_v2
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let M   = tensor.Tensor 2 (48, 48) F32;
+
+extern fun layer (weight x: M): M =
+    return (tensor.product_2d R (x, weight));

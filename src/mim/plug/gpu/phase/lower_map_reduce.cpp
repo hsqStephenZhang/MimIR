@@ -1646,6 +1646,9 @@ const Def* launch_kernel(World& w, Lam* kernel, Defs args, nat_t n_groups, nat_t
 } // namespace
 
 void LowerMapReduce::start() {
+    if (auto names = arg_value(old_world().driver().args("gpu"), "resident"))
+        for (auto prefix : std::views::split(*names, ','))
+            if (!prefix.empty()) resident_.emplace_back(std::string_view(prefix));
     DefSet seen;
     auto has_gpu_init
         = std::ranges::any_of(old_world().externals().muts(), [&](auto def) { return contains_gpu_init(def, seen); });
@@ -1843,6 +1846,14 @@ bool LowerMapReduce::analyze() {
     return false;
 }
 
+bool LowerMapReduce::resident(const Def* buf) const {
+    auto var = Var::isa_tproj(buf).first;
+    if (!var || !var->binder()->is_external()) return false;
+    // A short Sym holds its characters itself.
+    auto sym = buf->sym();
+    return std::ranges::any_of(resident_, [&](const std::string& prefix) { return sym.view().starts_with(prefix); });
+}
+
 LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty) {
     auto& w        = new_world();
     auto site      = Site{};
@@ -1855,7 +1866,13 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
         auto last      = last_.find(buf);
         auto mirror    = last == last_.end() ? mirrors_.end() : mirrors_.find(buf);
         auto dptr      = mirror == mirrors_.end() ? nullptr : mirror->second;
-        if (!dptr) {
+        bool kept      = resident(buf);
+        if (kept) {
+            auto copy = w.app(w.app(w.annex<gpu::buf_resident>(), {r, s, T}), {m, g, host});
+            m         = copy->proj(3, 0);
+            g         = copy->proj(3, 1);
+            dptr      = copy->proj(3, 2);
+        } else if (!dptr) {
             auto copy = w.app(w.app(w.annex<gpu::buf_alloc_copy>(), {r, s, T}), {m, g, host});
             m         = copy->proj(3, 0);
             g         = copy->proj(3, 1);
@@ -1864,7 +1881,7 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
         }
         auto ptr_ty = w.call<mem::Ptr>(Defs{w.arr(s, T), global_as});
         site.dptrs.emplace_back(dptr->type() == ptr_ty ? dptr : w.call<core::bitcast>(ptr_ty, dptr));
-        site.owns.emplace_back(last == last_.end() || (last->second == app && freed.emplace(buf).second));
+        site.owns.emplace_back(!kept && (last == last_.end() || (last->second == app && freed.emplace(buf).second)));
     }
 
     auto [g2, out] = w.app(w.app(w.annex<gpu::alloc>(gpu::alloc::block), out_ty), g)->projs<2>();

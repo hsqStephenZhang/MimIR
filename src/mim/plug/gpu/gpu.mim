@@ -191,6 +191,12 @@ pub mod alloc_copy
         (m0, m1, d_ptr);
 end
 ///
+/// #### resident
+///
+/// The device copy of host data that outlives the call: the first call with `ptr` makes it, every later one returns it again.
+/// Nobody frees it, and the host data must not change in between.
+axm resident: {T: *} → [mem.M 0, GlobalM, mem.Ptr0 T] → [mem.M 0, GlobalM, GlobalPtr T];
+///
 /// ### Buffer Operations
 ///
 /// #### buf_alloc_copy
@@ -200,6 +206,13 @@ end
 axm buf_alloc_copy: {r: Nat, s: «r; Nat», T: *}
                   → [mem.M 0, GlobalM, buffer.Buf (r, s, T)]
                   → [mem.M 0, GlobalM, GlobalPtr «s; T»];
+///
+/// #### buf_resident
+///
+/// Placeholder for the device copy of a host-side `buffer.Buf` that outlives the call, see `gpu.resident`.
+axm buf_resident: {r: Nat, s: «r; Nat», T: *}
+                → [mem.M 0, GlobalM, buffer.Buf (r, s, T)]
+                → [mem.M 0, GlobalM, GlobalPtr «s; T»];
 ///
 /// #### buf_copy_to_host
 ///

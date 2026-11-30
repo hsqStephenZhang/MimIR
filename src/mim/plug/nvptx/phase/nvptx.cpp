@@ -61,6 +61,7 @@ private:
     void emit_gpu_teardown(ll::BB&, const std::string& name);
     /// Defines the function that sets the GPU up on its first call and only makes the context current afterwards.
     void emit_gpu_session();
+    void emit_gpu_resident();
 
     std::optional<std::string> device_fatbin_file_;
     std::map<std::string, u64> dynamic_shared_;
@@ -70,7 +71,8 @@ private:
     DefSet analyzed_;
     /// Externals that enter the GPU session of the process - see HostEmitter::start().
     LamSet gpu_externals_;
-    bool session_emitted_ = false;
+    bool session_emitted_  = false;
+    bool resident_emitted_ = false;
 };
 
 class DeviceEmitter : public ll::Emitter {
@@ -349,9 +351,40 @@ void HostEmitter::emit_gpu_session() {
     std::println(func_impls_, "}}\n");
 }
 
+void HostEmitter::emit_gpu_resident() {
+    if (std::exchange(resident_emitted_, true)) return;
+
+    declare("i32 @{}(ptr, i64)", Cu_Mem_Alloc);
+    declare("i32 @{}(i64, ptr, i64)", Cu_Memcpy_Htod);
+    declare_rt("void @mim_cu_check(i32)");
+    declare_rt("i64 @mim_cu_resident_find(ptr, i64)");
+    declare_rt("void @mim_cu_resident_add(ptr, i64, i64)");
+
+    std::println(func_impls_, "define internal i64 @.mimir_gpu_resident(ptr %host, i64 %bytes) {{");
+    std::println(func_impls_, "entry:");
+    std::println(func_impls_, "    %slot = alloca i64");
+    std::println(func_impls_, "    %hit = call i64 @mim_cu_resident_find(ptr %host, i64 %bytes)");
+    std::println(func_impls_, "    %found = icmp ne i64 %hit, 0");
+    std::println(func_impls_, "    br i1 %found, label %done, label %make");
+    std::println(func_impls_, "make:");
+    std::println(func_impls_, "    %alloc = call i32 @{}(ptr %slot, i64 %bytes)", Cu_Mem_Alloc);
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %alloc)");
+    std::println(func_impls_, "    %dev = load i64, ptr %slot");
+    std::println(func_impls_, "    %copy = call i32 @{}(i64 %dev, ptr %host, i64 %bytes)", Cu_Memcpy_Htod);
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %copy)");
+    std::println(func_impls_, "    call void @mim_cu_resident_add(ptr %host, i64 %bytes, i64 %dev)");
+    std::println(func_impls_, "    br label %done");
+    std::println(func_impls_, "done:");
+    std::println(func_impls_, "    %res = phi i64 [ %hit, %entry ], [ %dev, %make ]");
+    std::println(func_impls_, "    ret i64 %res");
+    std::println(func_impls_, "}}\n");
+}
+
 std::string HostEmitter::prepare() {
     bool gpu = gpu_externals_.contains(root());
     if (gpu) emit_gpu_session();
+    // A function cannot be defined while another one is being emitted.
+    if (gpu && arg_value(world().driver().args("gpu"), "resident")) emit_gpu_resident();
     auto name = Super::prepare();
     // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
     if (gpu) std::print(lam2bb_[root()].body().emplace_back(), "call void {}()", session_name_);
@@ -499,6 +532,15 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
 
         emit_cu_error_handling(bb, alloc_res);
         return bb.assign(name, "load {}, {} addrspace(0)* {}", ptr_t, ptr_t, alloc_ptr);
+    } else if (auto resident = Axm::isa<gpu::resident>(def)) {
+        emit_unsafe(resident->arg(3, 0));
+        emit_unsafe(resident->arg(3, 1));
+        auto type  = resident->decurry()->arg();
+        auto host  = emit(resident->arg(3, 2));
+        auto size  = emit(type->world().call(core::trait::size, type));
+        auto addr  = bb.assign(name + "addr", "call i64 @.mimir_gpu_resident(ptr {}, i64 {})", host, size);
+        auto type_ = convert(def->type());
+        return bb.assign(name, "insertvalue {} poison, i64 {}, 0", type_, addr);
     } else if (auto free = Axm::isa<gpu::free>(def)) {
         bool is_async;
         switch (free.id()) {

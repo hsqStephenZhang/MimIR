@@ -11,8 +11,8 @@ namespace mim::plug::gpu::phase {
 /// Lowers `btensor.map_reduce_post` and `btensor.pad` to kernel launches.
 ///
 /// A buffer stays on the device between the kernels that read it if nothing else may write or keep it and those kernels
-/// sit on one memory chain: the first one uploads it or its producing kernel leaves it there, and the last one frees it.
-/// A kernel copies its result to the host only if the host reads it.
+/// sit on one memory chain: the first one uploads it or its producing kernel leaves it there, and the last one frees
+/// it. A kernel copies its result to the host only if the host reads it.
 class LowerMapReduce : public RWPhase {
 public:
     using Super = RWPhase;
@@ -66,6 +66,8 @@ private:
     DefSet download_;
     DefSet unallocated_; ///< `buffer.alloc`s whose buffer the host never touches.
     DefMap<const Def*> mirrors_;
+    fe::Vector<std::string> resident_; ///< Name prefixes of the parameters that `-X gpu:resident` keeps on the device.
+    bool resident(const Def* buf) const;
 };
 
 } // namespace mim::plug::gpu::phase
