@@ -44,3 +44,32 @@ void mim_cu_resident_add(const void* host, size_t bytes, unsigned long long dptr
     }
     mim_cu_copies[mim_cu_num_copies++] = (struct mim_cu_copy){host, bytes, dptr};
 }
+
+struct mim_cu_block {
+    size_t bytes;
+    unsigned long long dptr;
+};
+
+static struct mim_cu_block* mim_cu_pool;
+static size_t mim_cu_num_pool, mim_cu_cap_pool;
+
+/// A device block of `bytes` that `mim_cu_pool_give` returned, or 0.
+unsigned long long mim_cu_pool_take(size_t bytes) {
+    for (size_t i = mim_cu_num_pool; i-- != 0;)
+        if (mim_cu_pool[i].bytes == bytes) {
+            unsigned long long dptr = mim_cu_pool[i].dptr;
+            mim_cu_pool[i]          = mim_cu_pool[--mim_cu_num_pool];
+            return dptr;
+        }
+    return 0;
+}
+
+/// Keeps the device block `dptr` of `bytes` for a later `mim_cu_pool_take` instead of freeing it.
+void mim_cu_pool_give(unsigned long long dptr, size_t bytes) {
+    if (mim_cu_num_pool == mim_cu_cap_pool) {
+        mim_cu_cap_pool = mim_cu_cap_pool ? 2 * mim_cu_cap_pool : 64;
+        mim_cu_pool     = realloc(mim_cu_pool, mim_cu_cap_pool * sizeof *mim_cu_pool);
+        if (!mim_cu_pool) abort();
+    }
+    mim_cu_pool[mim_cu_num_pool++] = (struct mim_cu_block){bytes, dptr};
+}

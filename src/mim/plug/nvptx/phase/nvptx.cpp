@@ -62,6 +62,8 @@ private:
     /// Defines the function that sets the GPU up on its first call and only makes the context current afterwards.
     void emit_gpu_session();
     void emit_gpu_resident();
+    void emit_gpu_pool();
+    bool pooled() { return world().driver().arg_nat("nvptx", "pool").value_or(0) != 0; }
 
     std::optional<std::string> device_fatbin_file_;
     std::map<std::string, u64> dynamic_shared_;
@@ -73,6 +75,7 @@ private:
     LamSet gpu_externals_;
     bool session_emitted_  = false;
     bool resident_emitted_ = false;
+    bool pool_emitted_     = false;
 };
 
 class DeviceEmitter : public ll::Emitter {
@@ -380,11 +383,37 @@ void HostEmitter::emit_gpu_resident() {
     std::println(func_impls_, "}}\n");
 }
 
+void HostEmitter::emit_gpu_pool() {
+    if (std::exchange(pool_emitted_, true)) return;
+
+    declare("i32 @{}(ptr, i64)", Cu_Mem_Alloc);
+    declare_rt("void @mim_cu_check(i32)");
+    declare_rt("i64 @mim_cu_pool_take(i64)");
+    declare_rt("void @mim_cu_pool_give(i64, i64)");
+
+    std::println(func_impls_, "define internal i64 @.mimir_gpu_alloc(i64 %bytes) {{");
+    std::println(func_impls_, "entry:");
+    std::println(func_impls_, "    %slot = alloca i64");
+    std::println(func_impls_, "    %hit = call i64 @mim_cu_pool_take(i64 %bytes)");
+    std::println(func_impls_, "    %found = icmp ne i64 %hit, 0");
+    std::println(func_impls_, "    br i1 %found, label %done, label %make");
+    std::println(func_impls_, "make:");
+    std::println(func_impls_, "    %alloc = call i32 @{}(ptr %slot, i64 %bytes)", Cu_Mem_Alloc);
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %alloc)");
+    std::println(func_impls_, "    %dev = load i64, ptr %slot");
+    std::println(func_impls_, "    br label %done");
+    std::println(func_impls_, "done:");
+    std::println(func_impls_, "    %res = phi i64 [ %hit, %entry ], [ %dev, %make ]");
+    std::println(func_impls_, "    ret i64 %res");
+    std::println(func_impls_, "}}\n");
+}
+
 std::string HostEmitter::prepare() {
     bool gpu = gpu_externals_.contains(root());
     if (gpu) emit_gpu_session();
     // A function cannot be defined while another one is being emitted.
     if (gpu && arg_value(world().driver().args("gpu"), "resident")) emit_gpu_resident();
+    if (gpu && pooled()) emit_gpu_pool();
     auto name = Super::prepare();
     // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
     if (gpu) std::print(lam2bb_[root()].body().emplace_back(), "call void {}()", session_name_);
@@ -518,6 +547,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         World& w        = alloc_t->world();
         auto type_size  = w.call(core::trait::size, alloc_t);
         auto alloc_size = emit(type_size);
+        if (!is_async && pooled()) return bb.assign(name, "call i64 @.mimir_gpu_alloc(i64 {})", alloc_size);
 
         auto ptr_t = convert(Axm::expect<mem::Ptr>(def->proj(2, 1)->type(), "a `mem.Ptr`"));
 
@@ -559,6 +589,13 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
 
         emit_unsafe(free->arg(n, 0));
         auto ptr = emit(free->arg(n, 1));
+        if (!is_async && pooled()) {
+            auto type = free->decurry()->arg();
+            auto size = emit(type->world().call(core::trait::size, type));
+            declare_rt("void @mim_cu_pool_give(i64, i64)");
+            std::print(bb.body().emplace_back(), "call void @mim_cu_pool_give(i64 {}, i64 {})", ptr, size);
+            return bb.assign(name + "res", "add i32 0, 0");
+        }
 
         std::string free_res;
         if (is_async) {

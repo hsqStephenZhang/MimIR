@@ -244,6 +244,7 @@ static constexpr PluginArg known_args[] = {
     {"embed, no-embed",                 "Embeds the compiled device binary into the host LLVM IR, or doesn't; the default is `embed` on Linux and `no-embed` elsewhere."},
     {"no-ptx-embed",                    "When embedding: omits the PTX image from the fat binary (default: both PTX and CUBIN)."},
     {"no-cubin-embed",                  "When embedding: omits the CUBIN image from the fat binary (default: both PTX and CUBIN)."},
+    {"pool=<n>",                        "With `1`, a freed device block is kept for the next allocation of its size instead of going back to the driver; the process holds its peak device memory."},
     {"sm=<SM>",                         "When embedding: compiles the device binary for compute capability `sm_<SM>`."},
     {"libdevice=<path>",                "When embedding and linking libdevice: uses the NVVM library at `<path>` instead of locating it via the CUDA paths."},
     {"Xlink_llvm=<args>",               "When embedding and linking libdevice: passes `<args>` to `link_llvm` (default: none)."},
