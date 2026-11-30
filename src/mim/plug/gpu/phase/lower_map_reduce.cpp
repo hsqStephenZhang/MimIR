@@ -2519,7 +2519,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
                // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
                // kernel.
-               plan && (tree || (!pe_tree && (plan->permuted() || (plan->a_v4 && plan->b_k4))))) {
+               // Measured: a tile of a single row (a depthwise convolution) is slower than a thread per cell.
+               plan && (tree || (!pe_tree && ((plan->permuted() && plan->M >= 16) || (plan->a_v4 && plan->b_k4))))) {
         {
             auto p = *plan;
             log().i(
