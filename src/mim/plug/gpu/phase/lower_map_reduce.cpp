@@ -1633,6 +1633,58 @@ Lam* build_pad_kernel(World& w,
     return kernel;
 }
 
+/// One work-item per cell of the output: the cell of the input that owns it along @p ax.
+Lam* build_concat_kernel(World& w,
+                         const Vector<nat_t>& out_dims,
+                         const Def* Sis,
+                         const Def* s_out,
+                         const fe::Vector<u64>& exts,
+                         nat_t ax,
+                         Defs dptr_tys,
+                         const Grid& grid) {
+    auto global_ty = w.annex<gpu::GlobalM>();
+    auto shared_ty = w.annex<gpu::SharedM>();
+    auto const_ty  = w.annex<gpu::ConstM>();
+    auto local_ty  = w.annex<gpu::LocalM>();
+    auto nis       = exts.size();
+    auto rank      = out_dims.size();
+
+    auto kernel
+        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
+                         w.sigma(Defs{}), w.sigma(dptr_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
+              ->set("concatKernel");
+    auto [k_global, k_shared, k_const, k_local, group_id, item_id, _, k_args, k_ret] = kernel->vars<9>();
+    auto dptrs                                                                       = k_args->projs(nis + 1);
+
+    auto group_i64 = grid.n_groups == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), group_id);
+    auto item_i64  = grid.n_items == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), item_id);
+    auto flat
+        = w.call(core::wrap::add, core::Mode::none,
+                 Defs{w.call(core::wrap::mul, core::Mode::none, Defs{group_i64, w.lit_i64(grid.n_items)}), item_i64});
+
+    auto in_range     = w.call(core::icmp::ul, Defs{flat, w.lit_i64(grid.total)});
+    auto early_return = w.mut_con(w.sigma(Defs{}))->set("outOfRange");
+    early_return->app(true, k_ret, Defs{k_global, k_shared, k_const, k_local});
+    auto body = w.mut_con(w.sigma(Defs{}))->set("inRange");
+    kernel->branch(true, in_range, body, early_return);
+
+    auto [mem, cell] = unflatten_index(w, flat, out_dims, k_global);
+    auto iters       = DefVec(cell.size(), [&](size_t d) { return w.call(core::conv::u, w.lit_nat_0(), cell[d]); });
+    auto read        = [&](u64 i, const Def* ax_idx) {
+        auto s_in   = Sis->proj(nis, i);
+        auto coords = DefVec(
+            rank, [&](size_t d) { return w.call(core::conv::u, s_in->proj(rank, d), d == ax ? ax_idx : iters[d]); });
+        auto [rd_mem, elem]
+            = w.call<mem::load>(Defs{mem, mem::op_lea_tuple(dptrs[i], *Shape(w, coords).fold(s_in))})->projs<2>();
+        mem = rd_mem;
+        return elem;
+    };
+    auto elem   = btensor::concat_select(iters[ax], exts, read);
+    auto wr_mem = w.call<mem::store>(Defs{mem, mem::op_lea_tuple(dptrs[nis], *Shape(w, cell).fold(s_out)), elem});
+    body->app(true, k_ret, Defs{wr_mem, k_shared, k_const, k_local});
+    return kernel;
+}
+
 /// `gpu.launch` of @p kernel with @p args on a grid of @p n_groups by @p n_items.
 const Def* launch_kernel(World& w, Lam* kernel, Defs args, nat_t n_groups, nat_t n_items) {
     DefVec arg_tys(args.size(), [&](size_t i) { return args[i]->type(); });
@@ -1644,6 +1696,9 @@ const Def* launch_kernel(World& w, Lam* kernel, Defs args, nat_t n_groups, nat_t
 }
 
 } // namespace
+
+/// The destination buffer of a map-reduce, a pad or a concat.
+static const Def* kernel_dst(const App* app) { return app->arg(Axm::isa<btensor::concat>(app) ? 3 : 4, 1); }
 
 void LowerMapReduce::start() {
     if (auto names = arg_value(old_world().driver().args("gpu"), "resident"))
@@ -1679,6 +1734,16 @@ std::string_view LowerMapReduce::keeps_on_host(const App* app) {
         if (!rank || !Lit::isa(params->proj(3, 0))) return "doesn't have a lowering-time known rank or mode";
         if (auto why = std::string_view(shape_known(s_out, *rank, *rank)); !why.empty()) return why;
         return app->callee()->is_closed() && app->arg(4, 3)->is_closed() ? "" : captures;
+    }
+
+    if (Axm::isa<btensor::concat>(app)) {
+        auto [TnisR, ax, Sis, s_out] = app->callee()->as<App>()->uncurry_args<4>();
+        auto nis = Lit::isa<nat_t>(TnisR->proj(3, 1)), rank = Lit::isa<nat_t>(TnisR->proj(3, 2));
+        auto axis = Lit::isa<nat_t>(ax);
+        if (!nis || !rank || !axis || !btensor::concat_extents(Sis, *nis, *rank, *axis))
+            return "doesn't have a lowering-time known rank, axis or extent along it";
+        if (auto why = std::string_view(shape_known(s_out, *rank, *rank)); !why.empty()) return why;
+        return app->callee()->is_closed() ? "" : captures;
     }
 
     auto mr    = btensor::MapRedPost::of_btensor(app->callee()->as<App>());
@@ -1770,12 +1835,19 @@ bool LowerMapReduce::analyze() {
                 ins.emplace_back(in);
         } else if (Axm::isa<btensor::pad>(app)) {
             ins.emplace_back(app->arg(4, 2));
+        } else if (Axm::isa<btensor::concat>(app)) {
+            auto nis = Lit::isa<nat_t>(app->callee()->as<App>()->uncurry_args<4>()[0]->proj(3, 1));
+            if (!nis) continue;
+            auto is = app->arg(3, 2);
+            if (is->isa<Tuple>() || is->isa<Pack>()) known.emplace(is);
+            for (auto in : is->projs(*nis))
+                ins.emplace_back(in);
         } else {
             continue;
         }
         known.emplace(app);
         known.emplace(app->arg());
-        uses_[app->arg(4, 1)].writers.emplace_back(app);
+        uses_[kernel_dst(app)].writers.emplace_back(app);
         bool device = keeps_on_host(app).empty();
         if (device) kernels_.emplace(app);
         for (auto in : ins)
@@ -1801,7 +1873,7 @@ bool LowerMapReduce::analyze() {
 
     // A kernel's destination that nothing else mentions cannot be read or written behind the kernel's back.
     auto fresh = [&](const App* kernel) -> const App* {
-        auto dst   = kernel->arg(4, 1)->isa<Extract>();
+        auto dst   = kernel_dst(kernel)->isa<Extract>();
         auto alloc = dst ? Axm::isa<buffer::alloc>(dst->tuple()) : nullptr;
         auto uses  = alloc ? fe::lookup(uses_, dst) : nullptr;
         bool sole  = uses && uses->writers.size() == 1 && uses->kernels.empty() && !uses->host && !uses->opaque;
@@ -1896,8 +1968,11 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
 }
 
 const Def* LowerMapReduce::rewrite_imm_App(const App* app) {
-    if (Axm::isa<btensor::map_reduce_post>(app) || Axm::isa<btensor::pad>(app)) {
-        if (kernels_.contains(app)) return Axm::isa<btensor::pad>(app) ? lower_pad(app) : lower_map_reduce_post(app);
+    if (Axm::isa<btensor::map_reduce_post>(app) || Axm::isa<btensor::pad>(app) || Axm::isa<btensor::concat>(app)) {
+        if (kernels_.contains(app))
+            return Axm::isa<btensor::pad>(app)    ? lower_pad(app)
+                 : Axm::isa<btensor::concat>(app) ? lower_concat(app)
+                                                  : lower_map_reduce_post(app);
         log().w("{} {}", app, keeps_on_host(app));
     } else if (unallocated_.contains(app)) {
         auto& w = new_world();
@@ -1933,6 +2008,35 @@ const Def* LowerMapReduce::lower_pad(const App* app) {
     auto mems  = w.app(w.annex<gpu::auto_init>(), fun_mem);
     fun->set(true,
              w.app(launch_kernel(w, kernel, Defs{in_dptr, out_dptr}, grid.n_groups, grid.n_items), Defs{mems, after}));
+    return call;
+}
+
+const Def* LowerMapReduce::lower_concat(const App* app) {
+    auto& w                      = new_world();
+    auto [TnisR, ax, Sis, s_out] = rewrite(app->callee())->as<App>()->uncurry_args<4>();
+    auto [T, nis_def, r]         = TnisR->projs<3>();
+    auto nis = Lit::as<nat_t>(nis_def), rank = Lit::as<nat_t>(r), axis = Lit::as<nat_t>(ax);
+    auto exts     = *btensor::concat_extents(Sis, nis, rank, axis);
+    auto out_dims = Vector<nat_t>(rank, [&](size_t d) { return Lit::as<nat_t>(s_out->proj(rank, d)); });
+    auto grid     = grid_layout(out_dims);
+
+    auto [old_mem, old_dst, old_is] = app->args<3>();
+    auto site                       = enter(app, rewrite(old_mem), old_is->projs(nis), w.arr(s_out, T));
+    auto arg                        = w.tuple({site.mem, rewrite(old_dst), w.tuple(site.dptrs)});
+    auto [fun, call]                = btensor::ds_splice(arg, rewrite(app->type()), "concatGpu");
+    auto [fun_mem, host_buf, all]   = fun->var(2, 0)->projs<3>();
+    auto dptrs                      = all->projs(nis + 1);
+    auto dptr_tys                   = DefVec(nis + 1, [&](size_t i) { return dptrs[i]->type(); });
+
+    auto kernel = build_concat_kernel(w, out_dims, Sis, s_out, exts, axis, dptr_tys, grid);
+    if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
+
+    auto frees = DefVec();
+    for (size_t i = 0; i != nis + 1; ++i)
+        if (site.owns[i]) frees.emplace_back(dptrs[i]);
+    auto after = build_teardown(w, w.tuple({r, s_out, T}), frees, dptrs[nis], site.download, host_buf, fun->var(2, 1));
+    auto mems  = w.app(w.annex<gpu::auto_init>(), fun_mem);
+    fun->set(true, w.app(launch_kernel(w, kernel, dptrs, grid.n_groups, grid.n_items), Defs{mems, after}));
     return call;
 }
 

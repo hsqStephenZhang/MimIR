@@ -49,6 +49,7 @@ private:
 
     const Def* lower_map_reduce_post(const App*);
     const Def* lower_pad(const App*);
+    const Def* lower_concat(const App*);
 
     /// Why the old @p app stays on the host; empty if it becomes a kernel.
     static std::string_view keeps_on_host(const App* app);
