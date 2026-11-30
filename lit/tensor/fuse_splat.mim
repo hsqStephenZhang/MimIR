@@ -1,0 +1,14 @@
+// RUN: %mim -p opt %s -o - | %FileCheck %s
+
+// A select reads the value of a splat as its one element, so only the result is allocated.
+// CHECK-COUNT-1: mem.malloc
+// CHECK-NOT: mem.malloc
+// CHECK: mem.store {{.*}}, v)#(
+plugin core;
+plugin tensor;
+plugin math;
+
+let F32 = math.F32;
+
+extern fun fill (mask: tensor.Tensor 2 (8, 16) Bool, x: tensor.Tensor 2 (8, 16) F32, v: F32): tensor.Tensor 2 (8, 16) F32 =
+    return (tensor.select @F32 @(2, (8, 16)) (mask, tensor.splat @(F32, 2) ((8, 16), v), x));

@@ -43,6 +43,7 @@ static bool reads_as_produced(const Def* value, const Def* S) {
         return shapes->proj(3, 0) == S;
     }
     if (auto bc = Axm::isa<tensor::broadcast>(value)) return bc->arg()->proj(3, 1) == S;
+    if (auto sp = Axm::isa<tensor::splat>(value)) return sp->arg()->proj(2, 0) == S;
     return true;
 }
 
@@ -57,34 +58,35 @@ static std::optional<PureRead> read_through(World& w, const Def* value, const De
         return pr;
     }
 
-    if (auto bc = Axm::isa<tensor::broadcast>(value)) {
-        auto [T, r]               = bc->callee()->as<App>()->args<2>();
-        auto [s_in, s_out, input] = bc->arg()->projs<3>();
-        auto r_l                  = Lit::isa<u64>(r);
-        if (!r_l) return {};
-        if (!TensorType::isa(input->type())) return {};
+    // A splat reads the one element of its value, like a broadcast along every axis.
+    auto sp = Axm::isa<tensor::splat>(value);
+    auto bc = Axm::isa<tensor::broadcast>(value);
+    if (!sp && !bc) return {};
+    auto [T, r] = (sp ? sp->callee() : bc->callee())->as<App>()->args<2>();
+    auto r_l    = Lit::isa<u64>(r);
+    if (!r_l) return {};
+    auto s_out       = sp ? sp->arg()->proj(2, 0) : bc->arg()->proj(3, 1);
+    auto s_in        = sp ? w.pack(r, w.lit_nat_1()) : bc->arg()->proj(3, 0);
+    const Def* input = sp ? w.app(sp->callee(), {s_in, sp->arg()->proj(2, 1)}) : bc->arg()->proj(3, 2);
+    if (input == value || !TensorType::isa(input->type())) return {};
 
-        // Source axis d reads o#d where the sizes agree and index 0 where the source axis is 1
-        // (expressed as `o#d · 0`, like `bid_aff`). Bail on axes where neither is provable.
-        auto rs   = DefVec{r, w.lit_nat_0()};
-        auto mul0 = w.app(w.app(w.annex<tensor::aff_num>(), w.lit_nat_0()), w.lit_nat_0());
-        DefVec elems(*r_l);
-        for (u64 d = 0; d < *r_l; ++d) {
-            auto in_d = s_in->proj(*r_l, d);
-            auto o_d  = w.app(w.app(w.annex<tensor::aff_dim>(), rs), w.lit_idx(*r_l, d));
-            if (in_d == s_out->proj(*r_l, d))
-                elems[d] = o_d;
-            else if (auto l = Lit::isa<u64>(in_d); l && *l == 1)
-                elems[d] = w.app(w.app(w.annex<tensor::aff_mul>(), rs), {o_d, mul0});
-            else
-                return {};
-        }
-        auto aff = w.app(w.app(w.annex<tensor::aff_map>(), {r, r, w.lit_nat_0()}), {w.tuple(Defs{}), w.tuple(elems)});
-
-        return PureRead{input, aff, r, T, r, s_in};
+    // Source axis d reads o#d where the sizes agree and index 0 where the source axis is 1
+    // (expressed as `o#d · 0`, like `bid_aff`). Bail on axes where neither is provable.
+    auto rs   = DefVec{r, w.lit_nat_0()};
+    auto mul0 = w.app(w.app(w.annex<tensor::aff_num>(), w.lit_nat_0()), w.lit_nat_0());
+    DefVec elems(*r_l);
+    for (u64 d = 0; d < *r_l; ++d) {
+        auto in_d = s_in->proj(*r_l, d);
+        auto o_d  = w.app(w.app(w.annex<tensor::aff_dim>(), rs), w.lit_idx(*r_l, d));
+        if (in_d == s_out->proj(*r_l, d))
+            elems[d] = o_d;
+        else if (auto l = Lit::isa<u64>(in_d); l && *l == 1)
+            elems[d] = w.app(w.app(w.annex<tensor::aff_mul>(), rs), {o_d, mul0});
+        else
+            return {};
     }
-
-    return {};
+    auto aff = w.app(w.app(w.annex<tensor::aff_map>(), {r, r, w.lit_nat_0()}), {w.tuple(Defs{}), w.tuple(elems)});
+    return PureRead{input, aff, r, T, r, s_in};
 }
 
 /// The value the combiner @p comb returns for @p arg as a direct-style term, if it states one.
