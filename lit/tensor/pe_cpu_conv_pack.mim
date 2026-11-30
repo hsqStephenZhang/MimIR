@@ -1,8 +1,13 @@
 // RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -X tensor:cpu-conv=2 %s -o - 2>&1 | %FileCheck %s --check-prefix=IMPLICIT
 // RUN: %mim -VVV -p opt -X tensor:cpu-conv=1 %s -o - 2>&1 | %FileCheck %s --check-prefix=DIRECT
 
-// Only the convolution whose rows span several register tiles packs its input, slot 1 along the output columns.
-// CHECK-COUNT-1: Pack 3, {{[0-9]+}}, 1,
+// A window sliding by one along a row of at least 32 runs as a direct convolution with an outer-product tile, the strided one as an implicit im2col.
+// CHECK-COUNT-2: Split 2, 8, Fixed
+// CHECK-NOT: Split 2, 8, Fixed
+
+// As implicit im2cols, only the convolution whose rows span several register tiles packs its input, slot 1 along the output columns.
+// IMPLICIT-COUNT-1: Pack 3, {{[0-9]+}}, 1,
 
 // The outer-product tile of a direct convolution takes a strided last loop as well, so all three get it.
 // DIRECT-COUNT-3: Split 2, 8, Fixed
