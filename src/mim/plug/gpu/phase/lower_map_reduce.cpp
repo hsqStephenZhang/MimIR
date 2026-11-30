@@ -931,11 +931,34 @@ Lam* build_wgmma_kernel(World& w,
     return kernel;
 }
 
+/// The loop each output coordinate of @p mr is, if they are distinct ones of the first @p ro.
+std::optional<Vector<nat_t>> out_loops(World& w, const btensor::MapRedPost& mr, nat_t ro, nat_t rn) {
+    auto domain = w.arr(w.lit_nat(rn), w.annex<affine::Index>());
+    auto probe  = w.mut_lam(domain, domain);
+    auto vars   = probe->var()->projs(rn);
+    auto out    = w.app(mr.map_out, probe->var());
+    auto loops  = Vector<nat_t>(ro);
+    auto seen   = Vector<bool>(ro, false);
+    for (nat_t j = 0; j != ro; ++j) {
+        auto it = std::ranges::find(vars, out->proj(ro, j));
+        if (it == vars.end() || nat_t(it - vars.begin()) >= ro || seen[it - vars.begin()]) return {};
+        loops[j] = it - vars.begin(), seen[loops[j]] = true;
+    }
+    return loops;
+}
+
 struct SimtPlan {
     nat_t B, M, N, K;
     nat_t BM, BN, BK, TM, TN, Pad, Dbuf, Split;
     bool vec4, a_v4, b_v4, b_k4;
     Vector<nat_t> batch_dims;
+    Vector<nat_t> out_loops; ///< The loop each output coordinate is.
+
+    bool permuted() const {
+        for (nat_t j = 0; j != out_loops.size(); ++j)
+            if (out_loops[j] != j) return true;
+        return false;
+    }
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -961,21 +984,24 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               nat_t ro,
                                               nat_t rr,
                                               const Vector<nat_t>& out_dims,
-                                              bool post_id) {
+                                              bool post_id,
+                                              bool window = false) {
     auto reject = [&](const char* why) -> std::optional<SimtPlan> {
         w.log().d("gpu.pe-simt skip {}: {}", mr.Sr, why);
         return std::nullopt;
     };
     if (!w.driver().arg_nat("gpu", "pe-simt").value_or(1)) return reject("disabled");
-    if (nis != 2 || ro < 2 || rr != 1) return reject("ranks");
+    if (nis != 2 || ro < 2 || (window ? rr < 2 : rr != 1)) return reject("ranks");
     if (mr.To == w.type_nat()) return reject("nat");
 
     auto rn    = ro + rr;
     auto k_lit = Lit::isa<nat_t>(mr.Sr->proj(rn, ro));
     if (!k_lit || *k_lit == 0) return reject("k_lit");
+    auto loops = out_loops(w, mr, ro, rn);
+    if (!loops) return reject("map_out");
     for (nat_t d = 0; d != ro; ++d) {
         auto so_d = Lit::isa<nat_t>(mr.So->proj(ro, d));
-        if (!so_d || *so_d != out_dims[d]) return reject("so_mismatch");
+        if (!so_d || *so_d != out_dims[(*loops)[d]]) return reject("so_mismatch");
     }
 
     auto bytes_lit = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), mr.To));
@@ -985,7 +1011,6 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     auto domain = w.arr(mr.Rn, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
     auto vars   = probe->var()->projs(rn);
-    if (w.app(mr.map_out, probe->var()) != w.tuple(Defs(vars.data(), ro))) return reject("map_out");
 
     auto maps  = mr.maps->projs<2>();
     auto reads = [&](size_t slot, size_t ax) {
@@ -1108,7 +1133,27 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     if (auto s = w.driver().arg_nat("gpu", "split-k")) split = *s;
     if (!vec4 || !split_ok || split == 0 || K % (bk * split) != 0) split = 1;
 
-    return SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, pad, dbuf, split, vec4, a_v4, b_v4, b_k4, std::move(batch_dims)};
+    auto plan = SimtPlan{B,
+                         M,
+                         N,
+                         K,
+                         bm,
+                         bn,
+                         bk,
+                         tm,
+                         tn,
+                         pad,
+                         dbuf,
+                         split,
+                         vec4,
+                         a_v4,
+                         b_v4,
+                         b_k4,
+                         std::move(batch_dims),
+                         std::move(*loops)};
+    // Partial sums of a split reduction add into the output at its loops.
+    if (plan.permuted()) plan.Split = 1;
+    return plan;
 }
 
 /// Builds a shared-memory + register-tiled SIMT contraction kernel via `gpu.simt_tiled_kernel`.
@@ -2069,7 +2114,8 @@ Lam* build_tree_kernel(World& w,
                        Lam* global_post,
                        const Def* out_dptr,
                        bool accum_ok,
-                       nat_t vw) {
+                       nat_t vw,
+                       const Vector<nat_t>& loops) {
     auto nis       = ins.n();
     auto nps       = post_ins.n();
     auto ro        = *Lit::isa<nat_t>(Ro);
@@ -2165,7 +2211,7 @@ Lam* build_tree_kernel(World& w,
     auto out_ty       = w.arr(Ro, nat_ty);
     auto write        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("writeAt");
     auto [wm, wo, wv] = write->vars<3>();
-    auto wcoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), wo->proj(ro, d)); }));
+    auto wcoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), wo->proj(ro, loops[d])); }));
     auto pcur         = wm;
     DefVec post_elems(nps);
     for (size_t j = 0; j != nps; ++j) {
@@ -2185,12 +2231,12 @@ Lam* build_tree_kernel(World& w,
 
     // Without an epilogue, 4 cells along the last output loop are one aligned store; `w4ok` keeps a run within a row.
     auto So_last         = Lit::isa<nat_t>(So->proj(ro, ro - 1)).value_or(1);
-    bool w4ok            = vw == 4 && So_last % 4 == 0;
+    bool w4ok            = vw == 4 && So_last % 4 == 0 && loops[ro - 1] == ro - 1;
     auto arr4o           = w.arr(4, To);
     auto write4          = w.mut_lam(Defs{global_ty, out_ty, arr4o}, global_ty)->set("write4At");
     auto [w4m, w4o, w4v] = write4->vars<3>();
     if (nps == 0 && is_identity_post(global_post, nps)) {
-        auto c4 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w4o->proj(ro, d)); }));
+        auto c4 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w4o->proj(ro, loops[d])); }));
         write4->set(true, w.app(w.app(w.annex<gpu::vstore4>(), {To, global_as}),
                                 {w4m, mem::op_lea_tuple(arg(nis + nps), *Shape(c4).fold(So)), w4v}));
     } else {
@@ -2473,7 +2519,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
                // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
                // kernel.
-               plan && (tree || (!pe_tree && plan->a_v4 && plan->b_k4))) {
+               plan && (tree || (!pe_tree && (plan->permuted() || (plan->a_v4 && plan->b_k4))))) {
         {
             auto p = *plan;
             log().i(
@@ -2485,9 +2531,29 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                            {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
                             w.lit_nat(p.Split), w.lit_nat(p.K), w.lit_bool(p.Dbuf != 0 && p.vec4)});
             grid   = p.grid();
-            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1);
+            kernel
+                = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
+                                    nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1, p.out_loops);
         }
+    } else if (auto plan = pe_tree == 0 || !w.driver().arg_nat("gpu", "pe-window").value_or(0)
+                             ? std::nullopt
+                             : plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, false, true)) {
+        // A window: the reduction loops after the first one stay whole below the steps.
+        auto p     = *plan;
+        nat_t taps = 1;
+        for (nat_t j = 1; j != rr; ++j)
+            taps *= Lit::as<nat_t>(Sr->proj(rn, ro + j));
+        nat_t bc = w.driver().arg_nat("gpu", "bc").value_or(2);
+        while (bc > 1 && p.K % bc != 0)
+            --bc;
+        log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BC={}, TM={}, TN={}, window={})",
+                Sr, p.BM, p.BN, bc, p.TM, p.TN, taps);
+        auto t = w.app(w.app(w.annex<gpu::simt_conv_tree>(), {w.lit_nat(rn), mr.Ro}),
+                       {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(bc), w.lit_nat(p.TM), w.lit_nat(p.TN),
+                        w.lit_bool(p.Dbuf != 0 && p.vec4)});
+        grid   = p.grid();
+        kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
+                                   nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1, p.out_loops);
     } else if (tree) {
         if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
             rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
@@ -2496,12 +2562,13 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
             kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       rplan->merge, post_map, global_post, out_dptr, false, 1);
+                                       rplan->merge, post_map, global_post, out_dptr, false, 1,
+                                       Vector<nat_t>(ro, [](size_t d) { return d; }));
         }
     }
     if (kernel) {
-    } else if (auto plan
-               = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n))) {
+    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
+               plan && !plan->permuted()) {
         log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, "
                 "dbuf={}, split={})",
                 Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf, plan->Split);

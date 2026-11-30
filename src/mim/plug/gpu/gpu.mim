@@ -1970,6 +1970,19 @@ anx lam simt_gemm_tree (Rn: Nat) (BM BN BK TM TN S K: Nat, piped: Bool): tensor.
     let t  = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (core.idx2nat d, 1, tensor.SplitMode#Grid, t))#(core.idx2nat d < m)) (‹d: Rn; d›, t);
     (t, sp (k, core.nat.div (K, S), tensor.SplitMode#Grid, t))#(1 < S);
 
+/// The SIMT tree of a contraction over the loops `(batch…, m, n | c, window…)`, a direct convolution: like `simt_gemm_tree`, with steps of `BC` along `c`
+/// that stage both slots for the whole window, so that a leaf reads the box of the window from shared memory.
+anx lam simt_conv_tree (Rn Ro: Nat) (BM BN BC TM TN: Nat, piped: Bool): tensor.SchedTree (2, Rn) =
+    let T  = tensor.SchedTree (2, Rn);
+    let m  = core.nat.sub (Ro, 2);
+    let n  = core.nat.sub (Ro, 1);
+    let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(2, Rn) (d, ts, mode, b);
+    let t  = sp (Ro, BC, (tensor.SplitMode#Fixed, tensor.SplitMode#Piped)#(piped), tensor.sched_stage @(2, Rn) (0₂, tensor.sched_stage @(2, Rn) (1₂, tensor.sched_leaf @(2, Rn) Rn)));
+    let t  = sp (m, TM, tensor.SplitMode#Chunked, sp (n, TN, tensor.SplitMode#Chunked, t));
+    let t  = tensor.sched_alloc @(2, Rn) (0₂, tensor.sched_alloc @(2, Rn) (1₂, t));
+    let t  = sp (m, BM, tensor.SplitMode#Grid, sp (n, BN, tensor.SplitMode#Grid, t));
+    vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (core.idx2nat d, 1, tensor.SplitMode#Grid, t))#(core.idx2nat d < m)) (‹d: Rn; d›, t);
+
 /// The SIMT tree of a reduction over the loops `(out… | k)`: one work-group per output cell, whose `NT` work-items split `k`.
 anx lam simt_reduce_tree {N: Nat} (Rn: Nat) (NT: Nat): tensor.SchedTree (N, Rn) =
     let T = tensor.SchedTree (N, Rn);

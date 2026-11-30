@@ -7,9 +7,9 @@
 // RUN: %if system-linux && cuda %{ %t_tree %}
 
 // CHECK-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_tiled_kernel
-// CHECK-DAG: reduce (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_reduce_kernel
+// A grouped convolution permutes its output loops, which only a tree kernel writes.
+// CHECK-DAG: tile the contraction over (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_run
 
-// A grouped convolution permutes its output loops, which a tree kernel does not write.
 // TREE-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_run
-// TREE-DAG: reduce (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_reduce_kernel
-// TREE-DAG: reduce (1, 4, 6, 2, 6, 36) on GPU with gpu.simt_reduce_kernel
+// TREE-DAG: tile the contraction over (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_run
+// TREE-DAG: tile the contraction over (1, 4, 6, 2, 6, 36) on GPU with gpu.simt_run

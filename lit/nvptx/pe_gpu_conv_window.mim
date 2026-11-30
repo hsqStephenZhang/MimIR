@@ -1,0 +1,8 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -VVV -p opt -p gpu -X tensor:cpu-conv=1 -X gpu:pe-window=1 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_conv_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// A direct convolution is a tree over `(n, oh, co, ow | ci, kh, kw)` that stages the window of its input, and writes its permuted output.
+// CHECK-DAG: tile the contraction over (2, 13, 11, 17, 5, 3, 3) on GPU with gpu.simt_run (BM={{[0-9]+}}, BN={{[0-9]+}}, BC={{[0-9]+}}, TM={{[0-9]+}}, TN={{[0-9]+}}, window=9)
+// CHECK-DAG: tile the contraction over (1, 8, 8, 8, 3, 7, 7) on GPU with gpu.simt_run
