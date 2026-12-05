@@ -986,6 +986,24 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
                    "call void @llvm.nvvm.cp.async.cg.shared.global.16(i8 addrspace(3)* {}, i8 addrspace(1)* {})", p3,
                    p1);
         return name;
+    } else if (auto cp = Axm::isa<gpu::cp_async_ca_4>(def)) {
+        auto [m1_def, m3_def, dst_def, src_def] = cp->args<4>();
+        emit_unsafe(m1_def);
+        emit_unsafe(m3_def);
+        auto p3 = bb.assign(name + ".p3", "bitcast {} {} to i8 addrspace(3)*", convert(dst_def->type()), emit(dst_def));
+        auto p1 = bb.assign(name + ".p1", "bitcast {} {} to i8 addrspace(1)*", convert(src_def->type()), emit(src_def));
+        declare("void @llvm.nvvm.cp.async.ca.shared.global.4(i8 addrspace(3)*, i8 addrspace(1)*)");
+        std::print(bb.body().emplace_back(),
+                   "call void @llvm.nvvm.cp.async.ca.shared.global.4(i8 addrspace(3)* {}, i8 addrspace(1)* {})", p3,
+                   p1);
+        return name;
+    } else if (auto z4 = Axm::isa<gpu::cp_async_zero_4>(def)) {
+        auto [m3_def, dst_def] = z4->args<2>();
+        emit_unsafe(m3_def);
+        auto vp
+            = bb.assign(name + ".vp", "bitcast {} {} to i32 addrspace(3)*", convert(dst_def->type()), emit(dst_def));
+        std::print(bb.body().emplace_back(), "store i32 0, i32 addrspace(3)* {}, align 4", vp);
+        return std::string();
     } else if (auto z16 = Axm::isa<gpu::cp_async_zero_16>(def)) {
         auto [m3_def, dst_def] = z16->args<2>();
         emit_unsafe(m3_def);

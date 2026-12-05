@@ -53,4 +53,4 @@ lam wr2 (m: gpu.GlobalM, _ _ _: Nat, _: «2; F32»): gpu.GlobalM = m;
 
 // CHECK: gpu.tc_tiled_kernel_m16n8k16: BK must be a positive multiple of 32 bytes
 lam probe_tc_bk (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
-    gpu.tc_tiled_kernel_m16n8k16 @F16 (1, 32, 32, 32, 32, 32, 12, 1, 2, 2) ff gpu.mma_m16n8k16_f16 (ptr16, ptr16, wr2) (m1, m3, g, t);
+    gpu.tc_tiled_kernel_m16n8k16 @F16 (1, 32, 32, 32, 32, 32, 12, 1, 2, 2) (ff, ff) gpu.mma_m16n8k16_f16 (ptr16, ptr16, wr2) (m1, m3, g, t);
