@@ -342,6 +342,68 @@ bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax,
     return true;
 }
 
+/// What the affine index @p e depends on: bit 0 a loop other than @p k, bit 1 loop @p k, bit 2 a nonzero constant.
+/// Fails unless @p e splits into a part without loop @p k and a part that grows from 0 with it, as a convolution's
+/// input coordinates do.
+std::optional<int> k_deps(const Def* e, const DefVec& vars, nat_t k) {
+    for (nat_t i = 0; i != vars.size(); ++i)
+        if (e == vars[i]) return i == k ? 2 : 1;
+    if (auto l = Axm::isa<affine::lit>(e)) {
+        if (auto v = Lit::isa<nat_t>(l->arg())) return *v == 0 ? 0 : 4;
+        return {};
+    }
+    if (auto o = Axm::isa<affine::op>(e)) {
+        if (o.id() == affine::op::neg) {
+            auto a = k_deps(o->arg(), vars, k);
+            if (!a || *a & 2) return {};
+            return a;
+        }
+        auto [x, y] = o->args<2>();
+        auto a = k_deps(x, vars, k), b = k_deps(y, vars, k);
+        if (!a || !b || (o.id() == affine::op::sub && *b & 2)) return {};
+        return *a | *b;
+    }
+    if (auto o = Axm::isa<affine::semiop>(e)) {
+        auto [x, c] = o->args<2>();
+        auto a      = k_deps(x, vars, k);
+        auto cv     = Lit::isa<nat_t>(c);
+        if (!a || !cv || *cv == 0) return {};
+        if (o.id() != affine::semiop::mul && *a & 2 && *a != 2) return {};
+        return a;
+    }
+    return {};
+}
+
+/// The part of @p e that grows with loop @p k, as an `I32` of @p kv; `k_deps` accepts @p e, and the part fits 31 bits.
+const Def* k_part(World& w, const Def* e, const DefVec& vars, nat_t k, const Def* kv, const Def*& mem) {
+    auto i32 = w.type_i32();
+    if (e == vars[k]) return kv;
+    if (!(*k_deps(e, vars, k) & 2)) return w.lit(i32, 0);
+    if (auto o = Axm::isa<affine::op>(e)) {
+        auto [x, y] = o->args<2>();
+        auto a      = k_part(w, x, vars, k, kv, mem);
+        if (o.id() != affine::op::add) return a;
+        return w.call(core::wrap::add, core::Mode::none, Defs{a, k_part(w, y, vars, k, kv, mem)});
+    }
+    auto o      = Axm::as<affine::semiop>(e);
+    auto [x, c] = o->args<2>();
+    auto a      = k_part(w, x, vars, k, kv, mem);
+    auto cv     = Lit::as<nat_t>(c);
+    auto div    = [&](core::div op, const Def* x) {
+        auto [m, v] = w.call(op, Defs{mem, w.tuple({x, w.lit(i32, cv)})})->projs<2>();
+        mem         = m;
+        return v;
+    };
+    switch (o.id()) {
+        case affine::semiop::mul: return w.call(core::wrap::mul, core::Mode::none, Defs{a, w.lit(i32, cv)});
+        case affine::semiop::floordiv: return div(core::div::udiv, a);
+        case affine::semiop::rem: return div(core::div::urem, a);
+        case affine::semiop::ceildiv:
+            return div(core::div::udiv, w.call(core::wrap::add, core::Mode::none, Defs{a, w.lit(i32, cv - 1)}));
+    }
+    std::unreachable();
+}
+
 struct TcPlan {
     nat_t B, M, N, K;
     nat_t BM, BN, BK, WY, WX, Stages;
@@ -523,6 +585,18 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     // `cp.async` copies 32-bit elements one at a time, as from a convolution's input along its window.
     bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(0);
     if (!b_n_contig && !b_k_contig && !b_gather) return reject("b_not_contig8");
+    if (b_gather) {
+        auto r = Lit::isa<nat_t>(mr.Ris->proj(2, 1));
+        if (!r) return reject("gather_rank");
+        auto coords = w.app(maps[1], probe->var());
+        nat_t total = 1;
+        for (nat_t d = 0; d != *r; ++d) {
+            auto s = Lit::isa<nat_t>(mr.Sis->proj(2, 1)->proj(*r, d));
+            if (!s || !k_deps(coords->proj(*r, d), vars, ro)) return reject("gather_not_separable");
+            total *= *s;
+        }
+        if (total >= nat_t(1) << 31) return reject("gather_size");
+    }
 
     nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);
     nat_t bn = w.driver().arg_nat("gpu", "bn").value_or(0);
@@ -563,6 +637,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     nat_t nt = wy * wx * 32;
     if (bm % (wy * 16) != 0 || bn % (wx * 16) != 0 || bk % (2 * E) != 0) return reject("tile_div");
     if ((bm * (bk / E)) % nt != 0 || (bn * (bk / E)) % nt != 0) return reject("copy_div");
+    if (b_gather && (nt % bn != 0 || bk % (nt / bn) != 0)) return reject("gather_div");
 
     nat_t bytes_per_stage = (bm * bk + bk * bn) * elem_bytes;
     nat_t max_stages      = std::max<nat_t>(1, 49152 / bytes_per_stage);
@@ -571,7 +646,9 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min<nat_t>(k_tiles, 4)));
     if (st < 2 || st * bytes_per_stage > 49152) return reject("smem_limit");
 
-    return TcPlan{B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, is_tf32, b_k_contig, b_gather, std::move(batch_dims)};
+    // A gathered B lands K-major, so that `ldmatrix` reads it.
+    return TcPlan{
+        B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, is_tf32, b_k_contig || b_gather, b_gather, std::move(batch_dims)};
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -660,6 +737,62 @@ Lam* build_tc_kernel(World& w,
     auto ptr_a = make_ptr(0, true, "ptrA");
     auto ptr_b = make_ptr(1, false, "ptrB");
 
+    // A gathered B offset splits into a part of (batch, n) per thread and a part of k per element.
+    auto off_bn = w.mut_lam(Defs{global_ty, nat_ty, nat_ty}, w.sigma({global_ty, nat_ty}))->set("offBn");
+    auto off_bk = w.mut_lam(Defs{global_ty, nat_ty}, w.sigma({global_ty, nat_ty}))->set("offBk");
+    auto ptr_g  = w.mut_lam(Defs{global_ty, nat_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrBg");
+    if (plan.b_gather) {
+        auto r     = Lit::as<nat_t>(ins.rs[1]);
+        auto shape = Vector<nat_t>(r, [&](size_t d) { return Lit::as<nat_t>(ins.ss[1]->proj(r, d)); });
+        auto flat  = [&](const DefVec& cs) {
+            const Def* f = w.lit_nat_0();
+            for (nat_t d = 0; d != r; ++d)
+                f = w.call(core::nat::add, Defs{w.call(core::nat::mul, Defs{f, w.lit_nat(shape[d])}), cs[d]});
+            return f;
+        };
+
+        auto [nm, nbatch, nn]  = off_bn->vars<3>();
+        auto [bm_mem, bcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, nbatch), plan.batch_dims, nm);
+        DefVec iters_v         = bcoords;
+        iters_v.push_back(w.lit_idx(plan.M, 0));
+        iters_v.push_back(to_idx(n_lit, nn));
+        iters_v.push_back(w.lit_idx(plan.K, 0));
+        auto [mc_mem, coords]
+            = btensor::op_affine_map(ins.maps[1], ins.rs[1], n, Sr, ins.ss[1], w.tuple(iters_v), bm_mem)->projs<2>();
+        off_bn->set(
+            true,
+            w.tuple({mc_mem, flat(DefVec(r, [&](size_t d) { return w.call<core::idx2nat>(coords->proj(r, d)); }))}));
+
+        auto domain = w.arr(n, w.annex<affine::Index>());
+        auto probe  = w.mut_lam(domain, domain);
+        auto vars   = probe->var()->projs(nloops_nat);
+        probe->set(true, probe->var());
+        auto sym       = w.app(ins.maps[1], probe->var());
+        auto [km, kv]  = off_bk->vars<2>();
+        const Def* mem = km;
+        auto i32       = w.type_i32();
+        auto k32       = w.call(core::conv::u, w.lit_nat(1ull << 32), w.call<core::bitcast>(i64_ty, kv));
+        const Def* off = w.lit(i32, 0);
+        for (nat_t d = 0; d != r; ++d) {
+            auto part = k_part(w, sym->proj(r, d), vars, nloops_nat - 1, k32, mem);
+            off       = w.call(core::wrap::add, core::Mode::none,
+                               Defs{w.call(core::wrap::mul, core::Mode::none, Defs{off, w.lit(i32, shape[d])}), part});
+        }
+        off_bk->set(true, w.tuple({mem, w.call<core::idx2nat>(off)}));
+
+        nat_t total = 1;
+        for (auto e : shape)
+            total *= e;
+        auto [pm, po]  = ptr_g->vars<2>();
+        auto flat_ty   = w.call<mem::Ptr>(Defs{w.arr(total, Ta), global_as});
+        auto flat_dptr = w.call<core::bitcast>(flat_ty, k_dptrs[1]);
+        ptr_g->set(true, w.tuple({pm, mem::op_lea(flat_dptr, to_idx(w.lit_nat(total), po))}));
+    } else {
+        off_bn->set(true, w.tuple({off_bn->var(3, 0), w.lit_nat_0()}));
+        off_bk->set(true, off_bk->var());
+        ptr_g->set(true, w.app(ptr_b, Defs{ptr_g->var(2, 0), w.lit_nat_0(), w.lit_nat_0(), w.lit_nat_0()}));
+    }
+
     bool post_is_id = false;
     if (nps == 0) {
         if (auto pbody = global_post->body()->isa<App>(); pbody && pbody->callee() == global_post->var(2, 1)) {
@@ -735,6 +868,7 @@ Lam* build_tc_kernel(World& w,
     tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
     tc = w.app(tc, mma_op);
     tc = w.app(tc, {ptr_a, ptr_b, write_c2});
+    tc = w.app(tc, {off_bn, off_bk, ptr_g});
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
