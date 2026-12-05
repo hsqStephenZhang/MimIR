@@ -807,6 +807,8 @@ std::string DeviceEmitter::prepare() {
     auto& bb = lam2bb_[kernel];
 
     auto register_sreg_idx = [&](const Def* def, std::string_view sreg) {
+        // The id of a single work-group or work-item is the literal `0₁`, which both may share.
+        if (def->isa<Lit>()) return;
         auto name        = id(def);
         auto type        = def->type();
         auto type_name   = convert(type);
