@@ -6,11 +6,11 @@
 
 #include <vector>
 
-// `cvt.rna.tf32.f32`: round to 10 mantissa bits, ties away from zero.
-static float to_tf32(float f) {
+// `cvt.rna.tf32.f32` rounds to 10 mantissa bits, ties away from zero; wgmma truncates.
+static float to_tf32(float f, bool trunc) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
-    x = (x + 0x1000u) & ~0x1fffu;
+    x = (trunc ? x : x + 0x1000u) & ~0x1fffu;
     std::memcpy(&f, &x, 4);
     return f;
 }
@@ -21,6 +21,7 @@ void* gemm_nt(const float* a, const float* b);
 void* gemm_odd(const float* a, const float* b);
 void* gemm_batched(const float* a, const float* b);
 void* gemm_bias(const float* a, const float* b, const float* bias);
+void* gemm_wg(const float* a, const float* b);
 }
 
 // Inputs carry bits below TF32's precision, so truncating instead of rounding them misses the tolerance.
@@ -40,15 +41,16 @@ static void check(const char* name,
                   const float* a,
                   const float* b,
                   const float* bias,
-                  const float* got) {
+                  const float* got,
+                  bool trunc = false) {
     double max_err = 0.0;
     for (int bi = 0; bi < B; ++bi)
         for (int i = 0; i < M; ++i)
             for (int j = 0; j < N; ++j) {
                 double ref = bias ? double(bias[j]) : 0.0;
                 for (int k = 0; k < K; ++k) {
-                    float av = to_tf32(a[(bi * M + i) * K + k]);
-                    float bv = to_tf32(trans_b ? b[(bi * N + j) * K + k] : b[(bi * K + k) * N + j]);
+                    float av = to_tf32(a[(bi * M + i) * K + k], trunc);
+                    float bv = to_tf32(trans_b ? b[(bi * N + j) * K + k] : b[(bi * K + k) * N + j], trunc);
                     ref += double(av) * double(bv);
                 }
                 double err = std::fabs(double(got[(bi * M + i) * N + j]) - ref);
@@ -93,6 +95,12 @@ int main() {
             bias[j] = float(j - 32) * 0.25f;
         auto* out = static_cast<float*>(gemm_bias(a.data(), b.data(), bias.data()));
         check("gemm_bias", 1, 64, 64, 32, false, a.data(), b.data(), bias.data(), out);
+        std::free(out);
+    }
+    {
+        auto a = fill(256 * 128, 1), b = fill(192 * 128, 3);
+        auto* out = static_cast<float*>(gemm_wg(a.data(), b.data()));
+        check("gemm_wg", 1, 256, 192, 128, true, a.data(), b.data(), nullptr, out, true);
         std::free(out);
     }
     return 0;

@@ -328,12 +328,13 @@ axm tma_load_if:       [GlobalM, SharedM, dst: I32, map: GlobalPtr «16; I64», 
 ///
 /// #### wgmma_fence / wgmma_commit / wgmma_f16 / wgmma_bf16 / wgmma_wait
 ///
-/// Hopper warpgroup-collective Tensor Core MMA (`wgmma.mma_async.sync.aligned.m64n{8*nt}k16.f32.{f16,bf16}`)
+/// Hopper warpgroup-collective Tensor Core MMA (`wgmma.mma_async.sync.aligned.m64n{8*nt}k16.f32.{f16,bf16}`, `k8.f32.tf32` on F32 that it truncates to TF32, both K-major)
 /// with GMMA shared-memory matrix descriptors (`I64`) and group synchronization.
 axm wgmma_fence:  [GlobalM, SharedM] → [GlobalM, SharedM];
 axm wgmma_commit: [GlobalM, SharedM] → [GlobalM, SharedM];
 axm wgmma_f16:        [nt: Nat, GlobalM, SharedM, a b: I64, trans_b: Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»];
 axm wgmma_bf16:       [nt: Nat, GlobalM, SharedM, a b: I64, trans_b: Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»];
+axm wgmma_tf32:       [nt: Nat, GlobalM, SharedM, a b: I64, trans_b: Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»];
 axm wgmma_wait_group: [GlobalM, SharedM, n: Nat] → [GlobalM, SharedM];
 axm wgmma_wait:       {T: *} → [GlobalM, SharedM, n: Nat, x: T] → [GlobalM, SharedM, T];
 /// Orders the generic-proxy shared-memory writes before it ahead of later async-proxy reads such as `wgmma`.
@@ -2396,18 +2397,20 @@ anx lam cu_wgmma_m64nNk16 (BN: Nat) (b_k_major: Bool)
     let ((m1, m3), acc) = wgmma_batch @(Acc, 4) (ff, pending, turn, consumer) ((m1, m3), acc0) issue;
     (m1, m3, acc);
 
-/// Applies `f` in place to the `BM × 64` shared tile `s`, the `NT` work items `tid` taking 4-wide chunks.
-anx lam simt_map_tile {T: *} (BM NT: Nat) (f: T → T) (m3: SharedM, s: SharedPtr «BM; «64; T»», tid: Nat): SharedM =
-    let trips = core.nat.div (BM * 16, NT);
+/// Applies `f` in place to the shared tile `s` of `BM` rows of 128 bytes, the `NT` work items `tid` taking 4-wide chunks.
+anx lam simt_map_tile {T: *} (BM NT: Nat) (f: T → T) (m3: SharedM, s: SharedPtr «BM; «core.nat.div (128, core.trait.size T); T»», tid: Nat): SharedM =
+    let C     = core.nat.div (128, core.trait.size T);
+    let C4    = core.nat.div (C, 4);
+    let trips = core.nat.div (BM * C4, NT);
     simt_unroll @SharedM trips m3 (λ (i: Idx trips, m3: SharedM): SharedM =
         let idx = core.nat.add (tid, core.nat.mul (core.idx2nat i, NT));
-        let r   = core.nat.div (idx, 16);
-        let c   = core.nat.mul (core.nat.rem (idx, 16), 4);
-        let p   = mem.lea (mem.lea (s, core.conv.u BM (core.bitcast I64 r)), core.conv.u 64 (core.bitcast I64 c));
+        let r   = core.nat.div (idx, C4);
+        let c   = core.nat.mul (core.nat.rem (idx, C4), 4);
+        let p   = mem.lea (mem.lea (s, core.conv.u BM (core.bitcast I64 r)), core.conv.u C (core.bitcast I64 c));
         let (m3, v) = vload4 @(T, addr_space_shared) (m3, p);
         vstore4 @(T, addr_space_shared) (m3, p, ‹j: 4; f (v#j)›));
 
-/// Multi-stage Hopper `TMA + mbarrier + wgmma.m64nNk16` contraction kernel (`BK = 64`, `SWIZZLE_128B`).
+/// Multi-stage Hopper `TMA + mbarrier + wgmma.m64nNk16` contraction kernel (`BK` of 128 bytes, `SWIZZLE_128B`).
 /// Supports both `NN` (`b_k_major = ff`, `BN/64` TMA boxes) and `NT` (`b_k_major = tt`, 1 TMA box)
 /// with hardware TMA out-of-bounds zero-fill and coalesced `cu_store_mma_c` epilogue.
 /// With `pro = (tt, f)`, each landed A tile is mapped by `f` in shared memory first; the zero-fill requires `f 0 = 0`.
@@ -2454,10 +2457,12 @@ anx lam tc_wgmma_kernel {T: *}
     let consumers = WGs * 128;
     let producer  = core.bit2.and 0 (ws, consumers <= item_id);
     let is_t0     = core.ncmp.e (item_id, core.select (ws, consumers, 0));
-    let k_tiles = core.nat.div (core.nat.add (K, 63), 64);
+    // A row of a tile holds 128 bytes, `C` elements of the 64-deep `k` of 16-bit `T`.
+    let C       = core.nat.div (128, core.trait.size T);
+    let k_tiles = core.nat.div (core.nat.add (K, core.nat.sub (C, 1)), C);
     let tx_bytes = core.conv.u i32 (core.bitcast I64 (core.nat.mul (core.nat.add (BM, BN), 128)));
-    let SaTile  = «BM; «64; T»»;
-    let SbTile  = «BN; «64; T»»;
+    let SaTile  = «BM; «C; T»»;
+    let SbTile  = «BN; «C; T»»;
     let Acc     = «NT8; «4; math.F32»»;
     let acc0    = ‹NT8; ‹4; 0:math.F32››;
 
@@ -2484,7 +2489,7 @@ anx lam tc_wgmma_kernel {T: *}
                                 let (block_m, block_n) = corner (tile_of r);
                                 let bm_i32 = to_i32 block_m;
                                 let bn_i32 = to_i32 block_n;
-                                let kb = core.conv.u i32 (core.bitcast I64 (core.nat.mul (kt, 64)));
+                                let kb = core.conv.u i32 (core.bitcast I64 (core.nat.mul (kt, C)));
                                 let (m1, m3) = mbar_expect_tx_if (m1, m3, bar_addr, tx_bytes, is_t0);
                                 let (m1, m3) = tma_load_if (m1, m3, sa_addr, map_a, kb, bm_i32, bar_addr, is_t0);
                                 let load_b_nt = λ ((m1: GlobalM, m3: SharedM)): KMem =

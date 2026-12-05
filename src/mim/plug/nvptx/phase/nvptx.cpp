@@ -768,7 +768,8 @@ std::string DeviceEmitter::prepare() {
         todo.pop_back();
         if (!seen.emplace(d).second) continue;
         if (auto budget = Axm::isa<gpu::reg_budget>(d)) registers = Lit::as(budget->decurry()->arg());
-        if (Axm::isa<gpu::wgmma_f16>(d) || Axm::isa<gpu::wgmma_bf16>(d) || Axm::isa<gpu::tma_load_if>(d)) {
+        if (Axm::isa<gpu::wgmma_f16>(d) || Axm::isa<gpu::wgmma_bf16>(d) || Axm::isa<gpu::wgmma_tf32>(d)
+            || Axm::isa<gpu::tma_load_if>(d)) {
             kernel_uses_wgmma_ = true;
             uses_wgmma_        = true;
         }
@@ -1249,18 +1250,19 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         declare("void @llvm.nvvm.wgmma.commit_group.sync.aligned()");
         std::print(bb.body().emplace_back(), "call void @llvm.nvvm.wgmma.commit_group.sync.aligned()");
         return name;
-    } else if (Axm::isa<gpu::wgmma_f16>(def) || Axm::isa<gpu::wgmma_bf16>(def)) {
+    } else if (Axm::isa<gpu::wgmma_f16>(def) || Axm::isa<gpu::wgmma_bf16>(def) || Axm::isa<gpu::wgmma_tf32>(def)) {
         auto [nt, m1_def, m3_def, a, b, trans_b, acc] = def->as<App>()->args<7>();
         emit_unsafe(m1_def);
         emit_unsafe(m3_def);
         bool bf    = Axm::isa<gpu::wgmma_bf16>(def) != nullptr;
+        bool tf    = Axm::isa<gpu::wgmma_tf32>(def) != nullptr;
         auto n     = Lit::as(nt);
         auto regs  = 4 * n;
         auto v_a   = emit(a);
         auto v_b   = emit(b);
         auto v_acc = emit(acc);
         auto t_acc = convert(acc->type());
-        auto ty    = bf ? "bf16"s : "f16"s;
+        auto ty    = tf ? "tf32"s : bf ? "bf16"s : "f16"s;
         std::vector<std::string> ins;
         for (u64 j = 0; j != n; ++j)
             for (u64 e = 0; e != 4; ++e)
@@ -1277,12 +1279,14 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         constraints.push_back("l");
         ins.push_back("i64 " + v_b);
         constraints.push_back("l");
-        auto flags    = std::format("1, 1, 1, 0, {}", Lit::as<bool>(trans_b) ? 1 : 0);
-        auto asm_text = std::format("wgmma.mma_async.sync.aligned.m64n{}k16.f32.{}.{} {{{}}}, ${}, ${}, {};", 8 * n, ty,
-                                    ty, fe::Join(outs, ", "), 2 * regs, 2 * regs + 1, flags);
-        auto t_ret    = std::format("{{ {} }}", fe::Join(std::vector(regs, "float"s), ", "));
-        auto d        = bb.assign(name + ".d", "call {} asm sideeffect \"{}\", \"{}\"({})", t_ret, asm_text,
-                                  fe::Join(constraints, ","), fe::Join(ins, ", "));
+        // TF32 takes both operands K-major, without transpose flags.
+        if (tf && Lit::as<bool>(trans_b)) def->blame(MIM_NVPTX_BE "a TF32 wgmma takes a K-major B").bail();
+        auto flags        = tf ? "1, 1, 1"s : std::format("1, 1, 1, 0, {}", Lit::as<bool>(trans_b) ? 1 : 0);
+        auto asm_text     = std::format("wgmma.mma_async.sync.aligned.m64n{}k{}.f32.{}.{} {{{}}}, ${}, ${}, {};", 8 * n,
+                                        tf ? 8 : 16, ty, ty, fe::Join(outs, ", "), 2 * regs, 2 * regs + 1, flags);
+        auto t_ret        = std::format("{{ {} }}", fe::Join(std::vector(regs, "float"s), ", "));
+        auto d            = bb.assign(name + ".d", "call {} asm sideeffect \"{}\", \"{}\"({})", t_ret, asm_text,
+                                      fe::Join(constraints, ","), fe::Join(ins, ", "));
         std::string value = "undef";
         for (u64 j = 0; j != n; ++j)
             for (u64 e = 0; e != 4; ++e) {
