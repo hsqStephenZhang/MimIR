@@ -1451,6 +1451,80 @@ struct SimtReducePlan {
     Grid grid() const { return {OutN, NT, OutN}; }
 };
 
+/// The value of the `affine.Index` @p i, if it is closed.
+std::optional<s64> eval_index(const Def* i) {
+    if (auto l = Axm::isa<affine::lit>(i)) return Lit::isa<s64>(l->arg());
+    if (auto o = Axm::isa<affine::op>(i)) {
+        if (o.id() == affine::op::neg) {
+            if (auto a = eval_index(o->arg())) return -*a;
+            return {};
+        }
+        auto [x, y] = o->args<2>();
+        auto a = eval_index(x), b = eval_index(y);
+        if (!a || !b) return {};
+        if (o.id() == affine::op::add) return *a + *b;
+        if (o.id() == affine::op::sub) return *a - *b;
+        return {};
+    }
+    if (auto o = Axm::isa<affine::semiop>(i)) {
+        auto [x, c] = o->args<2>();
+        auto a      = eval_index(x);
+        auto b      = Lit::isa<s64>(c);
+        if (!a || !b || *b <= 0) return {};
+        switch (o.id()) {
+            case affine::semiop::mul: return *a * *b;
+            case affine::semiop::floordiv: return *a >= 0 ? *a / *b : -((-*a + *b - 1) / *b);
+            case affine::semiop::ceildiv: return *a >= 0 ? (*a + *b - 1) / *b : -(-*a / *b);
+            case affine::semiop::rem: return (*a % *b + *b) % *b;
+        }
+    }
+    return {};
+}
+
+/// Whether every input that depends on the last reduction loop reads the next element when it steps, and one does.
+/// The maps of reshaped inputs divide and take remainders, so this evaluates them at two literal points.
+bool reads_rows(World& w, const btensor::MapRedPost& mr, nat_t rn) {
+    auto nis = Lit::isa(mr.nis);
+    if (!nis || *nis == 0) return false;
+    Vector<nat_t> ext(rn);
+    for (nat_t d = 0; d != rn; ++d) {
+        auto e = Lit::isa(mr.Sr->proj(rn, d));
+        if (!e || *e == 0 || (d + 1 == rn && *e < 2)) return false;
+        ext[d] = *e;
+    }
+    auto offset = [&](nat_t k, nat_t r, const Vector<nat_t>& pt) -> std::optional<nat_t> {
+        DefVec args(rn, [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
+        auto coords = w.app(mr.maps->proj(*nis, k), w.tuple(args));
+        nat_t flat  = 0;
+        for (nat_t d = 0; d != r; ++d) {
+            auto v = eval_index(coords->proj(r, d));
+            auto s = Lit::isa(mr.Sis->proj(*nis, k)->proj(r, d));
+            if (!v || !s || *v < 0) return {};
+            flat = flat * *s + nat_t(*v);
+        }
+        return flat;
+    };
+    bool any = false;
+    for (nat_t k = 0; k != *nis; ++k) {
+        auto r = Lit::isa(mr.Ris->proj(*nis, k));
+        if (!r || *r == 0) return false;
+        bool reads = false;
+        for (bool hi : {false, true}) {
+            Vector<nat_t> pt(rn, [&](size_t d) { return hi ? ext[d] - 1 : 0; });
+            pt.back() = hi ? ext.back() - 2 : 0;
+            auto at   = offset(k, *r, pt);
+            ++pt.back();
+            auto next = offset(k, *r, pt);
+            if (!at || !next) return false;
+            if (*next == *at) continue;
+            if (*next != *at + 1) return false;
+            reads = true;
+        }
+        any |= reads;
+    }
+    return any;
+}
+
 std::optional<SimtReducePlan> plan_simt_reduction(World& w,
                                                   const btensor::MapRedPost& mr,
                                                   nat_t ro,
@@ -1484,9 +1558,13 @@ std::optional<SimtReducePlan> plan_simt_reduction(World& w,
     for (auto d : out_dims)
         OutN *= d;
     // Enough cells fill the device with one thread each, and a block per cell only adds its overhead.
-    if (nt_override == 0 && OutN >= w.driver().arg_nat("gpu", "reduce-cells").value_or(8192)) return std::nullopt;
+    // A thread that reads a long row of its own does not coalesce, though, so then a warp per cell does.
+    // Against a thread per cell on H200, rows of 128 take 0.6x the time, of 512 0.3x, of 4096 0.03x, and of 40 4.5x.
+    bool many = OutN >= w.driver().arg_nat("gpu", "reduce-cells").value_or(8192);
+    if (nt_override == 0 && many && (RedK < 128 || !reads_rows(w, mr, rn))) return std::nullopt;
 
     nat_t NT = nt_override;
+    if (NT == 0 && many) NT = 32;
     if (NT == 0) {
         nat_t max_nt = OutN <= 16 ? 512 : 256;
         NT           = 32;

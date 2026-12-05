@@ -2,9 +2,14 @@
 // RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 
 // A reduction with thousands of cells runs one thread per cell, a block per cell only where the cells are few.
+// Thousands of long rows that each thread would read on its own take a warp per cell, also through a reshape.
 // CHECK-NOT: reduce (9000, 40) on GPU with gpu.simt_reduce_kernel
-// CHECK: reduce (13, 40) on GPU with gpu.simt_reduce_kernel
+// CHECK-NOT: reduce (9000, 600) on GPU with gpu.simt_reduce_kernel
+// CHECK-DAG: reduce (13, 40) on GPU with gpu.simt_reduce_kernel
+// CHECK-DAG: reduce (9000, 512) on GPU with gpu.simt_reduce_kernel (OutN=9000, RedK=512, NT=32)
+// CHECK-DAG: reduce (64, 128, {{.*}}) on GPU with gpu.simt_reduce_kernel (OutN=8192, RedK=256, NT=32)
 // CHECK-NOT: reduce (9000, 40) on GPU with gpu.simt_reduce_kernel
+// CHECK-NOT: reduce (9000, 600) on GPU with gpu.simt_reduce_kernel
 plugin tensor;
 plugin core;
 plugin math;
@@ -17,3 +22,12 @@ extern fun many (x: tensor.Tensor 2 (9000, 40) F32): tensor.Tensor 1 9000 F32 =
 
 extern fun few (x: tensor.Tensor 2 (13, 40) F32): tensor.Tensor 1 13 F32 =
     return (tensor.reduce (math.arith.add fast, 0:F32) 1₂ x);
+
+extern fun rows (x: tensor.Tensor 2 (9000, 512) F32): tensor.Tensor 1 9000 F32 =
+    return (tensor.reduce (math.arith.add fast, 0:F32) 1₂ x);
+
+extern fun cols (x: tensor.Tensor 2 (600, 9000) F32): tensor.Tensor 1 9000 F32 =
+    return (tensor.reduce (math.arith.add fast, 0:F32) 0₂ x);
+
+extern fun reshaped (x: tensor.Tensor 2 (8192, 256) F32): tensor.Tensor 2 (64, 128) F32 =
+    return (tensor.reduce (math.arith.add fast, 0:F32) 2₃ (tensor.reshape (8192, 256) (64, 128, 256) x));
