@@ -978,6 +978,52 @@ bool is_identity_post(Lam* post, nat_t nps) {
     return false;
 }
 
+/// The value of the `affine.Index` @p i, if it is closed.
+std::optional<s64> eval_index(const Def* i) {
+    if (auto l = Axm::isa<affine::lit>(i)) return Lit::isa<s64>(l->arg());
+    if (auto o = Axm::isa<affine::op>(i)) {
+        if (o.id() == affine::op::neg) {
+            if (auto a = eval_index(o->arg())) return -*a;
+            return {};
+        }
+        auto [x, y] = o->args<2>();
+        auto a = eval_index(x), b = eval_index(y);
+        if (!a || !b) return {};
+        if (o.id() == affine::op::add) return *a + *b;
+        if (o.id() == affine::op::sub) return *a - *b;
+        return {};
+    }
+    if (auto o = Axm::isa<affine::semiop>(i)) {
+        auto [x, c] = o->args<2>();
+        auto a      = eval_index(x);
+        auto b      = Lit::isa<s64>(c);
+        if (!a || !b || *b <= 0) return {};
+        switch (o.id()) {
+            case affine::semiop::mul: return *a * *b;
+            case affine::semiop::floordiv: return *a >= 0 ? *a / *b : -((-*a + *b - 1) / *b);
+            case affine::semiop::ceildiv: return *a >= 0 ? (*a + *b - 1) / *b : -(-*a / *b);
+            case affine::semiop::rem: return (*a % *b + *b) % *b;
+        }
+    }
+    return {};
+}
+
+/// The offset of the element that input @p k of @p mr reads at the literal loop indices @p pt, if the map decides it.
+std::optional<nat_t> flat_offset(World& w, const btensor::MapRedPost& mr, nat_t nis, nat_t k, const Vector<nat_t>& pt) {
+    auto r = Lit::isa(mr.Ris->proj(nis, k));
+    if (!r) return {};
+    DefVec args(pt.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
+    auto coords = w.app(mr.maps->proj(nis, k), w.tuple(args));
+    nat_t flat  = 0;
+    for (nat_t d = 0; d != *r; ++d) {
+        auto v = eval_index(coords->proj(*r, d));
+        auto s = Lit::isa(mr.Sis->proj(nis, k)->proj(*r, d));
+        if (!v || !s || *v < 0) return {};
+        flat = flat * *s + nat_t(*v);
+    }
+    return flat;
+}
+
 std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               const btensor::MapRedPost& mr,
                                               nat_t nis,
@@ -1129,7 +1175,33 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
         return true;
     };
 
-    bool a_v4 = vec4 && is_inner_contig(0, ro, K);
+    // A reshaped input, such as a convolution's weights read along the flattened window, is contiguous in memory too.
+    auto steps_flat = [&](size_t slot, size_t ax, nat_t ext) {
+        if (ext % 4 != 0) return false;
+        Vector<nat_t> ext_d(rn);
+        for (nat_t d = 0; d != rn; ++d)
+            if (auto e = Lit::isa<nat_t>(mr.Sr->proj(rn, d)); e && *e != 0)
+                ext_d[d] = *e;
+            else
+                return false;
+        for (int base = 0; base != 3; ++base) {
+            for (nat_t at : {nat_t(0), nat_t(4), ext - 4}) {
+                Vector<nat_t> pt(rn, [&](size_t d) {
+                    return base == 0 ? 0 : base == 1 ? std::min<nat_t>(1, ext_d[d] - 1) : ext_d[d] - 1;
+                });
+                pt[ax]  = at;
+                auto o0 = flat_offset(w, mr, 2, slot, pt);
+                if (!o0 || *o0 % 4 != 0) return false;
+                for (nat_t j = 1; j != 4; ++j) {
+                    pt[ax] = at + j;
+                    if (flat_offset(w, mr, 2, slot, pt) != *o0 + j) return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    bool a_v4 = vec4 && (is_inner_contig(0, ro, K) || steps_flat(0, ro, K));
     bool b_v4 = vec4 && is_inner_contig(1, n_ax, N);
     bool b_k4 = vec4 && !b_v4 && is_inner_contig(1, ro, K);
 
@@ -1454,36 +1526,6 @@ struct SimtReducePlan {
     Grid grid() const { return {OutN, NT, OutN}; }
 };
 
-/// The value of the `affine.Index` @p i, if it is closed.
-std::optional<s64> eval_index(const Def* i) {
-    if (auto l = Axm::isa<affine::lit>(i)) return Lit::isa<s64>(l->arg());
-    if (auto o = Axm::isa<affine::op>(i)) {
-        if (o.id() == affine::op::neg) {
-            if (auto a = eval_index(o->arg())) return -*a;
-            return {};
-        }
-        auto [x, y] = o->args<2>();
-        auto a = eval_index(x), b = eval_index(y);
-        if (!a || !b) return {};
-        if (o.id() == affine::op::add) return *a + *b;
-        if (o.id() == affine::op::sub) return *a - *b;
-        return {};
-    }
-    if (auto o = Axm::isa<affine::semiop>(i)) {
-        auto [x, c] = o->args<2>();
-        auto a      = eval_index(x);
-        auto b      = Lit::isa<s64>(c);
-        if (!a || !b || *b <= 0) return {};
-        switch (o.id()) {
-            case affine::semiop::mul: return *a * *b;
-            case affine::semiop::floordiv: return *a >= 0 ? *a / *b : -((-*a + *b - 1) / *b);
-            case affine::semiop::ceildiv: return *a >= 0 ? (*a + *b - 1) / *b : -(-*a / *b);
-            case affine::semiop::rem: return (*a % *b + *b) % *b;
-        }
-    }
-    return {};
-}
-
 /// Whether every input that depends on the last reduction loop reads the next element when it steps, and one does.
 /// The maps of reshaped inputs divide and take remainders, so this evaluates them at two literal points.
 bool reads_rows(World& w, const btensor::MapRedPost& mr, nat_t rn) {
@@ -1495,19 +1537,8 @@ bool reads_rows(World& w, const btensor::MapRedPost& mr, nat_t rn) {
         if (!e || *e == 0 || (d + 1 == rn && *e < 2)) return false;
         ext[d] = *e;
     }
-    auto offset = [&](nat_t k, nat_t r, const Vector<nat_t>& pt) -> std::optional<nat_t> {
-        DefVec args(rn, [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
-        auto coords = w.app(mr.maps->proj(*nis, k), w.tuple(args));
-        nat_t flat  = 0;
-        for (nat_t d = 0; d != r; ++d) {
-            auto v = eval_index(coords->proj(r, d));
-            auto s = Lit::isa(mr.Sis->proj(*nis, k)->proj(r, d));
-            if (!v || !s || *v < 0) return {};
-            flat = flat * *s + nat_t(*v);
-        }
-        return flat;
-    };
-    bool any = false;
+    auto offset = [&](nat_t k, nat_t, const Vector<nat_t>& pt) { return flat_offset(w, mr, *nis, k, pt); };
+    bool any    = false;
     for (nat_t k = 0; k != *nis; ++k) {
         auto r = Lit::isa(mr.Ris->proj(*nis, k));
         if (!r || *r == 0) return false;
