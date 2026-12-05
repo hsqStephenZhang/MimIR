@@ -584,7 +584,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     bool b_n_contig = is_inner_contig8(1, n_ax, N);
     bool b_k_contig = !b_n_contig && is_inner_contig8(1, ro, K);
     // `cp.async` copies 32-bit elements one at a time, as from a convolution's input along its window.
-    bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(0);
+    bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(1);
     if (!b_n_contig && !b_k_contig && !b_gather) return reject("b_not_contig8");
     bool b_split = false;
     if (b_gather) {
@@ -954,7 +954,7 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     bool is_f16   = math::isa_f(Ta) == 16 && math::isa_f(Tb) == 16;
     bool is_bf16  = math::isa_bf16(Ta) && math::isa_bf16(Tb);
     bool is_tf32  = math::isa_f(Ta) == 32 && math::isa_f(Tb) == 32 && w.driver().arg_nat("gpu", "tf32").value_or(0)
-                 && w.driver().arg_nat("gpu", "tf32-wgmma").value_or(0);
+                 && w.driver().arg_nat("gpu", "tf32-wgmma").value_or(1);
     if (!is_f16 && !is_bf16 && !is_tf32) return reject("input_dtype");
     if (math::isa_f(mr.To) != 32) return reject("acc_dtype");
     // A TF32 tile lands in shared memory as is, so it takes no prologue.

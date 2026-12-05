@@ -1,9 +1,9 @@
 // RUN: rm -f %t.ll %t_dev.ll %t
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:tc-gather=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_conv_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s --check-prefix=NOGATHER
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:tc-gather=0 %s 2>&1 | %FileCheck %s --check-prefix=NOGATHER
 
 // CHECK-DAG: tile the tf32 contraction over (2, 32, 210, 72) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=64, BK=16, WY=2, WX=2, Stages=4, b_k_major=1), gathering B{{$}}
 // CHECK-DAG: tile the tf32 contraction over (1, 24, 81, 144) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B, split=2
