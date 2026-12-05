@@ -133,11 +133,11 @@ struct Grid {
     nat_t n_groups, n_items, total;
 };
 
-Grid grid_layout(const Vector<nat_t>& out_dims) {
+Grid grid_layout(const Vector<nat_t>& out_dims, nat_t items = 1024) {
     nat_t total = 1;
     for (auto d : out_dims)
         total *= d;
-    nat_t n_items  = std::min<nat_t>(total, 1024);
+    nat_t n_items  = std::min<nat_t>(total, items);
     nat_t n_groups = (total + n_items - 1) / n_items;
     return {n_groups, n_items, total};
 }
@@ -2672,7 +2672,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             mr.map_out, mr.init, global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps},
             global_post, out_dptr, grid);
     } else {
-        grid   = grid_layout(out_dims);
+        grid   = grid_layout(out_dims, w.driver().arg_nat("gpu", "cell-items").value_or(256));
         kernel = build_kernel(w, mr.Ro, rr, out_dims, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps},
                               mr.To, mr.map_out, mr.init, global_comb,
                               Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps}, global_post, mr.Tp,

@@ -76,6 +76,7 @@ static constexpr PluginArg known_args[] = {
     {"reduce-cells=<n>", "A reduction of at least `n` cells runs one thread per cell instead of a block per cell reducing in parallel (`8192` by default)."},
     {"pe-window=<n>", "With `1`, a contraction with several reduction loops (a direct convolution) runs through `gpu.simt_run` with a tree that stages the window of its inputs in shared memory, `gpu:bc` steps of the first reduction loop at a time (`0` by default: an experiment, slower than the flattened form)."},
     {"pe-simt=<n>", "Lower static GPU contractions through the compositional SIMT PE combinators (`1` on by default, `0` to fall back to the 1-thread-per-output kernel)."},
+    {"cell-items=<n>", "Work-items per work-group of a kernel that computes one output cell per work-item (default `256`; at 40 registers per work-item, work-groups of 1024 leave half of an SM idle)."},
     {"bm=<n>", "Override GPU block row tile BM (`0` uses automatic selection)."},
     {"split-k=<n>", "Split the K tiles of a 4-wide SIMT contraction without epilogue across `n` work-groups that add into the output (default: as many as fill the SMs)."},
     {"sms=<n>", "Streaming multiprocessors of the target GPU, which the automatic SIMT tile selection fills in whole waves and a persistent kernel spreads its work-groups over (default `132`, an H200)."},
