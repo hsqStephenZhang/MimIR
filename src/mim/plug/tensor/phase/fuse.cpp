@@ -110,6 +110,22 @@ static bool half_float(const Def* T) {
     return false;
 }
 
+/// Whether an input of @p im reads a coordinate that is not a single loop, such as a convolution's window.
+static bool reads_window(World& w, const btensor::MapRedPost& im) {
+    auto nis = Lit::isa(im.nis);
+    auto n   = Lit::isa(im.Rn);
+    if (!nis || !n) return true;
+    for (u64 k = 0; k != *nis; ++k) {
+        auto R    = im.Ris->proj(*nis, k);
+        auto r    = Lit::isa(R);
+        auto data = r ? aff_canon(im.maps->proj(*nis, k), im.Rn, R) : nullptr;
+        if (!data) return true;
+        auto loops = lit_projs(w.app(w.app(w.annex<tensor::aff_perm_raw>(), {im.Rn, R}), data)->proj(2, 1), *r);
+        if (!loops || std::ranges::any_of(*loops, [&](u64 l) { return l >= *n; })) return true;
+    }
+    return false;
+}
+
 /// On a GPU, a pointwise producer of a half-float contraction's first input `(i, k)` is mapped tile by tile inside the
 /// Tensor Core kernel (`gpu.tc_wgmma_kernel`'s prologue), so it is fused although the product reads it `N` times.
 /// `-X gpu:prologue=2` always fuses; the default `1` fuses only where the producer's own pass would cost more than the
@@ -474,6 +490,11 @@ const Def* Fuse::fuse_epilogue(const App* callee, const Def* arg) {
     auto i_nps_lit = Lit::isa<u64>(im.nps);
     if (!i_nps_lit) return nullptr;
     auto i_nps_nat = *i_nps_lit;
+
+    // Measured on H200: a GPU convolution kernel with an epilogue takes twice as long, a separate elementwise kernel
+    // next to nothing; a product's epilogue costs less than the extra pass over its output.
+    if (w.driver().is_loaded("gpu") && !w.driver().arg_nat("tensor", "gpu-epilogue").value_or(0) && reads_window(w, im))
+        return nullptr;
 
     log().d("fuse trailing map {} {} into the epilogue of {}", callee, arg, inner_def);
 
