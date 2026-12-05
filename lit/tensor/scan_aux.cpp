@@ -1,5 +1,5 @@
-// Driver for scan_exec.mim: checks the running sum `tensor.scan` computes along the leading axis.
-// Exit code: 0 if every output matches, 1 otherwise.
+// Driver for scan_exec.mim: checks the running sums `tensor.scan` computes along the leading axis, front to back and
+// back to front. Exit code: 0 if every output matches, 1 otherwise.
 
 #include <cstdint>
 #include <cstdio>
@@ -7,6 +7,7 @@
 extern "C" {
 // `«s; I32»` tensors lower to plain pointers at the C ABI (see fc_aux.cpp).
 int32_t* prefix_sum(int32_t* input);
+int32_t* suffix_sum(int32_t* input);
 }
 
 int main() {
@@ -27,5 +28,16 @@ int main() {
             }
         }
     if (bad) std::printf("prefix_sum: %d mismatches\n", bad);
+
+    int32_t* suf    = suffix_sum(in);
+    int32_t back[C] = {0, 0, 0};
+    for (size_t n = N; n-- > 0;)
+        for (size_t c = 0; c < C; ++c) {
+            back[c] += in[n * C + c];
+            if (suf[n * C + c] != back[c]) {
+                if (++bad <= 5) std::printf("suffix_sum[%zu,%zu]: got %d want %d\n", n, c, suf[n * C + c], back[c]);
+            }
+        }
+    if (bad) std::printf("%d mismatches\n", bad);
     return bad ? 1 : 0;
 }

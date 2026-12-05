@@ -116,6 +116,9 @@ private:
     const Def* lower_gather(const App*);
     const Def* lower_scatter(const App*);
     const Def* lower_scan(const App*);
+    /// Lowers up front the ops that the open element functions of @p body reference but do not depend on.
+    /// An element function has no continuation to chain their memory or a scan's loop in front of.
+    void lower_element_refs(const Def* body);
     const Def* splat_buffer(const Def*, const Def*);
 
     /// A `⊥: mem.M 0` placeholder consumed by emitted buffer operations; AddMem replaces it with the

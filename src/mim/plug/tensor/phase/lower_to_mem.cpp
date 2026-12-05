@@ -282,11 +282,13 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
     // Scope the fresh-memory bookkeeping: ops lowered while this body is rewritten mint their receiving
     // continuations into pending_, which are chained in front of the finished body. Nested lams anchor
     // their own requests (and their own per-lam op memo).
-    auto _  = fe::Restore(pending_, {});
-    auto c_ = fe::Restore(calls_, {});
-    auto __ = fe::Restore(fresh_memo_, {});
-    auto d_ = fe::Restore(drained_, {});
-    auto s_ = fe::Restore(shared_, {});
+    // An open element function sees the ops that lower_element_refs lowered in its enclosing continuation.
+    auto element = !Pi::isa_cn(lam->type()) && lam->is_open();
+    auto _       = fe::Restore(pending_, {});
+    auto c_      = fe::Restore(calls_, {});
+    auto __      = fe::Restore(fresh_memo_, element ? fresh_memo_ : DefMap<const Def*>());
+    auto d_      = fe::Restore(drained_, {});
+    auto s_      = fe::Restore(shared_, {});
     if (shape_poly_.contains(lam)) return uncurry(lam);
     auto new_lam = new_world().mut_lam(rewrite(lam->type())->as<Pi>());
     map(lam, new_lam);
@@ -294,7 +296,8 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
 
     auto ___    = enter(lam);
     auto filter = rewrite(lam->filter());
-    auto body   = wrap_fresh_mem(rewrite(lam->body()));
+    if (Pi::isa_cn(lam->type())) lower_element_refs(lam->body());
+    auto body = wrap_fresh_mem(rewrite(lam->body()));
     new_lam->set(filter, body);
     return seal(lam, new_lam);
 }
@@ -342,8 +345,10 @@ const Def* LowerToMem::uncurry(Lam* lam) {
     for (auto arg : adapter->vars())
         args.emplace_back(arg);
     adapter->app(true, new_lam, w.tuple(args));
-    auto ___ = enter(lam);
-    new_lam->set(rewrite(inner->filter()), wrap_fresh_mem(rewrite(inner->body())));
+    auto ___    = enter(lam);
+    auto filter = rewrite(inner->filter());
+    lower_element_refs(inner->body());
+    new_lam->set(filter, wrap_fresh_mem(rewrite(inner->body())));
     return seal(lam, new_lam);
 }
 
@@ -1292,6 +1297,33 @@ const Def* LowerToMem::lower_concat(const App* app) {
     auto [am, dst] = buffer::op_alloc(r, s_out, T, fresh_mem())->projs<2>();
     auto [m, out]  = w.app(op, w.tuple({am, dst, arg}))->projs<2>();
     return out;
+}
+
+void LowerToMem::lower_element_refs(const Def* body) {
+    DefSet outside, inside;
+    MutSet elems;
+    fe::Vector<std::pair<const Def*, bool>> stack{{body, false}};
+    fe::Vector<const App*> ops;
+    while (!stack.empty()) {
+        auto [d, in] = stack.back();
+        stack.pop_back();
+        if (!(in ? inside : outside).emplace(d).second) continue;
+        if (auto lam = d->isa_mut<Lam>()) {
+            if (Pi::isa_cn(lam->type()) || !lam->is_set() || lam->is_closed()) continue;
+            elems.emplace(lam);
+            in = true;
+        } else if (d->isa_mut()) {
+            continue;
+        } else if (auto app = d->isa<App>(); in && app && wants_fresh_mem(app)) {
+            ops.emplace_back(app);
+        }
+        for (auto op : d->ops())
+            stack.emplace_back(op, in);
+    }
+    std::ranges::sort(ops, GIDLt<const Def*>());
+    for (auto op : ops)
+        if (std::ranges::none_of(op->free_vars(), [&](const Var* v) { return elems.contains(v->binder()); }))
+            rewrite(op);
 }
 
 const Def* LowerToMem::lower_scan(const App* app) {
