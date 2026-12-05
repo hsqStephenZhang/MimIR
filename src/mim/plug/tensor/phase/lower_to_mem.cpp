@@ -55,7 +55,7 @@ bool wants_fresh_mem(const App* app) {
     return Axm::isa<tensor::generate>(app) || Axm::isa<tensor::broadcast>(app) || Axm::isa<tensor::map_reduce_post>(app)
         || Axm::isa<tensor::pad>(app) || Axm::isa<tensor::concat>(app) || Axm::isa<tensor::gather>(app)
         || Axm::isa<tensor::scatter>(app) || Axm::isa<tensor::set>(app) || Axm::isa<tensor::from_array>(app)
-        || Axm::isa<tensor::scalar>(app) || Axm::isa<tensor::splat>(app);
+        || Axm::isa<tensor::scalar>(app) || Axm::isa<tensor::splat>(app) || Axm::isa<tensor::scan>(app);
 }
 
 void validate_array_literal(const App* app) {
@@ -161,7 +161,7 @@ void LowerToMem::validate() {
                         sh->blame("cannot bufferize: partially applied shape-polymorphic function").bail();
             if (auto f = op->isa_mut<Lam>(); f && is_tensor_fn(f) && f->ret_pi() && !d->isa<Var>()
                                              && !(d->isa<App>() && d->as<App>()->callee() == op)
-                                             && !Axm::isa<cps::cps2ds_dep>(d))
+                                             && !Axm::isa<cps::cps2ds_dep>(d) && !Axm::isa<tensor::scan, 1>(d))
                 f->blame("cannot bufferize: tensor-processing function used as a value").bail();
             wl.push(op);
         }
@@ -253,6 +253,11 @@ const Def* LowerToMem::wrap_fresh_mem(const Def* body) {
     auto& w = new_world();
     // The last-minted continuation carries the original body; the lam ends up requesting the first memory.
     for (auto k : pending_ | std::views::reverse) {
+        if (auto call = fe::lookup(calls_, k)) {
+            k->set(false, body);
+            body = call;
+            continue;
+        }
         k->set(true, body); // filter `tt`: k vanishes as soon as AddMem substitutes the real memory
         body = w.app(w.annex<mem::fresh>(), w.tuple({w.lit_nat_0(), k}));
     }
@@ -277,10 +282,13 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
     // Scope the fresh-memory bookkeeping: ops lowered while this body is rewritten mint their receiving
     // continuations into pending_, which are chained in front of the finished body. Nested lams anchor
     // their own requests (and their own per-lam op memo).
-    auto _  = fe::Restore(pending_, {});
-    auto __ = fe::Restore(fresh_memo_, {});
-    auto d_ = fe::Restore(drained_, {});
-    auto s_ = fe::Restore(shared_, {});
+    // An open element function sees the ops that lower_element_refs lowered in its enclosing continuation.
+    auto element = !Pi::isa_cn(lam->type()) && lam->is_open();
+    auto _       = fe::Restore(pending_, {});
+    auto c_      = fe::Restore(calls_, {});
+    auto __      = fe::Restore(fresh_memo_, element ? fresh_memo_ : DefMap<const Def*>());
+    auto d_      = fe::Restore(drained_, {});
+    auto s_      = fe::Restore(shared_, {});
     if (shape_poly_.contains(lam)) return uncurry(lam);
     auto new_lam = new_world().mut_lam(rewrite(lam->type())->as<Pi>());
     map(lam, new_lam);
@@ -288,7 +296,8 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
 
     auto ___    = enter(lam);
     auto filter = rewrite(lam->filter());
-    auto body   = wrap_fresh_mem(rewrite(lam->body()));
+    if (Pi::isa_cn(lam->type())) lower_element_refs(lam->body());
+    auto body = wrap_fresh_mem(rewrite(lam->body()));
     new_lam->set(filter, body);
     return seal(lam, new_lam);
 }
@@ -336,8 +345,10 @@ const Def* LowerToMem::uncurry(Lam* lam) {
     for (auto arg : adapter->vars())
         args.emplace_back(arg);
     adapter->app(true, new_lam, w.tuple(args));
-    auto ___ = enter(lam);
-    new_lam->set(rewrite(inner->filter()), wrap_fresh_mem(rewrite(inner->body())));
+    auto ___    = enter(lam);
+    auto filter = rewrite(inner->filter());
+    lower_element_refs(inner->body());
+    new_lam->set(filter, wrap_fresh_mem(rewrite(inner->body())));
     return seal(lam, new_lam);
 }
 
@@ -372,6 +383,7 @@ const Def* LowerToMem::rewrite_imm_App(const App* app) {
     if (Axm::isa<tensor::concat>(app)) return lower_concat(app);
     if (Axm::isa<tensor::gather>(app)) return lower_gather(app);
     if (Axm::isa<tensor::scatter>(app)) return lower_scatter(app);
+    if (Axm::isa<tensor::scan>(app)) return lower_scan(app);
     if (auto sh = app->callee()->isa<App>())
         if (auto f = sh->callee()->isa_mut<Lam>(); f && shape_poly_.contains(f)) {
             auto callee = rewrite(f);
@@ -1285,6 +1297,103 @@ const Def* LowerToMem::lower_concat(const App* app) {
     auto [am, dst] = buffer::op_alloc(r, s_out, T, fresh_mem())->projs<2>();
     auto [m, out]  = w.app(op, w.tuple({am, dst, arg}))->projs<2>();
     return out;
+}
+
+void LowerToMem::lower_element_refs(const Def* body) {
+    DefSet outside, inside;
+    MutSet elems;
+    fe::Vector<std::pair<const Def*, bool>> stack{{body, false}};
+    fe::Vector<const App*> ops;
+    while (!stack.empty()) {
+        auto [d, in] = stack.back();
+        stack.pop_back();
+        if (!(in ? inside : outside).emplace(d).second) continue;
+        if (auto lam = d->isa_mut<Lam>()) {
+            if (Pi::isa_cn(lam->type()) || !lam->is_set() || lam->is_closed()) continue;
+            elems.emplace(lam);
+            in = true;
+        } else if (d->isa_mut()) {
+            continue;
+        } else if (auto app = d->isa<App>(); in && app && wants_fresh_mem(app)) {
+            ops.emplace_back(app);
+        }
+        for (auto op : d->ops())
+            stack.emplace_back(op, in);
+    }
+    std::ranges::sort(ops, GIDLt<const Def*>());
+    for (auto op : ops)
+        if (std::ranges::none_of(op->free_vars(), [&](const Var* v) { return elems.contains(v->binder()); }))
+            rewrite(op);
+}
+
+const Def* LowerToMem::lower_scan(const App* app) {
+    auto& w                       = new_world();
+    auto [meta, shapes, step_arg] = app->callee()->as<App>()->uncurry_args<3>();
+    auto n                        = rewrite(meta->proj(5, 2));
+    auto input                    = rewrite(app->arg(2, 0));
+    auto init                     = rewrite(app->arg(2, 1));
+    auto step                     = rewrite(step_arg);
+    auto step_dom                 = Pi::isa_cn(step->type())->dom();
+    auto done_ty                  = Pi::isa_cn(step_dom->proj(3, 2))->dom();
+    auto out_ty                   = buf_of(app->type()->proj(2, 0));
+    auto [iro, iso, ioT]          = Axm::isa<buffer::Buf>(input->type())->args<3>();
+    auto [bro, bso, boT]          = Axm::isa<buffer::Buf>(out_ty)->args<3>();
+    auto mem_ty                   = w.call<mem::M>(0);
+    auto state_ty                 = init->type();
+
+    // Input and initial state are parameters, so that a buffer op another scan shares does not land in this loop.
+    auto res_ty = w.sigma({mem_ty, out_ty, state_ty});
+    auto fun    = w.mut_fun(w.sigma({mem_ty, input->type(), state_ty}), res_ty)->set("tensor_scan");
+    // The loop is called from the enclosing continuation, not where its result is first referenced (a `generate`'s
+    // element body, say).
+    auto call_mem = fresh_mem();
+    auto result   = w.mut_con(res_ty)->set("scan_result");
+    pending_.push_back(result);
+    calls_[result] = w.app(fun, w.tuple({w.tuple({call_mem, input, init}), result}));
+
+    auto [args, ret]              = fun->vars<2>();
+    auto [fun_mem, in_arg, state] = args->projs<3>();
+    auto [alloc_mem, out]         = buffer::op_alloc(bro, bso, boT, fun_mem)->projs<2>();
+
+    // The loop threads its memory through every continuation; only the step, a tensor function without one, leaves it
+    // to `mem.add_mem`.
+    auto loop_ty = w.sigma({mem_ty, w.type_i64(), out_ty, state_ty});
+    auto head    = w.mut_con(loop_ty)->set("scan_head");
+    auto body    = w.mut_con(loop_ty)->set("scan_body");
+    auto exit    = w.mut_con(loop_ty)->set("scan_exit");
+    auto cmp     = w.call(core::icmp::ul, Defs{head->var(4, 1), w.call<core::bitcast>(w.type_i64(), n)});
+    head->branch(false, cmp, body, exit, head->var());
+    exit->app(false, ret, w.tuple({exit->var(4, 0), exit->var(4, 2), exit->var(4, 3)}));
+    fun->set(false, w.app(head, w.tuple({alloc_mem, w.lit_i64(0), out, state})));
+
+    auto [body_mem, at, acc, carry] = body->vars<4>();
+    auto done                       = w.mut_con(done_ty)->set("scan_step");
+    auto [slice, next_state]        = done->var()->projs<2>();
+    auto done_mem                   = mem::mem_var(done);
+    auto step_mem                   = done_mem ? done_mem : bot_mem();
+    const Def* written              = nullptr;
+    if (auto slice_buf = Axm::isa<buffer::Buf>(slice->type())) {
+        auto [sro, sso, soT] = slice_buf->args<3>();
+        written              = buffer::op_update_leading_slice(boT, n, bro, bso, sro, sso, step_mem, acc, at, slice);
+    } else {
+        // Every axis of a position folded away, so the output is one-dimensional and a position is one element.
+        written = buffer::op_write(bro, bso, boT, step_mem, acc, w.call(core::conv::u, n, at), slice);
+    }
+    auto next                       = w.call(core::wrap::add, core::Mode::nsuw, Defs{at, w.lit_i64(1)});
+    auto [written_mem, written_out] = written->projs<2>();
+    done->app(false, head, w.tuple({written_mem, next, written_out, next_state}));
+
+    const Def* element = nullptr;
+    if (auto elem_buf = Axm::isa<buffer::Buf>(step_dom->proj(3, 0))) {
+        auto [ero, eso, eoT] = elem_buf->args<3>();
+        element              = buffer::op_leading_slice(eoT, n, iro, iso, ero, eso, in_arg, at);
+    } else {
+        element = buffer::op_read(iro, iso, ioT, body_mem, in_arg, w.call(core::conv::u, n, at))->proj(2, 1);
+    }
+    body->app(false, step, w.tuple({element, carry, done}));
+
+    auto [res_mem, res_out, res_state] = result->vars<3>();
+    return w.tuple({res_out, res_state});
 }
 
 const Def* LowerToMem::lower_gather(const App* app) {

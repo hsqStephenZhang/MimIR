@@ -115,6 +115,10 @@ private:
     const Def* lower_concat(const App*);
     const Def* lower_gather(const App*);
     const Def* lower_scatter(const App*);
+    const Def* lower_scan(const App*);
+    /// Lowers up front the ops that the open element functions of @p body reference but do not depend on.
+    /// An element function has no continuation to chain their memory or a scan's loop in front of.
+    void lower_element_refs(const Def* body);
     const Def* splat_buffer(const Def*, const Def*);
 
     /// A `⊥: mem.M 0` placeholder consumed by emitted buffer operations; AddMem replaces it with the
@@ -147,6 +151,8 @@ private:
     bool tensors_seen_ = false;
     /// The fresh-memory continuations minted while the current lam's body is being rewritten.
     fe::Vector<Lam*> pending_;
+    /// The pending_ continuations that receive the result of a call rather than a fresh memory, with that call.
+    LamMap<const Def*> calls_;
     /// Per-lam memo for the ops that consume a fresh memory (see LowerToMem::rewrite).
     DefMap<const Def*> fresh_memo_;
     /// Per Axm, whether it has an annex `<axiom>_tile`.
