@@ -390,6 +390,14 @@ const Def* Fuse::fuse_map_reduce(const App* app) {
 /// output strip-mined to `s_in`) at the unpacked coordinates `s_out`?
 static bool
 is_unpack_read(World& w, const Def* map, const Def* r_in, const Def* s_in, const Def* r_out, const Def* s_out) {
+    // Over extents of 1 a broadcast read is the same map as a reshape, so the number of cells tells them apart.
+    auto ri = Lit::isa(r_in), ro = Lit::isa(r_out);
+    auto si = ri ? lit_projs(s_in, *ri) : std::nullopt;
+    auto so = ro ? lit_projs(s_out, *ro) : std::nullopt;
+    if (si && so
+        && std::ranges::fold_left(*si, u64(1), std::multiplies{})
+               != std::ranges::fold_left(*so, u64(1), std::multiplies{}))
+        return false;
     auto expected = w.app(w.app(w.annex<tensor::reshape_aff>(), {r_in, r_out}), {s_in, s_out});
     auto a        = aff_canon(map, r_out, r_in);
     return a && a == aff_canon(expected, r_out, r_in);
