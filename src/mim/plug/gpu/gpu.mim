@@ -301,6 +301,13 @@ axm mma_m16n8k16_bf16: [GlobalM, «4; «2; math.BF16»», «2; «2; math.BF16»�
 /// Warp-collective `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` on F32 fragments, which it rounds to TF32 (`cvt.rna.tf32.f32`) first.
 axm mma_m16n8k8_tf32: [GlobalM, «4; math.F32», «2; math.F32», «4; math.F32»] → [GlobalM, «4; math.F32»];
 ///
+/// #### mma_m16n8k8_tf32_raw / round_tf32
+///
+/// `mma_m16n8k8_tf32` on fragments that are TF32 already: the hardware ignores the low 13 bits of each F32, so `round_tf32` rounds them first as `cvt.rna.tf32.f32` does for finite values.
+axm mma_m16n8k8_tf32_raw: [GlobalM, «4; math.F32», «2; math.F32», «4; math.F32»] → [GlobalM, «4; math.F32»];
+anx lam round_tf32 (x: math.F32): math.F32 =
+    core.bitcast math.F32 (core.bit2.and 4294967296 (core.wrap.add 0 (core.bitcast I32 x, 4096I32), 4294959104I32));
+///
 /// #### device_tensor_map
 ///
 /// Encodes a 2D `SWIZZLE_128B` Hopper TMA tensor map on the host (`cuTensorMapEncodeTiled`) and copies
@@ -2432,6 +2439,226 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
                         (sync, core.bitcast I64 k_tiles, λ (b: Nat): Nat = core.nat.add (b, core.nat.sub (Stages, 1)), 0, ff, tt, ff)
                         ((m1, m3), acc0, ring) (fill, step);
                     let m1 = cu_store_mma_c (M, N, BM, BN, WY, WX) (m1, block_m, block_n, wy, wx, lane, acc, wc2);
+                    (m1, m3)));
+
+/// FlashAttention-style fused attention on TF32 Tensor Cores (`mma.sync.m16n8k8`).
+/// Work-group `g` owns `BM` query rows of batch `g / ⌈Lq / BM⌉` with a warp per 16 rows, and streams `BN`-key tiles of K and V through a shared ring, where each work-item rounds the chunks it copied to TF32 once they land.
+/// A warp keeps its Q fragments, the running maxima, partial sums and the output accumulator in registers, and rescales the accumulator whenever a maximum grows.
+/// The fragments permute the columns `m16n8k8` names: the score C-fragment is the A-fragment of `P · V` as it is, two k steps of K are one 16-byte load, and four n tiles of V one 16-byte load per row.
+/// `ptr_q`, `ptr_k` and `ptr_v` address `(batch, row, column)`, where K and V hold 4 consecutive columns in 16 aligned bytes.
+/// `score (mem, batch, i, j, s)` turns the product `s` of query `i` and key `j` into its score, `ex` is the exponential, and `write_o2` writes two adjacent output columns.
+anx lam tc_attn_kernel (B Lq Lk D Dv BM BN Stages: Nat)
+    (ptr_q ptr_k ptr_v: [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr (math.F32)],
+     score: [GlobalM, Nat, Nat, Nat, math.F32] → [GlobalM, math.F32],
+     ex: math.F32 → math.F32,
+     write_o2: [GlobalM, Nat, Nat, Nat, «2; math.F32»] → GlobalM)
+    (m1: GlobalM, m3: SharedM, group_id item_id: Nat)
+    : [GlobalM, SharedM] =
+    let F      = math.F32;
+    let ninf   = math.neg_inf (23, 8);
+    let BM     = refly.check (core.bit2.and 2 (0 < BM, core.nat.rem (BM, 16) == 0), BM,
+        "gpu.tc_attn_kernel: BM must be a positive multiple of 16");
+    let BN     = refly.check (core.bit2.and 2 (0 < BN, core.nat.rem (BN, 8) == 0), BN,
+        "gpu.tc_attn_kernel: BN must be a positive multiple of 8");
+    let NT     = core.nat.mul (core.nat.div (BM, 16), 32);
+    let D      = refly.check (core.bit2.and 2 (core.bit2.and 2 (0 < D, core.nat.rem (D, 16) == 0), core.nat.div (D, 4) <= NT), D,
+        "gpu.tc_attn_kernel: D must be a positive multiple of 16 of at most 4 NT");
+    let Dv     = refly.check (core.bit2.and 2 (core.bit2.and 2 (0 < Dv, core.nat.rem (Dv, 32) == 0), core.nat.div (Dv, 4) <= NT), Dv,
+        "gpu.tc_attn_kernel: Dv must be a positive multiple of 32 of at most 4 NT");
+    let KD2    = core.nat.div (D, 16);
+    let NS     = core.nat.div (BN, 8);
+    let NV4    = core.nat.div (Dv, 32);
+    let D4     = core.nat.div (D, 4);
+    let V4     = core.nat.div (Dv, 4);
+    // Row strides of 16 (K) and 4 (V) banks modulo 32 keep the fragment reads free of bank conflicts.
+    let DP4    = core.nat.div (core.nat.add (D, core.nat.rem (core.nat.sub (48, core.nat.rem (D, 32)), 32)), 4);
+    let VP4    = core.nat.add (V4, 1);
+    let q_blks = core.nat.div (core.nat.add (Lq, core.nat.sub (BM, 1)), BM);
+    let k_blks = core.nat.div (core.nat.add (Lk, core.nat.sub (BN, 1)), BN);
+    let batch  = (0, core.nat.div (group_id, q_blks))#(1 < B);
+    // The last row blocks of a causal mask see the most keys, so they start first.
+    let qb     = core.nat.sub (core.nat.sub (q_blks, 1), core.nat.rem (group_id, q_blks));
+    let lane   = core.nat.rem (item_id, 32);
+    let g      = core.nat.div (lane, 4);
+    let t      = core.nat.rem (lane, 4);
+    let ia     = core.nat.add (core.nat.add (core.nat.mul (qb, BM), core.nat.mul (core.nat.div (item_id, 32), 16)), g);
+    let ib     = core.nat.add (ia, 8);
+    let q_div  = core.nat.rem (Lq, BM) == 0;
+    let k_div  = core.nat.rem (Lk, BN) == 0;
+    let ok_a   = core.select (q_div, tt, core.ncmp.l (ia, Lq));
+    let ok_b   = core.select (q_div, tt, core.ncmp.l (ib, Lq));
+    let ca     = core.select (ok_a, ia, 0);
+    let cb     = core.select (ok_b, ib, 0);
+    let QF     = «KD2; «2; «4; F»»»;
+    let SF     = «NS; «4; F»»;
+    let OF     = «NV4; «4; «4; F»»»;
+    let Acc    = [«2; F», «2; F», OF];
+    let SkTile = «BN; «DP4; «4; F»»»;
+    let SvTile = «BN; «VP4; «4; F»»»;
+    let Slot   = [SharedPtr SkTile, SharedPtr SvTile];
+    let at4    = λ (v: «4; F», i: Nat): F = v#(core.idx 0 4 i);
+    let fmax   = λ (a b: F): F = math.extrema.iM 0 (a, b);
+    fun mmax (m1: GlobalM, a b: F)@tt: [GlobalM, F] = return (m1, fmax (a, b));
+    fun madd (m1: GlobalM, a b: F)@tt: [GlobalM, F] = return (m1, math.arith.add 0 (a, b));
+
+    // Step `2 p + h` of `Q · Kᵀ` reads columns `16 p + 4 t + 2 h` and `+ 1` where `m16n8k8` names `t` and `t + 4`.
+    let ld = λ (m1: GlobalM, i c: Nat): [GlobalM, F] =
+        let (m1, p) = ptr_q (m1, batch, i, c);
+        let (m1, v) = mem.load (m1, p);
+        (m1, round_tf32 v);
+    let (m1, qf) = simt_unroll @[GlobalM, QF] KD2 (m1, ‹KD2; ‹2; ‹4; 0:F›››)
+        (λ (kp: Idx KD2, (m1: GlobalM, qf: QF)): [GlobalM, QF] =
+            simt_unroll @[GlobalM, QF] 2 (m1, qf) (λ (h: Idx 2, (m1: GlobalM, qf: QF)): [GlobalM, QF] =
+                let c        = core.nat.add (core.nat.add (core.nat.mul (16, core.idx2nat kp), core.nat.mul (4, t)), core.nat.mul (2, core.idx2nat h));
+                let (m1, a0) = ld (m1, ca, c);
+                let (m1, a1) = ld (m1, cb, c);
+                let (m1, a2) = ld (m1, ca, core.nat.add (c, 1));
+                let (m1, a3) = ld (m1, cb, core.nat.add (c, 1));
+                let a: «4; F» = (a0, a1, a2, a3);
+                (m1, qf#kp#h ← a)));
+
+    // Work-item `C4 r + c` copies chunk `c` of rows `r, r + ⌊NT / C4⌋, …`, which are a constant apart.
+    let chunks = λ (C4: Nat) (m: KMem, body: [KMem, Nat, Nat] → KMem): KMem =
+        let RS    = core.nat.div (NT, C4);
+        let steps = core.nat.div (core.nat.add (BN, core.nat.sub (RS, 1)), RS);
+        let c4    = core.nat.rem (item_id, C4);
+        let r0    = core.nat.div (item_id, C4);
+        simt_unroll @KMem steps m (λ (st: Idx steps, m: KMem): KMem =
+            let r = core.nat.add (r0, core.nat.mul (core.idx2nat st, RS));
+            simt_when @KMem (core.bit2.and 2 (core.select (core.nat.rem (NT, C4) == 0, tt, core.ncmp.l (r0, RS)),
+                                              core.select (core.nat.rem (BN, RS) == 0, tt, core.ncmp.l (r, BN))), m,
+                λ (m: KMem): KMem = body (m, r, c4)));
+    let copy = λ (C4 CP4: Nat) (ptr: [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr F])
+                 (m: KMem, s: SharedPtr «BN; «CP4; «4; F»»», kb: Nat): KMem =
+        chunks C4 (m, λ ((m1: GlobalM, m3: SharedM), r c4: Nat): KMem =
+            let j    = core.nat.add (core.nat.mul (kb, BN), r);
+            let sptr = mem.lea (mem.lea (s, core.idx 0 BN r), core.idx 0 CP4 c4);
+            simt_if_else @KMem (core.select (k_div, tt, core.ncmp.l (j, Lk)), (m1, m3),
+                λ ((m1: GlobalM, m3: SharedM)): KMem =
+                    let (m1, gp) = ptr (m1, batch, j, core.nat.mul (4, c4));
+                    cp_async_cg_16 @(«4; F», F) (m1, m3, sptr, gp),
+                λ ((m1: GlobalM, m3: SharedM)): KMem = (m1, cp_async_zero_16 @«4; F» (m3, sptr))));
+    let round = λ (C4 CP4: Nat) (m: KMem, s: SharedPtr «BN; «CP4; «4; F»»»): KMem =
+        chunks C4 (m, λ ((m1: GlobalM, m3: SharedM), r c4: Nat): KMem =
+            let p        = mem.lea (mem.lea (mem.lea (s, core.idx 0 BN r), core.idx 0 CP4 c4), core.idx 0 4 0);
+            let (m3, v)  = vload4 @(F, addr_space_shared) (m3, p);
+            (m1, vstore4 @(F, addr_space_shared) (m3, p, ‹e: 4; round_tf32 (v#e)›)));
+
+    simt_with_shared_ring @(SkTile, [GlobalM, SharedM]) Stages m3
+        (λ (m3: SharedM, sk_slots: «Stages; SharedPtr SkTile»): [GlobalM, SharedM] =
+            simt_with_shared_ring @(SvTile, [GlobalM, SharedM]) Stages m3
+                (λ (m3: SharedM, sv_slots: «Stages; SharedPtr SvTile»): [GlobalM, SharedM] =
+                    let ring: «Stages; Slot» = ‹st: Stages; (sk_slots#st, sv_slots#st)›;
+                    fun fill (m: KMem, kb: Nat, _: Nat, (sk: SharedPtr SkTile, sv: SharedPtr SvTile))@tt: KMem =
+                        let m = copy (D4, DP4) ptr_k (m, sk, kb);
+                        return (copy (V4, VP4) ptr_v (m, sv, kb));
+                    fun step ((m1: GlobalM, m3: SharedM), acc: Acc, kb: Nat, (sk: SharedPtr SkTile, sv: SharedPtr SvTile))@tt: [KMem, Acc] =
+                        let (mx, l, o) = acc;
+                        let (m1, m3, s) = simt_unroll @[GlobalM, SharedM, SF] KD2 (m1, m3, ‹NS; ‹4; 0:F››)
+                            (λ (kp: Idx KD2, (m1: GlobalM, m3: SharedM, s: SF)): [GlobalM, SharedM, SF] =
+                                let c4 = core.nat.add (core.nat.mul (4, core.idx2nat kp), t);
+                                simt_unroll @[GlobalM, SharedM, SF] NS (m1, m3, s)
+                                    (λ (ns: Idx NS, (m1: GlobalM, m3: SharedM, s: SF)): [GlobalM, SharedM, SF] =
+                                        let p = mem.lea (mem.lea (mem.lea (sk, core.idx 0 BN (core.nat.add (core.nat.mul (8, core.idx2nat ns), g))),
+                                                                  core.idx 0 DP4 c4), core.idx 0 4 0);
+                                        let (m3, b) = vload4 @(F, addr_space_shared) (m3, p);
+                                        let b0: «2; F» = (at4 (b, 0), at4 (b, 1));
+                                        let b1: «2; F» = (at4 (b, 2), at4 (b, 3));
+                                        let (m1, d) = mma_m16n8k8_tf32_raw (m1, qf#kp#(core.idx 0 2 0), b0, s#ns);
+                                        let (m1, d) = mma_m16n8k8_tf32_raw (m1, qf#kp#(core.idx 0 2 1), b1, d);
+                                        (m1, m3, s#ns ← d)));
+                        let j0 = core.nat.add (core.nat.mul (kb, BN), core.nat.mul (2, t));
+                        let one = λ (m1: GlobalM, i j: Nat, x: F): [GlobalM, F] =
+                            let ok = core.select (k_div, tt, core.ncmp.l (j, Lk));
+                            let (m1, v) = score (m1, batch, i, core.select (ok, j, 0), x);
+                            (m1, core.select (ok, v, ninf));
+                        let (m1, s) = simt_unroll @[GlobalM, SF] NS (m1, s)
+                            (λ (ns: Idx NS, (m1: GlobalM, s: SF)): [GlobalM, SF] =
+                                let j = core.nat.add (j0, core.nat.mul (8, core.idx2nat ns));
+                                let c = s#ns;
+                                let (m1, v0) = one (m1, ca, j, at4 (c, 0));
+                                let (m1, v1) = one (m1, ca, core.nat.add (j, 1), at4 (c, 1));
+                                let (m1, v2) = one (m1, cb, j, at4 (c, 2));
+                                let (m1, v3) = one (m1, cb, core.nat.add (j, 1), at4 (c, 3));
+                                let v: «4; F» = (v0, v1, v2, v3);
+                                (m1, s#ns ← v));
+                        let (ma, mb) = simt_unroll @«2; F» NS (mx#(core.idx 0 2 0), mx#(core.idx 0 2 1))
+                            (λ (ns: Idx NS, (ma mb: F)): «2; F» =
+                                let c = s#ns;
+                                (fmax (ma, fmax (at4 (c, 0), at4 (c, 1))), fmax (mb, fmax (at4 (c, 2), at4 (c, 3)))));
+                        let (m1, ma) = simt_warp_reduce @F 4 mmax (m1, ma);
+                        let (m1, mb) = simt_warp_reduce @F 4 mmax (m1, mb);
+                        // A row that saw only masked scores so far keeps a shift of 0, so that no `-inf - -inf` arises.
+                        let sa = core.select (math.cmp.e 0 (ma, ninf), 0:F, ma);
+                        let sb = core.select (math.cmp.e 0 (mb, ninf), 0:F, mb);
+                        let al_a = ex (math.arith.sub 0 (mx#(core.idx 0 2 0), sa));
+                        let al_b = ex (math.arith.sub 0 (mx#(core.idx 0 2 1), sb));
+                        let p: SF = ‹ns: NS;
+                            let c = s#ns;
+                            (ex (math.arith.sub 0 (at4 (c, 0), sa)), ex (math.arith.sub 0 (at4 (c, 1), sa)),
+                             ex (math.arith.sub 0 (at4 (c, 2), sb)), ex (math.arith.sub 0 (at4 (c, 3), sb)))›;
+                        let (la, lb) = simt_unroll @«2; F» NS (math.arith.mul 0 (l#(core.idx 0 2 0), al_a), math.arith.mul 0 (l#(core.idx 0 2 1), al_b))
+                            (λ (ns: Idx NS, (la lb: F)): «2; F» =
+                                let c = p#ns;
+                                (math.arith.add 0 (la, math.arith.add 0 (at4 (c, 0), at4 (c, 1))),
+                                 math.arith.add 0 (lb, math.arith.add 0 (at4 (c, 2), at4 (c, 3)))));
+                        let o: OF = ‹q: NV4; ‹h: 4;
+                            let c = o#q#h;
+                            (math.arith.mul 0 (at4 (c, 0), al_a), math.arith.mul 0 (at4 (c, 1), al_a),
+                             math.arith.mul 0 (at4 (c, 2), al_b), math.arith.mul 0 (at4 (c, 3), al_b))››;
+                        // Tile `h` of group `q` reads column `32 q + 4 g + h` of V where `m16n8k8` names `g`.
+                        let (m1, m3, o) = simt_unroll @[GlobalM, SharedM, OF] NS (m1, m3, o)
+                            (λ (kk: Idx NS, (m1: GlobalM, m3: SharedM, o: OF)): [GlobalM, SharedM, OF] =
+                                let c = p#kk;
+                                let a: «4; F» = (round_tf32 (at4 (c, 0)), round_tf32 (at4 (c, 2)), round_tf32 (at4 (c, 1)), round_tf32 (at4 (c, 3)));
+                                let r = core.nat.add (core.nat.mul (8, core.idx2nat kk), core.nat.mul (2, t));
+                                simt_unroll @[GlobalM, SharedM, OF] NV4 (m1, m3, o)
+                                    (λ (q: Idx NV4, (m1: GlobalM, m3: SharedM, o: OF)): [GlobalM, SharedM, OF] =
+                                        let at = λ (row: Nat): SharedPtr F =
+                                            mem.lea (mem.lea (mem.lea (sv, core.idx 0 BN row), core.idx 0 VP4 (core.nat.add (core.nat.mul (8, core.idx2nat q), g))),
+                                                     core.idx 0 4 0);
+                                        let (m3, x) = vload4 @(F, addr_space_shared) (m3, at r);
+                                        let (m3, y) = vload4 @(F, addr_space_shared) (m3, at (core.nat.add (r, 1)));
+                                        let oq = o#q;
+                                        let (m1, oq) = simt_unroll @[GlobalM, «4; «4; F»»] 4 (m1, oq)
+                                            (λ (h: Idx 4, (m1: GlobalM, oq: «4; «4; F»»)): [GlobalM, «4; «4; F»»] =
+                                                let b: «2; F» = (x#h, y#h);
+                                                let (m1, d) = mma_m16n8k8_tf32_raw (m1, a, b, oq#h);
+                                                (m1, oq#h ← d));
+                                        (m1, m3, o#q ← oq)));
+                        let mx: «2; F» = (ma, mb);
+                        let l: «2; F» = (la, lb);
+                        return ((m1, m3), (mx, l, o));
+                    let acc0: Acc = (‹2; ninf›, ‹2; 0:F›, ‹NV4; ‹4; ‹4; 0:F›››);
+                    let base = async_ring @Stages (core.nat.sub (Stages, 2), ff);
+                    // Each work-item rounds the chunks it copied once they land, before the barrier that hands them to all.
+                    let sync: RingSync Stages =
+                        (base#0₇, base#1₇, base#2₇,
+                         λ (m: KMem, n: Nat, s: Idx Stages, r: []): [KMem, [], []] =
+                            let (m, h, r) = (base#3₇) (m, n, s, r);
+                            let (sk, sv)  = ring#s;
+                            (round (V4, VP4) (round (D4, DP4) (m, sk), sv), h, r),
+                         base#4₇, base#5₇, base#6₇);
+                    let ((m1, m3), acc) = ring_fold @(Acc, Slot, Stages)
+                        (sync, core.bitcast I64 k_blks, λ (b: Nat): Nat = core.nat.add (b, core.nat.sub (Stages, 1)), 0, ff, tt, ff)
+                        ((m1, m3), acc0, ring) (fill, step);
+                    let (_, l, o) = acc;
+                    let (m1, la) = simt_warp_reduce @F 4 madd (m1, l#(core.idx 0 2 0));
+                    let (m1, lb) = simt_warp_reduce @F 4 madd (m1, l#(core.idx 0 2 1));
+                    // Tile `h` of group `q` holds columns `32 q + 8 t + h` and `+ 4`.
+                    let m1 = simt_unroll @GlobalM NV4 m1 (λ (q: Idx NV4, m1: GlobalM): GlobalM =
+                        let n  = core.nat.add (core.nat.mul (32, core.idx2nat q), core.nat.mul (8, t));
+                        let oq = o#q;
+                        let wr = λ (m1: GlobalM, ok: Bool, i: Nat, s: F, e: Nat): GlobalM =
+                            let v = λ (h: Nat): F = math.arith.div 0 (at4 (oq#(core.idx 0 4 h), e), s);
+                            let m = core.nat.mul (4, core.nat.rem (e, 2));
+                            simt_when @GlobalM (ok, m1, λ (m1: GlobalM): GlobalM =
+                                let m1 = write_o2 (m1, batch, i, core.nat.add (n, m), (v 0, v 1));
+                                write_o2 (m1, batch, i, core.nat.add (n, core.nat.add (m, 2)), (v 2, v 3)));
+                        let m1 = wr (m1, ok_a, ia, la, 0);
+                        let m1 = wr (m1, ok_a, ia, la, 1);
+                        let m1 = wr (m1, ok_b, ib, lb, 2);
+                        wr (m1, ok_b, ib, lb, 3));
                     (m1, m3)));
 
 /// ## Hopper `TMA` + `mbarrier` + `wgmma` PE Combinators

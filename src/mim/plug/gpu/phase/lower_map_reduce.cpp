@@ -2168,6 +2168,508 @@ Lam* build_row_kernel(World& w,
     return kernel;
 }
 
+/// Whether @p map of rank @p r over the loops @p ext gives the loops @p tail as its last coordinates and its other
+/// coordinates independently of the loops @p free, sampled at corners and inner points.
+bool map_shape(World& w,
+               const Def* map,
+               nat_t r,
+               const Vector<nat_t>& ext,
+               const Vector<nat_t>& tail,
+               const Vector<nat_t>& free) {
+    auto n      = ext.size();
+    auto lead   = r - tail.size();
+    auto coords = [&](const Vector<nat_t>& pt) -> std::optional<Vector<s64>> {
+        DefVec args(n, [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
+        auto c = w.app(map, w.tuple(args));
+        Vector<s64> res(r);
+        for (nat_t d = 0; d != r; ++d)
+            if (auto v = eval_index(c->proj(r, d)))
+                res[d] = *v;
+            else
+                return {};
+        return res;
+    };
+    if (tail.size() > r) return false;
+    for (nat_t sample = 0; sample != 8; ++sample) {
+        Vector<nat_t> pt(n, [&](size_t d) {
+            nat_t e = ext[d];
+            return sample == 0 ? 0 : sample == 1 ? e - 1 : sample == 2 ? e / 2 : (sample * 7919 + d * 104729) % e;
+        });
+        auto moved = pt;
+        for (auto f : free)
+            moved[f] = (pt[f] * 31 + 17 + sample) % ext[f];
+        auto c = coords(pt), m = coords(moved);
+        if (!c || !m) return false;
+        for (nat_t k = 0; k != tail.size(); ++k)
+            if ((*c)[lead + k] != s64(pt[tail[k]]) || (*m)[lead + k] != s64(moved[tail[k]])) return false;
+        for (nat_t d = 0; d != lead; ++d)
+            if ((*c)[d] != (*m)[d]) return false;
+    }
+    return true;
+}
+
+/// The value @p comb returns, if it returns its memory unchanged.
+const Def* comb_value(Lam* comb) {
+    auto body = comb->body()->isa<App>();
+    if (!body || body->callee() != comb->var(2, 1)) return nullptr;
+    auto [m, acc, ins] = comb->var(2, 0)->projs<3>();
+    auto [rm, rv]      = body->arg()->projs<2>();
+    return rm == m ? rv : nullptr;
+}
+
+/// A buffer that the row operations of a softmax read through a map.
+struct RowIn {
+    const Def* buf;
+    const Def* map;
+};
+
+/// A stage of a softmax over the scores `g`: `max (acc, g)`, `acc + exp (g - m)`, or `exp (g - m) / l`.
+enum class SoftmaxStage { Max, Sum, Cells };
+
+/// The score `g` that the stage @p stage computes in @p comb over the canonical inputs that @p gl binds, where input
+/// `i` of @p comb is canonical input `idx[i]`, the maxima if `-1` or the sums if `-2`; also the exponential's callee.
+const Def* softmax_score(Lam* comb, SoftmaxStage stage, const Vector<int>& idx, Lam* gl, nat_t ncanon, const Def*& ex) {
+    auto& w = comb->world();
+    auto v  = comb_value(comb);
+    if (!v) return nullptr;
+    auto acc   = comb->var(2, 0)->proj(3, 1);
+    auto ins   = comb->var(2, 0)->proj(3, 2);
+    auto nis   = idx.size();
+    auto input = [&](int role) -> const Def* {
+        for (size_t i = 0; i != nis; ++i)
+            if (idx[i] == role) return ins->proj(nis, i);
+        return nullptr;
+    };
+    // `exp (g - m)` ↦ `g`.
+    auto shifted = [&](const Def* e) -> const Def* {
+        auto ax = Axm::isa<math::exp>(e);
+        if (!ax || ax.id() != math::exp::exp) return nullptr;
+        auto sub = Axm::isa<math::arith>(ax->arg());
+        if (!sub || sub.id() != math::arith::sub) return nullptr;
+        auto [g, m] = sub->args<2>();
+        if (m != input(-1)) return nullptr;
+        ex = ax->callee();
+        return g;
+    };
+
+    const Def* g = nullptr;
+    if (stage == SoftmaxStage::Max) {
+        auto mx = Axm::isa<math::extrema>(v);
+        if (!mx || (mx.id() != math::extrema::fmax && mx.id() != math::extrema::ieee754max)) return nullptr;
+        auto [a, b] = mx->args<2>();
+        g           = a == acc ? b : b == acc ? a : nullptr;
+    } else if (stage == SoftmaxStage::Sum) {
+        auto add = Axm::isa<math::arith>(v);
+        if (!add || add.id() != math::arith::add) return nullptr;
+        auto [a, b] = add->args<2>();
+        g           = a == acc ? shifted(b) : b == acc ? shifted(a) : nullptr;
+    } else {
+        auto div = Axm::isa<math::arith>(v);
+        if (!div || div.id() != math::arith::div) return nullptr;
+        auto [e, l] = div->args<2>();
+        g           = l == input(-2) ? shifted(e) : nullptr;
+    }
+    if (!g) return nullptr;
+
+    auto var          = comb->var();
+    auto [ms, r]      = var->type()->projs<2>();
+    auto [mt, at, it] = ms->projs<3>();
+    DefVec canon(nis, [&](size_t i) { return idx[i] < 0 ? w.bot(it->proj(nis, i)) : gl->var(ncanon, idx[i]); });
+    auto sub  = w.tuple({w.tuple({w.bot(mt), w.bot(at), nis == 1 ? canon[0] : w.tuple(canon)}), w.bot(r)});
+    auto gc   = VarRewriter(var->as<Var>(), sub).rewrite(g);
+    auto seen = DefSet();
+    if (reads_other(gc, gl->var(), seen)) return nullptr;
+    return gc;
+}
+
+/// The pieces of a softmax attention, in the world of its operations.
+struct AttnParts {
+    btensor::MapRedPost qk, max, sum, cells, pv;
+    Vector<RowIn> canon;     ///< The inputs of the row operations except their own results, each once.
+    Vector<Vector<int>> idx; ///< Per row operation (max, sum, cells), the canonical input of each of its inputs.
+    size_t s_at;             ///< The canonical input that is `Q · Kᵀ`.
+};
+
+/// The pieces of @p qk, @p max, @p sum, @p cells and @p pv, with the inputs of the row operations except their own
+/// results each once, if they read `qk`'s result through one map.
+std::optional<AttnParts> attn_parts(const App* qk, const App* max, const App* sum, const App* cells, const App* pv) {
+    auto of    = [](const App* op) { return btensor::MapRedPost::of_btensor(op->callee()->as<App>()); };
+    auto parts = AttnParts{of(qk), of(max), of(sum), of(cells), of(pv), {}, {}, 0};
+    auto s     = qk->proj(2, 1);
+    bool has_s = false;
+    for (auto [op, mr] : {std::pair{max, &parts.max}, {sum, &parts.sum}, {cells, &parts.cells}}) {
+        auto nis = Lit::as<nat_t>(mr->nis);
+        auto& ix = parts.idx.emplace_back();
+        for (nat_t i = 0; i != nis; ++i) {
+            auto buf = op->arg(4, 2)->proj(nis, i);
+            auto map = mr->maps->proj(nis, i);
+            if (buf == max->proj(2, 1) || buf == sum->proj(2, 1)) {
+                ix.emplace_back(buf == max->proj(2, 1) ? -1 : -2);
+                continue;
+            }
+            auto at = std::ranges::find_if(parts.canon, [&](const RowIn& c) {
+                return c.buf == buf && (c.map == map || Check::test_alpha(c.map, map));
+            });
+            auto c  = size_t(at - parts.canon.begin());
+            if (buf == s && at == parts.canon.end() && has_s) return {};
+            if (buf == s) has_s = true, parts.s_at = c;
+            ix.emplace_back(int(c));
+            if (at == parts.canon.end()) parts.canon.emplace_back(RowIn{buf, map});
+        }
+    }
+    if (!has_s) return {};
+    return parts;
+}
+
+/// The score function of the softmax @p parts over its canonical inputs, built in the world of @p combs (the rebuilt
+/// combiners of max, sum and cells), and the exponential's callee, if all three stages compute the same score.
+std::optional<std::pair<Lam*, const Def*>> softmax_fn(World& w, const AttnParts& parts, std::array<Lam*, 3> combs) {
+    auto n     = parts.canon.size();
+    auto f32   = parts.cells.To;
+    auto nis   = Lit::as<nat_t>(parts.cells.nis);
+    auto types = DefVec(n);
+    for (size_t i = 0; i != nis; ++i)
+        if (auto c = parts.idx[2][i]; c >= 0) types[c] = parts.cells.Tis->proj(nis, i);
+    for (auto [k, mr] : {std::pair{0, &parts.max}, {1, &parts.sum}}) {
+        auto onis = Lit::as<nat_t>(mr->nis);
+        for (size_t i = 0; i != onis; ++i)
+            if (auto c = parts.idx[k][i]; c >= 0 && !types[c]) types[c] = mr->Tis->proj(onis, i);
+    }
+    auto gl       = w.mut_lam(w.sigma(types), f32)->set("score");
+    const Def* ex = nullptr;
+    const Def* g  = nullptr;
+    auto stages   = std::array{SoftmaxStage::Max, SoftmaxStage::Sum, SoftmaxStage::Cells};
+    for (size_t k = 0; k != 3; ++k) {
+        auto gk = softmax_score(combs[k], stages[k], parts.idx[k], gl, n, ex);
+        if (!gk || (g && gk != g)) return {};
+        g = gk;
+    }
+    if (!ex) return {};
+    gl->set(true, g);
+    return std::pair{gl, ex};
+}
+
+/// An operand of an attention kernel, addressed at `(batch, x, y)`: `Q` at (i, d), `K` at (j, d), `V` at (j, n), an
+/// input of the scores at (i, j), and the output and its post's inputs at (i, n).
+struct AttnOpnd {
+    enum Kind { Q, K, V, Canon, QkPost, Out, PvPost } kind;
+    size_t idx = 0;
+};
+
+/// A map from the loops of an operation to the coordinates of one of its buffers.
+struct AttnMap {
+    const Def *map, *r, *n, *s_in, *s_out;
+};
+
+/// Where the operands of an attention kernel sit: each is read through a chain of maps from the loops of `P · V`.
+struct AttnMaps {
+    const AttnParts& p;
+    Vector<nat_t> batch_dims;
+    nat_t Lq, Lk, D, Dv;
+
+    nat_t ro1() const { return Lit::as<nat_t>(p.qk.Ro); }
+
+    static AttnMap in(const btensor::MapRedPost& mr, nat_t slot) {
+        auto nis = Lit::as<nat_t>(mr.nis);
+        return {mr.maps->proj(nis, slot), mr.Ris->proj(nis, slot), mr.Rn, mr.Sr, mr.Sis->proj(nis, slot)};
+    }
+    static AttnMap post(const btensor::MapRedPost& mr, nat_t j) {
+        auto nps = Lit::as<nat_t>(mr.nps);
+        return {mr.post_maps->proj(nps, j), mr.Rps->proj(nps, j), mr.Ro, mr.So, mr.Sps->proj(nps, j)};
+    }
+
+    /// The map through which the softmax's operations read canonical input @p c.
+    AttnMap canon(size_t c) const {
+        for (auto [k, op] : {std::pair{0, &p.max}, {1, &p.sum}, {2, &p.cells}})
+            if (auto it = std::ranges::find(p.idx[k], int(c)); it != p.idx[k].end())
+                return in(*op, nat_t(it - p.idx[k].begin()));
+        std::unreachable();
+    }
+
+    /// The maps that lead from `P · V`'s loops at `(batch, i, n, k)` to @p o; the second element tells which loops of
+    /// the first map x and y are, and whether `Q · Kᵀ`'s reduction loop `d` is appended before the last map.
+    struct Chain {
+        Vector<AttnMap> maps;
+        int x, y; ///< 0 = i, 1 = n, 2 = k, 3 = d
+    };
+    Chain chain(AttnOpnd o) const {
+        auto row    = in(p.pv, 0);
+        auto scores = canon(p.s_at);
+        switch (o.kind) {
+            case AttnOpnd::Q: return {{row, scores, in(p.qk, 0)}, 0, 3};
+            case AttnOpnd::K: return {{row, scores, in(p.qk, 1)}, 2, 3};
+            case AttnOpnd::V: return {{in(p.pv, 1)}, 2, 1};
+            case AttnOpnd::Canon: return {{row, canon(o.idx)}, 0, 2};
+            case AttnOpnd::QkPost: return {{row, scores, post(p.qk, o.idx)}, 0, 2};
+            case AttnOpnd::Out: return {{}, 0, 1};
+            case AttnOpnd::PvPost: return {{post(p.pv, o.idx)}, 0, 1};
+        }
+        std::unreachable();
+    }
+
+    std::pair<nat_t, const Def*> shape(AttnOpnd o) const {
+        auto c = chain(o);
+        if (c.maps.empty()) return {batch_dims.size() + 2, p.pv.So};
+        return {Lit::as<nat_t>(c.maps.back().r), c.maps.back().s_out};
+    }
+
+    nat_t extent(int loop) const { return loop == 0 ? Lq : loop == 1 ? Dv : loop == 2 ? Lk : D; }
+
+    /// The flat offset of @p o at the literal `(batch, x, y)`.
+    std::optional<s64> offset(World& w, AttnOpnd o, const Vector<s64>& batch, s64 x, s64 y) const {
+        auto c     = chain(o);
+        s64 lp[4]  = {0, 0, 0, 0};
+        lp[c.x]    = x;
+        lp[c.y]    = y;
+        auto coord = batch;
+        coord.insert(coord.end(), {lp[0], lp[1]});
+        if (o.kind != AttnOpnd::Out && o.kind != AttnOpnd::PvPost) coord.emplace_back(lp[2]);
+        for (size_t m = 0; m != c.maps.size(); ++m) {
+            // `Q · Kᵀ` reads its inputs at the scores' coordinates and `d`.
+            if (m == 2 && (o.kind == AttnOpnd::Q || o.kind == AttnOpnd::K)) coord.emplace_back(lp[3]);
+            auto r = Lit::as<nat_t>(c.maps[m].r);
+            DefVec args(coord.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(coord[d])); });
+            auto at = w.app(c.maps[m].map, w.tuple(args));
+            coord.resize(r);
+            for (nat_t d = 0; d != r; ++d)
+                if (auto v = eval_index(at->proj(r, d)); v && *v >= 0)
+                    coord[d] = *v;
+                else
+                    return {};
+        }
+        auto [r, shape] = this->shape(o);
+        s64 flat        = 0;
+        for (nat_t d = 0; d != r; ++d) {
+            auto e = Lit::isa<nat_t>(shape->proj(r, d));
+            if (!e || coord[d] >= s64(*e)) return {};
+            flat = flat * s64(*e) + coord[d];
+        }
+        return flat;
+    }
+
+    /// The strides of @p o along x and y, if its offset is `base (batch) + x · sx + y · sy` at the sample points and
+    /// below `2^31`.
+    std::optional<std::pair<s64, s64>> strides(World& w, AttnOpnd o) const {
+        auto c   = chain(o);
+        nat_t ex = extent(c.x), ey = extent(c.y);
+        auto zero = Vector<s64>(batch_dims.size(), 0);
+        auto o0   = offset(w, o, zero, 0, 0);
+        auto ox   = ex > 1 ? offset(w, o, zero, 1, 0) : o0;
+        auto oy   = ey > 1 ? offset(w, o, zero, 0, 1) : o0;
+        if (!o0 || !ox || !oy) return {};
+        s64 sx = *ox - *o0, sy = *oy - *o0;
+        if (sx < 0 || sy < 0) return {};
+        for (nat_t sample = 0; sample != 8; ++sample) {
+            auto pick = [&](nat_t e, nat_t salt) {
+                return s64(sample == 0   ? 0
+                           : sample == 1 ? e - 1
+                           : sample == 2 ? e / 2
+                                         : (sample * 7919 + salt * 104729) % e);
+            };
+            Vector<s64> b(batch_dims.size(), [&](size_t d) { return pick(batch_dims[d], d); });
+            auto base = offset(w, o, b, 0, 0);
+            if (!base || *base + s64(ex - 1) * sx + s64(ey - 1) * sy >= (s64(1) << 31)) return {};
+            for (auto [x, y] :
+                 {std::pair{pick(ex, 11), pick(ey, 13)}, {pick(ex, 17), s64(0)}, {s64(0), pick(ey, 19)}}) {
+                auto at = offset(w, o, b, x, y);
+                if (!at || *at != *base + x * sx + y * sy) return {};
+            }
+        }
+        return std::pair{sx, sy};
+    }
+
+    /// The flat offset of @p o at `(batch, 0, 0)` in the kernel, as a `Nat`.
+    std::pair<const Def*, const Def*> base(World& w, AttnOpnd o, const Def* mem, const Def* batch) const {
+        auto i64_ty  = w.type_i64();
+        auto [m, bc] = unflatten_index(w, w.call<core::bitcast>(i64_ty, batch), batch_dims, mem);
+        auto c       = chain(o);
+        auto coords  = bc;
+        bool out     = o.kind == AttnOpnd::Out || o.kind == AttnOpnd::PvPost;
+        coords.emplace_back(w.lit_idx(Lq, 0));
+        coords.emplace_back(w.lit_idx(Dv, 0));
+        if (!out) coords.emplace_back(w.lit_idx(Lk, 0));
+        const Def* tuple = w.tuple(coords);
+        for (size_t k = 0; k != c.maps.size(); ++k) {
+            if (k == 2 && (o.kind == AttnOpnd::Q || o.kind == AttnOpnd::K)) {
+                auto r  = ro1();
+                auto it = DefVec(tuple->projs(r));
+                it.emplace_back(w.lit_idx(D, 0));
+                tuple = w.tuple(it);
+            }
+            auto& mp      = c.maps[k];
+            auto [m2, at] = btensor::op_affine_map(mp.map, mp.r, mp.n, mp.s_in, mp.s_out, tuple, m)->projs<2>();
+            m             = m2;
+            tuple         = at;
+        }
+        auto [r, shape] = this->shape(o);
+        const Def* off  = w.lit_nat_0();
+        for (nat_t d = 0; d != r; ++d)
+            off = w.call(core::nat::add, Defs{w.call(core::nat::mul, Defs{off, shape->proj(r, d)}),
+                                              w.call<core::idx2nat>(tuple->proj(r, d))});
+        return {m, off};
+    }
+};
+
+/// The value that fills @p buf, if a `buffer.lit` made it.
+const Def* buffer_lit(const Def* buf) {
+    auto ex  = buf->isa<Extract>();
+    auto lit = ex ? Axm::isa<buffer::lit>(ex->tuple()) : nullptr;
+    return lit ? lit->arg(2, 1) : nullptr;
+}
+
+/// The operands of the attention @p p that its kernel reads or writes.
+Vector<AttnOpnd> attn_opnds(const AttnParts& p) {
+    auto opnds = Vector<AttnOpnd>{{AttnOpnd::Q}, {AttnOpnd::K}, {AttnOpnd::V}, {AttnOpnd::Out}};
+    for (size_t c = 0; c != p.canon.size(); ++c)
+        if (c != p.s_at) opnds.emplace_back(AttnOpnd{AttnOpnd::Canon, c});
+    for (nat_t k = 0, n = Lit::as<nat_t>(p.qk.nps); k != n; ++k)
+        opnds.emplace_back(AttnOpnd{AttnOpnd::QkPost, k});
+    for (nat_t k = 0, n = Lit::as<nat_t>(p.pv.nps); k != n; ++k)
+        opnds.emplace_back(AttnOpnd{AttnOpnd::PvPost, k});
+    return opnds;
+}
+
+AttnMaps attn_maps(const AttnParts& p) {
+    auto ext
+        = [](const btensor::MapRedPost& mr, nat_t d) { return Lit::as<nat_t>(mr.Sr->proj(Lit::as<nat_t>(mr.Rn), d)); };
+    auto ro2 = Lit::as<nat_t>(p.pv.Ro);
+    return AttnMaps{p,
+                    Vector<nat_t>(ro2 - 2, [&](size_t d) { return ext(p.pv, d); }),
+                    ext(p.pv, ro2 - 2),
+                    ext(p.pv, ro2),
+                    ext(p.qk, Lit::as<nat_t>(p.qk.Ro)),
+                    ext(p.pv, ro2 - 1)};
+}
+
+/// Builds the kernel of a softmax attention over `tc_attn_kernel`, whose operand @p o is kernel argument `slot (o)` at
+/// the strides `strides (o)`, or the constant `value (o)` if not null; the last kernel argument is the output.
+Lam* build_attn_kernel(World& w,
+                       const AttnMaps& am,
+                       const std::function<size_t(AttnOpnd)>& slot,
+                       const std::function<std::pair<s64, s64>(AttnOpnd)>& strides,
+                       const std::function<const Def*(AttnOpnd)>& value,
+                       Lam* qk_post,
+                       Lam* pv_post,
+                       Lam* score_fn,
+                       const Def* ex,
+                       nat_t BM,
+                       nat_t BN,
+                       nat_t Stages,
+                       Defs arg_tys,
+                       const Grid& grid) {
+    auto global_ty = w.annex<gpu::GlobalM>();
+    auto shared_ty = w.annex<gpu::SharedM>();
+    auto const_ty  = w.annex<gpu::ConstM>();
+    auto local_ty  = w.annex<gpu::LocalM>();
+    auto nat_ty    = w.type_nat();
+    auto i64_ty    = w.type_i64();
+    auto i32_ty    = w.type_i32();
+    auto global_as = w.annex<gpu::addr_space_global>();
+    auto& p        = am.p;
+    auto f32       = p.cells.To;
+    auto gptr_ty   = w.app(w.annex<gpu::GlobalPtr>(), f32);
+    auto nargs     = arg_tys.size();
+
+    auto kernel
+        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
+                         w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
+              ->set("attnTcKernel");
+    auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
+    auto i32 = [&](const Def* nat_val) {
+        return w.call(core::conv::u, w.lit_nat(nat_t(1) << 32), w.call<core::bitcast>(i64_ty, nat_val));
+    };
+    auto mul32
+        = [&](const Def* a, s64 s) { return w.call(core::wrap::mul, core::Mode::nsuw, Defs{a, w.lit(i32_ty, s)}); };
+    auto add32 = [&](const Def* a, const Def* b) { return w.call(core::wrap::add, core::Mode::nsuw, Defs{a, b}); };
+
+    // The pointer to operand @p o at (batch, x, y); its base does not depend on the kernel's loops, so it is hoisted.
+    auto ptr = [&](AttnOpnd o, const Def* mem, const Def* batch, const Def* x, const Def* y) {
+        auto [m, base] = am.base(w, o, mem, batch);
+        auto [sx, sy]  = strides(o);
+        auto T         = Axm::as<mem::Ptr>(arg_tys[slot(o)])->args<2>()[0];
+        while (auto arr = T->isa<Arr>())
+            T = arr->body();
+        auto flat_ty = w.call<mem::Ptr>(Defs{w.arr(w.lit_nat(nat_t(1) << 32), T), global_as});
+        auto flat    = w.call<core::bitcast>(flat_ty, k_args->proj(nargs, slot(o)));
+        auto off     = add32(i32(base), add32(mul32(i32(x), sx), mul32(i32(y), sy)));
+        return std::pair{m, mem::op_lea(flat, off)};
+    };
+    auto load = [&](AttnOpnd o, const Def* mem, const Def* batch, const Def* x, const Def* y) {
+        if (auto v = value(o)) return std::pair{mem, v};
+        auto [m, pt] = ptr(o, mem, batch, x, y);
+        auto [lm, v] = w.call<mem::load>(Defs{m, pt})->projs<2>();
+        return std::pair{lm, v};
+    };
+    auto ptr_lam = [&](AttnOpnd::Kind kind, const char* name) {
+        auto lam = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
+        auto [m, batch, x, y] = lam->vars<4>();
+        auto [m2, pt]         = ptr(AttnOpnd{kind}, m, batch, x, y);
+        lam->set(true, w.tuple({m2, pt}));
+        return lam;
+    };
+    auto ptr_q = ptr_lam(AttnOpnd::Q, "ptrQ");
+    auto ptr_k = ptr_lam(AttnOpnd::K, "ptrK");
+    auto ptr_v = ptr_lam(AttnOpnd::V, "ptrV");
+
+    auto score = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, f32}, w.sigma({global_ty, f32}))->set("score");
+    {
+        auto [m, batch, i, j, acc] = score->vars<5>();
+        const Def* mem             = m;
+        auto nps                   = Lit::as<nat_t>(p.qk.nps);
+        DefVec pe(nps);
+        for (nat_t k = 0; k != nps; ++k)
+            std::tie(mem, pe[k]) = load(AttnOpnd{AttnOpnd::QkPost, k}, mem, batch, i, j);
+        auto [sm, s] = w.app(cps::op_cps2ds_dep(qk_post), w.tuple({mem, acc, w.tuple(pe)}))->projs<2>();
+        mem          = sm;
+        DefVec vals(p.canon.size());
+        for (size_t c = 0; c != p.canon.size(); ++c)
+            if (c == p.s_at)
+                vals[c] = s;
+            else
+                std::tie(mem, vals[c]) = load(AttnOpnd{AttnOpnd::Canon, c}, mem, batch, i, j);
+        score->set(true, w.tuple({mem, w.app(score_fn, w.tuple(vals))}));
+    }
+
+    auto exl = w.mut_lam(f32, f32)->set("ex");
+    exl->set(true, w.app(ex, exl->var()));
+
+    auto write = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, w.arr(2, f32)}, global_ty)->set("writeO2");
+    {
+        auto [m, batch, i, n, v2] = write->vars<5>();
+        auto nps                  = Lit::as<nat_t>(p.pv.nps);
+        if (nps == 0 && is_identity_post(pv_post, 0)) {
+            auto [pm, pt] = ptr(AttnOpnd{AttnOpnd::Out}, m, batch, i, n);
+            write->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {f32, global_as}), {pm, pt, v2}));
+        } else {
+            const Def* mem = m;
+            for (nat_t e = 0; e != 2; ++e) {
+                auto ne = e == 0 ? n : w.call(core::nat::add, Defs{n, w.lit_nat_1()});
+                DefVec pe(nps);
+                for (nat_t k = 0; k != nps; ++k)
+                    std::tie(mem, pe[k]) = load(AttnOpnd{AttnOpnd::PvPost, k}, mem, batch, i, ne);
+                auto [om, o]
+                    = w.app(cps::op_cps2ds_dep(pv_post), w.tuple({mem, v2->proj(2, e), w.tuple(pe)}))->projs<2>();
+                auto [pm, pt] = ptr(AttnOpnd{AttnOpnd::Out}, om, batch, i, ne);
+                mem           = w.call<mem::store>(Defs{pm, pt, o});
+            }
+            write->set(true, mem);
+        }
+    }
+
+    nat_t B = 1;
+    for (auto d : am.batch_dims)
+        B *= d;
+    auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
+    auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
+    const Def* tc  = w.annex<gpu::tc_attn_kernel>();
+    tc = w.app(tc, {w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Lk), w.lit_nat(am.D), w.lit_nat(am.Dv), w.lit_nat(BM),
+                    w.lit_nat(BN), w.lit_nat(Stages)});
+    tc = w.app(tc, {ptr_q, ptr_k, ptr_v, score, exl, write});
+    auto [fg, fs] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
+    kernel->app(true, k_ret, Defs{fg, fs, k_const, k_local});
+    return kernel;
+}
+
 /// The continuation of a launch: copies @p out_dptr to @p host_buf if @p download, frees @p frees and returns.
 Lam* build_teardown(World& w,
                     const Def* rsT,
@@ -2525,6 +3027,7 @@ bool LowerMapReduce::analyze() {
     log().i("{} kernels: {} copy their result to the host, {} buffers stay on the device", kernels_.size(),
             download_.size(), last_.size());
     fold_rows();
+    fold_attn();
     return false;
 }
 
@@ -2685,6 +3188,7 @@ const Def* LowerMapReduce::rewrite_imm_App(const App* app) {
         return w.tuple({rewrite(app->arg(4, 0)), w.bot(rewrite(app->type())->proj(2, 1))});
     }
     if (rows_.contains(app)) return lower_rows(app);
+    if (attn_.contains(app)) return lower_attn(app);
     if (Axm::isa<btensor::map_reduce_post>(app) || Axm::isa<btensor::pad>(app) || Axm::isa<btensor::concat>(app)) {
         if (kernels_.contains(app))
             return Axm::isa<btensor::pad>(app)    ? lower_pad(app)
@@ -3354,6 +3858,241 @@ const Def* LowerMapReduce::lower_rows(const App* app) {
     if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
 
     auto after = build_teardown(w, w.tuple({mr.Ro, mr.So, mr.Tp}), free_dptrs, dptrs.back(), site.download, host_buf,
+                                fun->var(2, 1));
+    fun->set(true, w.app(launch_kernel(w, kernel, dptrs, grid.n_groups, grid.n_items),
+                         Defs{w.tuple({h_mem, h_global, h_const}), after}));
+    return call;
+}
+
+void LowerMapReduce::fold_attn() {
+    auto& w = old_world();
+    if (!w.driver().arg_nat("gpu", "attn").value_or(1) || !w.driver().arg_nat("gpu", "tf32").value_or(0)) return;
+    auto map_reduce = [&](const Def* def) -> const App* {
+        auto app = def ? def->isa<App>() : nullptr;
+        return app && kernels_.contains(app) && Axm::isa<btensor::map_reduce_post>(app) ? app : nullptr;
+    };
+    auto producer = [&](const Def* buf) -> const App* {
+        auto ex = buf->isa<Extract>();
+        return ex && Lit::isa(ex->index()) == 1 ? map_reduce(ex->tuple()) : nullptr;
+    };
+    auto extents = [](const btensor::MapRedPost& mr) {
+        auto rn = Lit::as<nat_t>(mr.Rn);
+        return Vector<nat_t>(rn, [&](size_t d) { return Lit::isa<nat_t>(mr.Sr->proj(rn, d)).value_or(0); });
+    };
+    auto f32    = [](const Def* T) { return math::isa_f(T) == 32; };
+    auto global = [&](const Def* fn, const Def* T, const char* name) {
+        return rebuild_lam_global_mem(fn->as_mut<Lam>(), T, w.sym(name));
+    };
+    auto all = [](nat_t n) { return Vector<nat_t>(n, [](size_t d) { return d; }); };
+    // A contraction `Σ a · b` of two F32 inputs over one reduction loop that writes its loops in order.
+    auto contraction = [&](const btensor::MapRedPost& mr) {
+        auto rk = mr.ranks();
+        if (!rk || rk->nis != 2 || rk->rr != 1 || rk->ro < 2) return false;
+        if (!f32(mr.Tis->proj(2, 0)) || !f32(mr.Tis->proj(2, 1)) || !f32(mr.To) || !f32(mr.Tp)) return false;
+        auto ext = extents(mr);
+        if (std::ranges::contains(ext, nat_t(0)) || !map_shape(w, mr.map_out, rk->ro, ext, all(rk->ro), {}))
+            return false;
+        return is_canonical_f32_mac(global(mr.comb, mr.To, "combGlobal"), mr.init);
+    };
+    // The result of @p op that only the kernels @p readers read and that never reaches the host.
+    auto internal = [&](const App* op, std::initializer_list<const App*> readers) {
+        auto uses = fe::lookup(uses_, op->proj(2, 1));
+        auto dst  = kernel_dst(op)->isa<Extract>();
+        if (!uses || uses->host || uses->opaque || !uses->writers.empty() || download_.contains(op)) return false;
+        if (!dst || !unallocated_.contains(dst->tuple())) return false;
+        return std::ranges::all_of(uses->kernels, [&](const App* k) { return std::ranges::contains(readers, k); });
+    };
+
+    for (auto def : DefVec(kernels_.begin(), kernels_.end())) {
+        auto pv = map_reduce(def);
+        if (!pv || folded_.contains(pv) || rows_.contains(pv)) continue;
+        auto mr2 = btensor::MapRedPost::of_btensor(pv->callee()->as<App>());
+        if (!contraction(mr2)) continue;
+        auto cells = producer(pv->arg(4, 2)->proj(2, 0));
+        auto rows  = cells ? rows_.find(cells) : rows_.end();
+        if (rows == rows_.end() || rows->second.size() != 2) continue;
+        auto skip = [&](const char* why) { log().d("gpu.attn skip {}: {}", mr2.Sr, why); };
+        auto max  = rows->second[0];
+        auto sum  = rows->second[1];
+
+        const App* qk = nullptr;
+        for (auto op : {max, sum, cells}) {
+            auto mr  = btensor::MapRedPost::of_btensor(op->callee()->as<App>());
+            auto nis = Lit::as<nat_t>(mr.nis);
+            for (auto in : op->arg(4, 2)->projs(nis))
+                if (auto p = producer(in); p && !folded_.contains(p) && !rows_.contains(p)
+                                           && contraction(btensor::MapRedPost::of_btensor(p->callee()->as<App>()))) {
+                    if (qk && qk != p) qk = cells;
+                    if (!qk) qk = p;
+                }
+        }
+        if (!qk || qk == cells) {
+            skip("scores");
+            continue;
+        }
+        auto parts = attn_parts(qk, max, sum, cells, pv);
+        if (!parts) {
+            skip("qk");
+            continue;
+        }
+        auto& mr1 = parts->qk;
+        auto& mrc = parts->cells;
+        auto rk1  = *mr1.ranks();
+        auto rk2  = *mr2.ranks();
+        auto rkc  = mrc.ranks();
+        auto ext1 = extents(mr1), ext2 = extents(mr2), extc = extents(mrc);
+        if (!rkc || rkc->rr != 0 || std::ranges::contains(extc, nat_t(0))) {
+            skip("cells");
+            continue;
+        }
+        auto rc = rkc->ro;
+        auto Lq = ext2[rk2.ro - 2], Dv = ext2[rk2.ro - 1], Lk = ext2[rk2.ro], D = ext1[rk1.ro];
+        auto NT = w.driver().arg_nat("gpu", "attn-bm").value_or(64) / 16 * 32;
+        if (Lq < 16 || Lk < 8 || D % 16 != 0 || Dv % 32 != 0 || D / 4 > NT || Dv / 4 > NT || extc[rc - 2] != Lq
+            || extc[rc - 1] != Lk || ext1[rk1.ro - 2] != Lq || ext1[rk1.ro - 1] != Lk) {
+            skip("shape");
+            continue;
+        }
+        auto ok = map_shape(w, mrc.map_out, rc, extc, all(rc), {});
+        for (auto [op, k] : {std::pair{&parts->max, 0}, {&parts->sum, 1}, {&parts->cells, 2}}) {
+            auto r = op->ranks();
+            ok &= r && r->rr == (k == 2 ? 0 : 1) && extents(*op) == extc;
+            ok &= is_identity_post(global(op->post, op->Tp, "postGlobal"), r ? r->nps : 1);
+        }
+        ok &= Lit::isa<u64>(parts->max.init) == 0xff800000 && Lit::isa<u64>(parts->sum.init) == 0;
+        if (!ok) {
+            skip("rows");
+            continue;
+        }
+        auto combs
+            = std::array{global(parts->max.comb, parts->max.To, "combGlobal"),
+                         global(parts->sum.comb, parts->sum.To, "combGlobal"), global(mrc.comb, mrc.To, "combGlobal")};
+        if (!softmax_fn(w, *parts, combs)) {
+            skip("softmax");
+            continue;
+        }
+
+        // `P · V` reads `P` at (i, k) of its row and `V` apart from i; the rows read the scores at their own (i, j).
+        auto i2 = rk2.ro - 2, n2 = rk2.ro - 1, k2 = rk2.ro;
+        auto i1 = rk1.ro - 2, j1 = rk1.ro - 1;
+        auto s_map = parts->canon[parts->s_at].map;
+        ok         = map_shape(w, mr2.maps->proj(2, 0), rc, ext2, {i2, k2}, {i2, n2, k2});
+        ok &= map_shape(w, mr2.maps->proj(2, 1), Lit::as<nat_t>(mr2.Ris->proj(2, 1)), ext2, {}, {i2});
+        ok &= map_shape(w, s_map, rk1.ro, extc, {rc - 2, rc - 1}, {rc - 2, rc - 1});
+        ok &= map_shape(w, mr1.maps->proj(2, 0), Lit::as<nat_t>(mr1.Ris->proj(2, 0)), ext1, {}, {j1});
+        ok &= map_shape(w, mr1.maps->proj(2, 1), Lit::as<nat_t>(mr1.Ris->proj(2, 1)), ext1, {}, {i1});
+        if (!ok) {
+            skip("maps");
+            continue;
+        }
+        if (!steps_flat(w, mr1, 1, rk1.ro, D) || !steps_flat(w, mr2, 1, n2, Dv)) {
+            skip("kv_not_16_bytes");
+            continue;
+        }
+        auto am = attn_maps(*parts);
+        if (std::ranges::any_of(attn_opnds(*parts), [&](AttnOpnd o) {
+                auto st = am.strides(w, o);
+                bool kv = o.kind == AttnOpnd::K || o.kind == AttnOpnd::V;
+                if (o.kind == AttnOpnd::Canon && buffer_lit(parts->canon[o.idx].buf)) return false;
+                return !st || (kv && (st->second != 1 || st->first % 4 != 0));
+            })) {
+            skip("not_affine");
+            continue;
+        }
+        if (!internal(qk, {max, sum, cells}) || !internal(cells, {pv})) {
+            skip("escapes");
+            continue;
+        }
+        auto where = position(pv);
+        if (std::ranges::any_of(std::array{qk, max, sum, cells}, [&](const App* op) {
+                auto pos = position(op);
+                return pos.root != where.root || pos.depth >= where.depth;
+            })) {
+            skip("chain");
+            continue;
+        }
+
+        rows_.erase(cells);
+        folded_.emplace(qk);
+        folded_.emplace(cells);
+        attn_[pv] = Attn{qk, max, sum, cells};
+        for (auto& [buf, last] : last_)
+            if (last == qk || last == max || last == sum || last == cells) last = pv;
+        log().i("fuse attention {} into one kernel", mr2.Sr);
+    }
+}
+
+const Def* LowerMapReduce::lower_attn(const App* app) {
+    auto& w  = new_world();
+    auto& at = attn_[app];
+    auto old = *attn_parts(at.qk, at.max, at.sum, at.cells, app);
+
+    auto rw   = [&](const App* op) { return btensor::MapRedPost::of_btensor(rewrite(op->callee())->as<App>()); };
+    auto post = [&](const btensor::MapRedPost& mr) {
+        return rebuild_lam_global_mem(mr.post->as_mut<Lam>(), mr.Tp, w.sym("postGlobal"));
+    };
+    auto comb = [&](const btensor::MapRedPost& mr) {
+        return rebuild_lam_global_mem(mr.comb->as_mut<Lam>(), mr.To, w.sym("combGlobal"));
+    };
+    auto parts = AttnParts{rw(at.qk), rw(at.max), rw(at.sum), rw(at.cells), rw(app), {}, old.idx, old.s_at};
+    for (auto c : old.canon)
+        parts.canon.emplace_back(RowIn{nullptr, rewrite(c.map)});
+    auto [score_fn, ex] = *softmax_fn(w, parts, {comb(parts.max), comb(parts.sum), comb(parts.cells)});
+    auto am             = attn_maps(parts);
+
+    // The old buffer of each operand.
+    auto buf_of = [&](AttnOpnd o) -> const Def* {
+        switch (o.kind) {
+            case AttnOpnd::Q: return at.qk->arg(4, 2)->proj(2, 0);
+            case AttnOpnd::K: return at.qk->arg(4, 2)->proj(2, 1);
+            case AttnOpnd::V: return app->arg(4, 2)->proj(2, 1);
+            case AttnOpnd::Canon: return old.canon[o.idx].buf;
+            case AttnOpnd::QkPost: return at.qk->arg(4, 3)->proj(Lit::as<nat_t>(old.qk.nps), o.idx);
+            case AttnOpnd::PvPost: return app->arg(4, 3)->proj(Lit::as<nat_t>(old.pv.nps), o.idx);
+            case AttnOpnd::Out: return nullptr;
+        }
+        std::unreachable();
+    };
+    auto bufs  = DefVec();
+    auto slots = DefMap<size_t>();
+    auto opnds = attn_opnds(old);
+    for (auto o : opnds)
+        if (auto buf = buf_of(o); buf && !buffer_lit(buf) && slots.emplace(buf, bufs.size()).second)
+            bufs.emplace_back(buf);
+    auto slot  = [&](AttnOpnd o) { return o.kind == AttnOpnd::Out ? bufs.size() : slots.at(buf_of(o)); };
+    auto value = [&](AttnOpnd o) -> const Def* {
+        auto lit = o.kind == AttnOpnd::Out ? nullptr : buffer_lit(buf_of(o));
+        return lit ? rewrite(lit) : nullptr;
+    };
+    auto strides = [&](AttnOpnd o) { return *am.strides(w, o); };
+
+    auto& mr2                       = parts.pv;
+    auto site                       = enter(app, rewrite(app->arg(4, 0)), bufs, w.arr(mr2.So, mr2.Tp));
+    auto arg                        = w.tuple({site.mem, rewrite(app->arg(4, 1)), w.tuple(site.dptrs)});
+    auto [fun, call]                = btensor::ds_splice(arg, rewrite(app->type()), "attnGpu");
+    auto [fun_mem, host_buf, ptrs]  = fun->var(2, 0)->projs<3>();
+    auto dptrs                      = ptrs->projs(bufs.size() + 1);
+    auto [h_mem, h_global, h_const] = w.app(w.annex<gpu::auto_init>(), fun_mem)->projs<3>();
+    DefVec free_dptrs;
+    for (size_t i = 0, e = dptrs.size(); i != e; ++i)
+        if (site.owns[i]) free_dptrs.emplace_back(dptrs[i]);
+
+    nat_t B = 1;
+    for (auto d : am.batch_dims)
+        B *= d;
+    auto& drv    = w.driver();
+    nat_t BM     = drv.arg_nat("gpu", "attn-bm").value_or(64);
+    nat_t BN     = drv.arg_nat("gpu", "attn-bn").value_or(64);
+    nat_t Stages = drv.arg_nat("gpu", "attn-stages").value_or(2);
+    auto grid    = Grid{B * ((am.Lq + BM - 1) / BM), BM / 16 * 32, B * am.Lq * am.Dv};
+    log().i("compute the attention over {} with gpu.tc_attn_kernel (BM={}, BN={}, Stages={})", mr2.Sr, BM, BN, Stages);
+
+    auto arg_tys = DefVec(dptrs.size(), [&](size_t i) { return dptrs[i]->type(); });
+    auto kernel  = build_attn_kernel(w, am, slot, strides, value, post(parts.qk), post(mr2), score_fn, ex, BM, BN,
+                                     Stages, arg_tys, grid);
+    if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
+
+    auto after = build_teardown(w, w.tuple({mr2.Ro, mr2.So, mr2.Tp}), free_dptrs, dptrs.back(), site.download, host_buf,
                                 fun->var(2, 1));
     fun->set(true, w.app(launch_kernel(w, kernel, dptrs, grid.n_groups, grid.n_items),
                          Defs{w.tuple({h_mem, h_global, h_const}), after}));

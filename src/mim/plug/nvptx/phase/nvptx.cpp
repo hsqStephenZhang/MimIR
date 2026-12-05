@@ -1111,7 +1111,8 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
             value    = bb.assign(dst, "insertvalue [4 x float] {}, float {}, {}", value, f, i);
         }
         return value;
-    } else if (Axm::isa<gpu::mma_m16n8k8_tf32>(def)) {
+    } else if (Axm::isa<gpu::mma_m16n8k8_tf32>(def) || Axm::isa<gpu::mma_m16n8k8_tf32_raw>(def)) {
+        bool raw               = Axm::isa<gpu::mma_m16n8k8_tf32_raw>(def);
         auto [m1_def, a, b, c] = def->as<App>()->args<4>();
         emit_unsafe(m1_def);
         auto v_a = emit(a), v_b = emit(b), v_c = emit(c);
@@ -1120,9 +1121,10 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto round = [&](const std::string& v, u64 n, std::string_view tag) {
             for (u64 i = 0; i != n; ++i) {
                 auto x = bb.assign(std::format("{}.{}{}", name, tag, i), "extractvalue [{} x float] {}, {}", n, v, i);
-                operands.push_back(
-                    "i32 "
-                    + bb.assign(std::format("{}.{}{}t", name, tag, i), "call i32 @llvm.nvvm.f2tf32.rna(float {})", x));
+                auto t = std::format("{}.{}{}t", name, tag, i);
+                operands.push_back("i32 "
+                                   + (raw ? bb.assign(t, "bitcast float {} to i32", x)
+                                          : bb.assign(t, "call i32 @llvm.nvvm.f2tf32.rna(float {})", x)));
             }
         };
         round(v_a, 4, "a");
