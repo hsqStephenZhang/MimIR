@@ -13,6 +13,7 @@
 // Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue keeps one split.
 
 // CHECK-DAG: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK-DAG: tile the contraction over (512, 49, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
 // CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
 // CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=1)
 // EXEC: all split-K shapes passed
@@ -25,6 +26,9 @@ let F32 = math.F32;
 let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
 
 extern fun gemm_m49 (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_n49 (a: tensor.Tensor 2 (512, 4608) F32, b: tensor.Tensor 2 (4608, 49) F32): tensor.Tensor 2 (512, 49) F32 =
     return (tensor.product_2d R (a, b));
 
 extern fun gemm_m64 (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048, 256) F32): tensor.Tensor 2 (64, 256) F32 =

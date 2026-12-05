@@ -807,7 +807,7 @@ anx lam simt_reg_mma_v4 {Ta Tb To: *} (BK BMpad BNpad TY TX TM TN Klen: Nat)
         (m1, m3, acc));
 
 /// Coalesced 4-wide write-back of each thread's `TM × TN` register tile (`4 | TM`, `4 | TN`, `4 | N`).
-anx lam simt_store_tile_v4 {To: *} (M N BM BN TY TX TM TN: Nat)
+anx lam simt_store_tile_v4 {To: *} (M N BM BN TY TX TM TN: Nat) (accum: Bool)
     (m1: GlobalM, block_m block_n ty tx: Nat, acc: «TM; «TN; To»»,
      write4: [GlobalM, Nat, Nat, «4; To»] → GlobalM, write1: [GlobalM, Nat, Nat, To] → GlobalM)
     : GlobalM =
@@ -830,11 +830,15 @@ anx lam simt_store_tile_v4 {To: *} (M N BM BN TY TX TM TN: Nat)
                         let v4: «4; To» = ‹jl: 4; acc#ii#(core.conv.u TN (core.bitcast I64 (core.nat.add (j0, core.idx2nat jl))))›;
                         // Without `4 | N` a chunk may straddle N: its columns go last to first, those beyond N clamped to N − 1,
                         // so the valid lane writes N − 1 last, without a branch per lane.
-                        (λ (_: []): GlobalM = write4 (m1, gm, gn0, v4),
-                         λ (_: []): GlobalM = simt_unroll @GlobalM 4 m1 (λ (jl: Idx 4, m1: GlobalM): GlobalM =
+                        // An `accum`ulating write adds, so it guards each lane instead.
+                        let clamp = λ (_: []): GlobalM = simt_unroll @GlobalM 4 m1 (λ (jl: Idx 4, m1: GlobalM): GlobalM =
                             let l  = core.nat.sub (3, core.idx2nat jl);
                             let gn = core.nat.add (gn0, l);
-                            write1 (m1, gm, core.select (core.ncmp.l (gn, N), gn, core.nat.sub (N, 1)), v4#(core.conv.u 4 (core.bitcast I64 l)))))
+                            write1 (m1, gm, core.select (core.ncmp.l (gn, N), gn, core.nat.sub (N, 1)), v4#(core.conv.u 4 (core.bitcast I64 l))));
+                        let guard = λ (_: []): GlobalM = simt_unroll @GlobalM 4 m1 (λ (jl: Idx 4, m1: GlobalM): GlobalM =
+                            let gn = core.nat.add (gn0, core.idx2nat jl);
+                            simt_when @GlobalM (core.ncmp.l (gn, N), m1, λ (m1: GlobalM): GlobalM = write1 (m1, gm, gn, v4#jl)));
+                        (λ (_: []): GlobalM = write4 (m1, gm, gn0, v4), (clamp, guard)#accum)
                         #(core.nat.rem (N, 4) != 0) ())))));
 
 /// Allocate a `Stages`-slot shared-memory ring of `T` in CPS and pass `[m3, slots]` to `body`.
@@ -1331,7 +1335,7 @@ anx lam simt_tiled_kernel_v4 {Ta Tb To: *}
                 simt_reg_mma_v4 @(Ta, Tb, To) (BK, BMpad, BNpad, TY, TX, TM, TN, tail_k) comb (m1, m3, sa, sb, ty, tx, acc);
             let (m1, m3, acc) = (λ (_: CompFn): [GlobalM, SharedM, Regs] = (m1, m3, acc),
                                  do_tail)#(core.ncmp.ne (tail_k, 0)) comp;
-            let m1 = simt_store_tile_v4 @To (M, N, BM, BN, TY, TX, TM, TN) (m1, block_m, block_n, ty, tx, acc, wc4, wc1);
+            let m1 = simt_store_tile_v4 @To (M, N, BM, BN, TY, TX, TM, TN) (1 < Split) (m1, block_m, block_n, ty, tx, acc, wc4, wc1);
             return (m1, m3);
         cps.cps2ds body (m1, m3);
 
@@ -1390,7 +1394,7 @@ anx lam simt_tiled_kernel_v4 {Ta Tb To: *}
                 simt_reg_mma_v4 @(Ta, Tb, To) (BK, BMpad, BNpad, TY, TX, TM, TN, tail_k) comb (m1, m3, sa0, sb0, ty, tx, acc);
             let (m1, m3, acc) = (λ (_: CompFn): [GlobalM, SharedM, Regs] = (m1, m3, acc),
                                  do_tail)#(core.ncmp.ne (tail_k, 0)) comp;
-            let m1 = simt_store_tile_v4 @To (M, N, BM, BN, TY, TX, TM, TN) (m1, block_m, block_n, ty, tx, acc, wc4, wc1);
+            let m1 = simt_store_tile_v4 @To (M, N, BM, BN, TY, TX, TM, TN) (1 < Split) (m1, block_m, block_n, ty, tx, acc, wc4, wc1);
             return (m1, m3);
         cps.cps2ds body (m1, m3);
 

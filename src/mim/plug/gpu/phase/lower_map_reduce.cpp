@@ -1058,8 +1058,8 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t pad    = w.driver().arg_nat("gpu", "pad").value_or(1);
     nat_t dbuf   = w.driver().arg_nat("gpu", "dbuf").value_or(1);
     bool want_v4 = w.driver().arg_nat("gpu", "vec4").value_or(1) != 0;
-    // Split-K adds partial sums into C, so it needs a float sum, no epilogue, and 4-wide writes.
-    bool split_ok = want_v4 && bytes == 4 && N % 4 == 0 && post_id && math::isa_f(mr.To) && K % 16 == 0;
+    // Split-K adds partial sums into C, so it needs a float sum and no epilogue.
+    bool split_ok = want_v4 && bytes == 4 && post_id && math::isa_f(mr.To) && K % 16 == 0;
     nat_t sms     = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
     nat_t split   = 1;
     // Under half a wave of output tiles, or for a handful of rows whose tiles do little work each, equal runs of at
@@ -1261,9 +1261,12 @@ Lam* build_simt_kernel(World& w,
     }
     auto [post_mem, elem_post]
         = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-    auto stored
-        = w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
-    write_c->set(true, stored);
+    auto out_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So));
+    if (plan.Split > 1)
+        write_c->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, w.annex<gpu::addr_space_global>()}),
+                                 {post_mem, out_ptr, elem_post}));
+    else
+        write_c->set(true, w.call<mem::store>(Defs{post_mem, out_ptr, elem_post}));
 
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);

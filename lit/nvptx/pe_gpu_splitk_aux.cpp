@@ -6,6 +6,7 @@
 extern "C" {
 float* gemm_m49(float*, float*);
 float* gemm_m64(float*, float*);
+float* gemm_n49(float*, float*);
 float* gemm_m64_bias(float*, float*, float*);
 }
 
@@ -39,6 +40,10 @@ int main() {
         auto a = values(64 * 2048, 7), b = values(2048 * 256, 5), bias = values(256, 3);
         bad += check("m64", gemm_m64(a.data(), b.data()), a, b, nullptr, 64, 2048, 256);
         bad += check("m64_bias", gemm_m64_bias(a.data(), b.data(), bias.data()), a, b, bias.data(), 64, 2048, 256);
+    }
+    {
+        auto a = values(512 * 4608, 7), b = values(4608 * 49, 5);
+        bad += check("n49", gemm_n49(a.data(), b.data()), a, b, nullptr, 512, 4608, 49);
     }
     if (!bad) std::printf("all split-K shapes passed\n");
     return bad != 0;
