@@ -1,0 +1,41 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pow_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// NVPTX cannot select `llvm.pow` or call libm, so `math.pow`, `math.rt.cb` and `math.gamma` call libdevice, which also gets the special cases of a negative base right.
+// CHECK-DAG: declare float @__nv_powf(float, float)
+// CHECK-DAG: declare double @__nv_pow(double, double)
+// CHECK-DAG: declare float @__nv_cbrtf(float)
+// CHECK-DAG: declare float @__nv_tgammaf(float)
+// CHECK-DAG: declare float @__nv_lgammaf(float)
+// CHECK-NOT: llvm.pow
+
+plugin tensor;
+plugin math;
+
+let F32 = math.F32;
+let F64 = math.F64;
+
+lam pow32 (x y: F32): F32 = math.pow 0 (x, y);
+lam pow64 (x y: F64): F64 = math.pow 0 (x, y);
+lam cube (x: F32): F32 = math.pow 0 (x, 3.0:F32);
+
+extern fun pow_f32 (x y: tensor.Tensor 1 24 F32): tensor.Tensor 1 24 F32 =
+    return (tensor.map pow32 (x, y));
+
+extern fun pow_f64 (x y: tensor.Tensor 1 24 F64): tensor.Tensor 1 24 F64 =
+    return (tensor.map pow64 (x, y));
+
+extern fun cube_f32 (x: tensor.Tensor 1 24 F32): tensor.Tensor 1 24 F32 =
+    return (tensor.map cube x);
+
+extern fun cbrt_f32 (x: tensor.Tensor 1 24 F32): tensor.Tensor 1 24 F32 =
+    return (tensor.map (math.rt.cb 0) x);
+
+extern fun tgamma_f32 (x: tensor.Tensor 1 24 F32): tensor.Tensor 1 24 F32 =
+    return (tensor.map (math.gamma.t 0) x);
+
+extern fun lgamma_f32 (x: tensor.Tensor 1 24 F32): tensor.Tensor 1 24 F32 =
+    return (tensor.map (math.gamma.l 0) x);

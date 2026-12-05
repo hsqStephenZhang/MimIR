@@ -1361,6 +1361,28 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         declare("{} @{}({})", type, func, type);
         uses_libdevice = true;
         return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
+    } else if (auto pow = Axm::isa<math::pow>(def)) {
+        auto [a, b] = pow->args<2>([this](auto def) { return emit(def); });
+        auto type   = convert(pow->type());
+        auto func   = "__nv_pow"s + ll::detail::math_suffix(pow->type());
+        declare("{} @{}({}, {})", type, func, type, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {}, {} {})", type, func, type, a, type, b);
+    } else if (auto rt = Axm::isa<math::rt>(def); rt && rt.id() == math::rt::cb) {
+        auto arg  = emit(rt->arg());
+        auto type = convert(rt->type());
+        auto func = "__nv_cbrt"s + ll::detail::math_suffix(rt->type());
+        declare("{} @{}({})", type, func, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
+    } else if (auto gamma = Axm::isa<math::gamma>(def)) {
+        auto arg  = emit(gamma->arg());
+        auto type = convert(gamma->type());
+        auto func
+            = (gamma.id() == math::gamma::t ? "__nv_tgamma"s : "__nv_lgamma"s) + ll::detail::math_suffix(gamma->type());
+        declare("{} @{}({})", type, func, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
     } else if (auto exp = Axm::isa<math::exp>(def)) {
         auto arg       = emit(exp->arg());
         auto type      = convert(exp->arg()->type());
