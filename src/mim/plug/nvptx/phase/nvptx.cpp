@@ -224,7 +224,6 @@ constexpr auto Cu_Mem_Free            = "cuMemFree_v2";
 constexpr auto Cu_Mem_Free_Async      = "cuMemFreeAsync_ptsz";
 constexpr auto Cu_Memcpy_Htod         = "cuMemcpyHtoD_v2";
 constexpr auto Cu_Memcpy_Htod_Async   = "cuMemcpyHtoDAsync_v2_ptsz";
-constexpr auto Cu_Memcpy_Dtoh         = "cuMemcpyDtoH_v2";
 constexpr auto Cu_Memcpy_Dtoh_Async   = "cuMemcpyDtoHAsync_v2_ptsz";
 constexpr auto Cu_Memset_D8           = "cuMemsetD8_v2";
 constexpr auto Cu_Module_Load_Fatbin  = "cuModuleLoadFatBinary";
@@ -665,7 +664,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         if (is_async)
             declare("i32 @{}(ptr, i64, i64, ptr)", Cu_Memcpy_Dtoh_Async);
         else
-            declare("i32 @{}(ptr, i64, i64)", Cu_Memcpy_Dtoh);
+            declare_rt("i32 @mim_cu_copy_to_host(ptr, i64, i64)");
 
         auto type      = copy_to_host->decurry()->arg();
         World& w       = type->world();
@@ -683,7 +682,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
             copy_res    = bb.assign(name + "res", "call i32 @{}(ptr {}, i64 {}, i64 {}, ptr {})", Cu_Memcpy_Dtoh_Async,
                                     host_ptr, dev_ptr, size, stream);
         } else
-            copy_res = bb.assign(name + "res", "call i32 @{}(ptr {}, i64 {}, i64 {})", Cu_Memcpy_Dtoh, host_ptr,
+            copy_res = bb.assign(name + "res", "call i32 @mim_cu_copy_to_host(ptr {}, i64 {}, i64 {})", host_ptr,
                                  dev_ptr, size);
 
         emit_cu_error_handling(bb, copy_res);

@@ -1,0 +1,15 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
+// RUN: %FileCheck %s --input-file=%t.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/copy_to_host_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// An output of 40 MB, neither page-aligned nor a multiple of the chunk, comes back in chunks that helper threads fault in ahead of the copy.
+// CHECK: call i32 @mim_cu_copy_to_host(ptr %{{.*}}, i64 %{{.*}}, i64 40000012)
+plugin tensor;
+plugin math;
+
+lam twice (x: math.F32): math.F32 = math.arith.add 0 (x, x);
+
+extern fun twice_big (x: tensor.Tensor 1 10000003 math.F32): tensor.Tensor 1 10000003 math.F32 =
+    return (tensor.map twice x);

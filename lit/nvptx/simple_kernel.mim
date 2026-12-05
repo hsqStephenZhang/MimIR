@@ -19,7 +19,7 @@
 // HOST-DAG: call void @mim_cu_check(
 // HOST: call i32 @cuMemcpyHtoD
 // HOST: call i32 @cuLaunchKernel
-// HOST: call i32 @cuMemcpyDtoH
+// HOST: call i32 @mim_cu_copy_to_host
 // HOST: call i32 @cuMemFree
 // HOST-DAG: call i32 @cuModuleUnload
 // HOST-DAG: call i32 @cuCtxDestroy
