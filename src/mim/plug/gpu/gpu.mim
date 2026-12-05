@@ -2427,14 +2427,14 @@ anx lam simt_map_tile {T: *} (BM NT: Nat) (f: T → T) (m3: SharedM, s: SharedPt
 /// Multi-stage Hopper `TMA + mbarrier + wgmma.m64nNk16` contraction kernel (`BK` of 128 bytes, `SWIZZLE_128B`).
 /// Supports both `NN` (`b_k_major = ff`, `BN/64` TMA boxes) and `NT` (`b_k_major = tt`, 1 TMA box)
 /// with hardware TMA out-of-bounds zero-fill and coalesced `cu_store_mma_c` epilogue.
-/// With `pro = (tt, f)`, each landed A tile is mapped by `f` in shared memory first; the zero-fill requires `f 0 = 0`.
+/// With `pro = (a, b, f)`, each landed A tile if `a` and B tile if `b` is mapped by `f` in shared memory first; the zero-fill requires `f 0 = 0`.
 /// With `ws`, one more warpgroup issues the copies and the `BM / 64` warpgroups that compute meet it only at mbarriers;
 /// it lowers its registers to `down` and the others raise theirs to `up`, which a cap `regs` makes room for.
 /// A non-zero `regs` caps the registers per work-item.
 /// With `ctas` work-groups, each runs the tiles `group_id + r · ctas` with its warp-specialized ring running on.
 /// Tiles are numbered down columns of `group` tile rows, so that tiles run at the same time share panels in L2.
 anx lam tc_wgmma_kernel {T: *}
-    (M N K BM BN Stages: Nat) (b_k_major: Bool) (pro: [Bool, T → T]) (ws: Bool, regs up down ctas group: Nat)
+    (M N K BM BN Stages: Nat) (b_k_major: Bool) (pro: [Bool, Bool, T → T]) (ws: Bool, regs up down ctas group: Nat)
     (wgmma_op: [nt: Nat, GlobalM, SharedM, I64, I64, Bool, «nt; «4; math.F32»»]
              → [GlobalM, SharedM, «nt; «4; math.F32»»])
     (map_a map_b: GlobalPtr «16; I64»,
@@ -2480,8 +2480,9 @@ anx lam tc_wgmma_kernel {T: *}
     let Acc     = «NT8; «4; math.F32»»;
     let acc0    = ‹NT8; ‹4; 0:math.F32››;
 
-    let Panel   = [I32, I32, I32, SharedPtr SaTile];
-    let (use_pro, f) = pro;
+    let Panel   = [I32, I32, I32, SharedPtr SaTile, SharedPtr SbTile];
+    let (pro_a, pro_b, f) = pro;
+    let use_pro = core.bit2.or 0 (pro_a, pro_b);
     let (m1, m3)      = ((λ (): KMem = (m1, m3), λ (): KMem = reg_budget regs (m1, m3))#(regs != 0)) ();
     let wait_n  = core.select (1 < Stages, 1, 0);
     simt_with_shared_ring @(SaTile, [GlobalM, SharedM]) Stages m3
@@ -2495,11 +2496,11 @@ anx lam tc_wgmma_kernel {T: *}
                             let bars    = ‹st: Stages; shared_addr @I64 (bar_slots#st)›;
                             let empties = ‹st: Stages; shared_addr @I64 (empty_slots#st)›;
                             let ring: «Stages; Panel» = ‹st: Stages;
-                                (shared_addr @SaTile (sa_slots#st), shared_addr @SbTile (sb_slots#st), bars#st, sa_slots#st)›;
+                                (shared_addr @SaTile (sa_slots#st), shared_addr @SbTile (sb_slots#st), bars#st, sa_slots#st, sb_slots#st)›;
                             let full   = mbar_ring @Stages (bars, λ (n: Nat): Nat = core.nat.rem (core.nat.div (n, Stages), 2), is_t0);
                             let vacant = λ (n: Nat): Nat = core.nat.rem (core.nat.add (core.nat.div (n, Stages), 1), 2);
                             let sync   = fenced_ring @Stages ((full, consumer_ring @Stages (full, empties, WGs, producer, item_id, vacant, is_t0))#(ws));
-                            let issue = λ (r kt: Nat, (sa_addr sb_addr bar_addr: I32, _: SharedPtr SaTile)) ((m1: GlobalM, m3: SharedM)): KMem =
+                            let issue = λ (r kt: Nat, (sa_addr sb_addr bar_addr: I32, _: SharedPtr SaTile, _: SharedPtr SbTile)) ((m1: GlobalM, m3: SharedM)): KMem =
                                 let (block_m, block_n) = corner (tile_of r);
                                 let bm_i32 = to_i32 block_m;
                                 let bn_i32 = to_i32 block_n;
@@ -2518,14 +2519,15 @@ anx lam tc_wgmma_kernel {T: *}
                                 (load_b_nn, load_b_nt)#(b_k_major) (m1, m3);
                             fun fill (m: KMem, kt: Nat, _: Nat, p: Panel)@tt: KMem = return (issue (0, kt, p) m);
                             fun fill_round (m: KMem, r kt: Nat, p: Panel)@tt: KMem = return (issue (r, kt, p) m);
-                            let map_a = λ (m1: GlobalM, m3: SharedM, sa: SharedPtr SaTile): KMem =
-                                let m3 = simt_map_tile @T (BM, WGs * 128) f (m3, sa, item_id);
+                            let map_ab = λ (m1: GlobalM, m3: SharedM, sa: SharedPtr SaTile, sb: SharedPtr SbTile): KMem =
+                                let m3 = (m3, simt_map_tile @T (BM, WGs * 128) f (m3, sa, item_id))#(pro_a);
+                                let m3 = (m3, simt_map_tile @T (BN, WGs * 128) f (m3, sb, item_id))#(pro_b);
                                 let (m1, m3) = fence_proxy_async (m1, m3);
                                 ((λ (): KMem = sync_work_items (m1, m3),
                                   λ (): KMem = sync_named (m1, m3, 1I32, core.conv.u i32 (core.bitcast I64 consumers)))#(ws)) ();
-                            let keep = λ (m1: GlobalM, m3: SharedM, _: SharedPtr SaTile): KMem = (m1, m3);
-                            let mma = λ ((m1: GlobalM, m3: SharedM), acc: Acc, (sa_addr sb_addr _: I32, sa: SharedPtr SaTile)): [KMem, Acc] =
-                                let (m1, m3) = ((keep, map_a)#(use_pro)) (m1, m3, sa);
+                            let keep = λ (m1: GlobalM, m3: SharedM, _: SharedPtr SaTile, _: SharedPtr SbTile): KMem = (m1, m3);
+                            let mma = λ ((m1: GlobalM, m3: SharedM), acc: Acc, (sa_addr sb_addr _: I32, sa: SharedPtr SaTile, sb: SharedPtr SbTile)): [KMem, Acc] =
+                                let (m1, m3) = ((keep, map_ab)#(use_pro)) (m1, m3, sa, sb);
                                 let (m1, m3, acc) = cu_wgmma_m64nNk16 BN b_k_major wgmma_op (wait_n, ff, 0) (m1, m3, sa_addr, sb_addr, wg, acc);
                                 ((m1, m3), acc);
                             fun step (m: KMem, acc: Acc, _: Nat, p: Panel)@tt: [KMem, Acc] = return (mma (m, acc, p));

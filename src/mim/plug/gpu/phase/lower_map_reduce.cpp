@@ -1185,11 +1185,19 @@ Lam* build_wgmma_kernel(World& w,
     wg       = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
     wg       = w.app(wg, w.lit_bool(plan.b_k_major));
     auto pro = plan.pro_a;
-    if (!pro) {
+    if (plan.is_tf32) {
+        // `wgmma` truncates its TF32 inputs, so each landed tile is rounded first as `cvt.rna.tf32.f32` does.
+        auto i32   = w.type_i32();
+        auto round = w.mut_lam(Ta, Ta)->set("roundTf32");
+        auto bits  = w.call(core::wrap::add, core::Mode::none,
+                            Defs{w.call<core::bitcast>(i32, round->var()), w.lit(i32, 0x1000)});
+        bits = w.call(core::bit2::and_, w.lit_nat(nat_t(1) << 32), Defs{bits, w.lit(i32, ~u64(0x1fff) & 0xffffffff)});
+        pro  = round->set(true, w.call<core::bitcast>(Ta, bits));
+    } else if (!pro) {
         auto id = w.mut_lam(Ta, Ta)->set("prologueId");
         pro     = id->set(true, id->var());
     }
-    wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr), pro}));
+    wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr || plan.is_tf32), w.lit_bool(plan.is_tf32), pro}));
     wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down),
                     w.lit_nat(plan.ctas), w.lit_nat(plan.group)});
     wg = w.app(wg, wgmma_op);

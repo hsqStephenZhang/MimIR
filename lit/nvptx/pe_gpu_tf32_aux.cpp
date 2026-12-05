@@ -6,11 +6,11 @@
 
 #include <vector>
 
-// `cvt.rna.tf32.f32` rounds to 10 mantissa bits, ties away from zero; wgmma truncates.
-static float to_tf32(float f, bool trunc) {
+// `cvt.rna.tf32.f32`: round to 10 mantissa bits, ties away from zero.
+static float to_tf32(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
-    x = (trunc ? x : x + 0x1000u) & ~0x1fffu;
+    x = (x + 0x1000u) & ~0x1fffu;
     std::memcpy(&f, &x, 4);
     return f;
 }
@@ -41,16 +41,15 @@ static void check(const char* name,
                   const float* a,
                   const float* b,
                   const float* bias,
-                  const float* got,
-                  bool trunc = false) {
+                  const float* got) {
     double max_err = 0.0;
     for (int bi = 0; bi < B; ++bi)
         for (int i = 0; i < M; ++i)
             for (int j = 0; j < N; ++j) {
                 double ref = bias ? double(bias[j]) : 0.0;
                 for (int k = 0; k < K; ++k) {
-                    float av = to_tf32(a[(bi * M + i) * K + k], trunc);
-                    float bv = to_tf32(trans_b ? b[(bi * N + j) * K + k] : b[(bi * K + k) * N + j], trunc);
+                    float av = to_tf32(a[(bi * M + i) * K + k]);
+                    float bv = to_tf32(trans_b ? b[(bi * N + j) * K + k] : b[(bi * K + k) * N + j]);
                     ref += double(av) * double(bv);
                 }
                 double err = std::fabs(double(got[(bi * M + i) * N + j]) - ref);
@@ -63,8 +62,7 @@ static void check(const char* name,
     std::printf("PASS %-12s max_err=%.2e\n", name, max_err);
 }
 
-// An argument says that `gemm_wg` runs on `mma.sync`, which rounds.
-int main(int argc, char**) {
+int main() {
     {
         auto a = fill(128 * 64, 1), b = fill(64 * 128, 3);
         auto* out = static_cast<float*>(gemm_nn(a.data(), b.data()));
@@ -101,7 +99,7 @@ int main(int argc, char**) {
     {
         auto a = fill(256 * 128, 1), b = fill(192 * 128, 3);
         auto* out = static_cast<float*>(gemm_wg(a.data(), b.data()));
-        check("gemm_wg", 1, 256, 192, 128, true, a.data(), b.data(), nullptr, out, argc < 2);
+        check("gemm_wg", 1, 256, 192, 128, true, a.data(), b.data(), nullptr, out);
         std::free(out);
     }
     return 0;

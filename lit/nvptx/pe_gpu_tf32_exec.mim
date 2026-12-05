@@ -5,7 +5,7 @@
 // RUN: %if system-linux && cuda %{ %t %}
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:bm=64 -X gpu:bn=128 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=BIG
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
-// RUN: %if system-linux && cuda %{ %t2 tf32 %}
+// RUN: %if system-linux && cuda %{ %t2 %}
 // RUN: %mim -VVV -p opt -p gpu %s 2>&1 | %FileCheck %s --check-prefix=OFF
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s --check-prefix=NOWG
 
@@ -30,7 +30,7 @@
 
 // F32 contractions on TF32 Tensor Cores (mma.sync.m16n8k8) with -X gpu:tf32=1:
 // 1. NN 128x128x64, 2. NT 64x64x64, 3. non-divisible M=53, N=72, K=40, 4. batched 3x32x32x32, 5. fused bias epilogue.
-// 6. NT 256x192x128 takes wgmma.m64nNk8 with -X gpu:tf32-wgmma=1, which truncates its inputs.
+// 6. NT 256x192x128 takes wgmma.m64nNk8 with -X gpu:tf32-wgmma=1, whose tiles are rounded in shared memory, since wgmma truncates.
 plugin tensor;
 plugin core;
 plugin math;
