@@ -1,7 +1,7 @@
 // RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
 // RUN: %FileCheck %s --input-file=%t_dev.ll
 
-// On the GPU only a map-reduce that reads a window (a convolution) leaves its trailing map a kernel of its own; a product keeps its epilogue.
+// On the GPU a product that fills a wave of tiles keeps its epilogue, unlike a convolution or a product that splits K.
 // CHECK-NOT: define ptx_kernel void @mapReduceKernel
 // CHECK: define ptx_kernel void @mapReduceSimtKernel
 // CHECK-NOT: define ptx_kernel
@@ -13,6 +13,6 @@ plugin math;
 let F32 = math.F32;
 let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
 
-extern fun gemm_bias (a: tensor.Tensor 2 (64, 2048) F32, b: tensor.Tensor 2 (2048, 256) F32, bias: tensor.Tensor 1 256 F32): tensor.Tensor 2 (64, 256) F32 =
+extern fun gemm_bias (a: tensor.Tensor 2 (512, 1024) F32, b: tensor.Tensor 2 (1024, 512) F32, bias: tensor.Tensor 1 512 F32): tensor.Tensor 2 (512, 512) F32 =
     let p = tensor.product_2d R (a, b);
-    return (tensor.binary (math.arith.add math.mode.contract) (p, tensor.broadcast ((1, 256), (64, 256), tensor.reshape 256 (1, 256) bias)));
+    return (tensor.binary (math.arith.add math.mode.contract) (p, tensor.broadcast ((1, 512), (512, 512), tensor.reshape 512 (1, 512) bias)));

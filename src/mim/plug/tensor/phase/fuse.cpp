@@ -126,6 +126,22 @@ static bool reads_window(World& w, const btensor::MapRedPost& im) {
     return false;
 }
 
+/// Whether @p im is a contraction whose output fills less than a wave of 32×32 tiles on the GPU over a reduction long
+/// enough for the GPU to split, which only a contraction without epilogue may do.
+static bool wants_split(World& w, const btensor::MapRedPost& im) {
+    auto nis = Lit::isa(im.nis);
+    auto ro  = Lit::isa(im.Ro);
+    auto rn  = Lit::isa(im.Rn);
+    if (nis != 2 || !ro || !rn || *rn == *ro) return false;
+    auto extents = lit_projs(im.Sr, *rn);
+    if (!extents) return false;
+    u64 cells = 1, k = 1;
+    for (u64 d = 0; d != *rn; ++d)
+        (d < *ro ? cells : k) *= (*extents)[d];
+    auto sms = w.driver().arg_nat("gpu", "sms").value_or(132);
+    return cells < sms * 32 * 32 && k >= 512;
+}
+
 /// On a GPU, a pointwise producer of a half-float contraction's first input `(i, k)` is mapped tile by tile inside the
 /// Tensor Core kernel (`gpu.tc_wgmma_kernel`'s prologue), so it is fused although the product reads it `N` times.
 /// `-X gpu:prologue=2` always fuses; the default `1` fuses only where the producer's own pass would cost more than the
@@ -500,8 +516,9 @@ const Def* Fuse::fuse_epilogue(const App* callee, const Def* arg) {
     auto i_nps_nat = *i_nps_lit;
 
     // Measured on H200: a GPU convolution kernel with an epilogue takes twice as long, a separate elementwise kernel
-    // next to nothing; a product's epilogue costs less than the extra pass over its output.
-    if (w.driver().is_loaded("gpu") && !w.driver().arg_nat("tensor", "gpu-epilogue").value_or(0) && reads_window(w, im))
+    // next to nothing; a product's epilogue costs less than the extra pass over its output unless it keeps K unsplit.
+    if (w.driver().is_loaded("gpu") && !w.driver().arg_nat("tensor", "gpu-epilogue").value_or(0)
+        && (reads_window(w, im) || wants_split(w, im)))
         return nullptr;
 
     log().d("fuse trailing map {} {} into the epilogue of {}", callee, arg, inner_def);

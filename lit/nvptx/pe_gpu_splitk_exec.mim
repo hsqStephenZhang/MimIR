@@ -10,12 +10,12 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_splitk_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
 
-// Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue keeps one split.
+// Few output tiles over a long K split K across work-groups that add into a zeroed C; an epilogue then runs as a kernel of its own.
 
 // CHECK-DAG: tile the contraction over (49, 512, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
 // CHECK-DAG: tile the contraction over (512, 49, 4608) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=16)
 // CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
-// CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=1)
+// CHECK-DAG: tile the contraction over (64, {{.*}}, 2048) on GPU with gpu.simt_tiled_kernel_v4 ({{.*}}split=8)
 // EXEC: all split-K shapes passed
 
 plugin tensor;
