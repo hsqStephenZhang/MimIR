@@ -27,11 +27,16 @@ struct NvptxCompileArgs {
     bool embed_ptx   = true;
     bool embed_cubin = true;
     std::string compute_cap, libdevice_path;
-    std::string link_llvm_args, opt_args = R"(-passes="default<O2>,nvvm-reflect")", llc_args, ptxas_args,
-                                fatbinary_args;
+    std::string link_llvm_args, opt_args, llc_args, ptxas_args, fatbinary_args;
 };
 
 constexpr auto Default_Compute_Cap = "75";
+/// What `opt` runs on a module that links libdevice, whose functions it has to inline.
+constexpr auto Opt_Libdevice = R"(-passes="default<O2>,nvvm-reflect")";
+/// What `opt` runs on any other module.
+/// Measured on H200: `default<O2>` slows the contraction kernels of a convolution by a sixth, these passes speed every kernel up.
+constexpr auto Opt_Kernels
+    = R"(-passes="function(sroa,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-unroll,jump-threading,correlated-propagation,dse,adce,simplifycfg,instcombine<no-verify-fixpoint>),nvvm-reflect")";
 
 std::string get_compute_capability() {
     auto nvidia_smi = fe::sys::require_cmd("nvidia-smi");
@@ -121,7 +126,9 @@ void optimize_bytecode(const NvptxCompileArgs& c, bool uses_libdevice) {
     auto opt_input = uses_libdevice ? c.dev_bc_raw_name : c.dev_ll_name;
     auto opt       = fe::sys::require_cmd("opt");
     fe::sys::require_run(
-        std::format("{} -mtriple=nvptx64-nvidia-cuda {} {} -o {}", opt, c.opt_args, opt_input, c.dev_bc_opt_name));
+        std::format("{} -mtriple=nvptx64-nvidia-cuda {} {} -o {}", opt,
+                    !c.opt_args.empty() ? c.opt_args : uses_libdevice ? Opt_Libdevice : Opt_Kernels, opt_input,
+                    c.dev_bc_opt_name));
 }
 
 void compile2ptx(const NvptxCompileArgs& c, bool use_opt_bc) {
@@ -250,7 +257,7 @@ static constexpr PluginArg known_args[] = {
     {"sm=<SM>",                         "When embedding: compiles the device binary for compute capability `sm_<SM>`."},
     {"libdevice=<path>",                "When embedding and linking libdevice: uses the NVVM library at `<path>` instead of locating it via the CUDA paths."},
     {"Xlink_llvm=<args>",               "When embedding and linking libdevice: passes `<args>` to `link_llvm` (default: none)."},
-    {"Xopt=<args>",                     "When embedding: passes `<args>` to `opt` (default: `-passes=\"default<O2>,nvvm-reflect\"`)."},
+    {"Xopt=<args>",                     "When embedding: passes `<args>` to `opt` (default: `-passes=\"default<O2>,nvvm-reflect\"` for a module that links libdevice, a shorter pipeline for any other)."},
     {"Xllc=<args>",                     "When embedding: passes `<args>` to `llc` (default: none)."},
     {"Xptxas=<args>",                   "When embedding: passes `<args>` to `ptxas` (default: none); also passed to `fatbinary` via `--cmdline` when the PTX image is embedded."},
     {"Xfatbinary=<args>",               "When embedding: passes `<args>` to `fatbinary` (default: none)."},
