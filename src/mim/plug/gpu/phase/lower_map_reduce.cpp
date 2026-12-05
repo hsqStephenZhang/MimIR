@@ -771,7 +771,7 @@ Lam* build_tc_kernel(World& w,
         auto [km, kv]  = off_bk->vars<2>();
         const Def* mem = km;
         auto i32       = w.type_i32();
-        auto k32       = w.call(core::conv::u, w.lit_nat(1ull << 32), w.call<core::bitcast>(i64_ty, kv));
+        auto k32       = to_idx(w.lit_nat(nat_t(1) << 32), kv);
         const Def* off = w.lit(i32, 0);
         for (nat_t d = 0; d != r; ++d) {
             auto part = k_part(w, sym->proj(r, d), vars, nloops_nat - 1, k32, mem);
@@ -780,13 +780,12 @@ Lam* build_tc_kernel(World& w,
         }
         off_bk->set(true, w.tuple({mem, w.call<core::idx2nat>(off)}));
 
-        nat_t total = 1;
-        for (auto e : shape)
-            total *= e;
+        // An `Idx 2^32` offset truncates, whereas one of the input's own size would wrap with a remainder.
+        auto span      = w.lit_nat(nat_t(1) << 32);
         auto [pm, po]  = ptr_g->vars<2>();
-        auto flat_ty   = w.call<mem::Ptr>(Defs{w.arr(total, Ta), global_as});
+        auto flat_ty   = w.call<mem::Ptr>(Defs{w.arr(span, Ta), global_as});
         auto flat_dptr = w.call<core::bitcast>(flat_ty, k_dptrs[1]);
-        ptr_g->set(true, w.tuple({pm, mem::op_lea(flat_dptr, to_idx(w.lit_nat(total), po))}));
+        ptr_g->set(true, w.tuple({pm, mem::op_lea(flat_dptr, to_idx(span, po))}));
     } else {
         off_bn->set(true, w.tuple({off_bn->var(3, 0), w.lit_nat_0()}));
         off_bk->set(true, off_bk->var());
