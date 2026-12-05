@@ -2582,7 +2582,10 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             let wholes = λ (k: Body, after: [mem.M 0, X] → [mem.M 0, X]): [mem.M 0, X] =
                 ((λ (_: []): [mem.M 0, X] = after s0,
                   λ (_: []): [mem.M 0, X] = levels_steps @X full s0
-                      (λ (t: Nat, m: mem.M 0, x: X): [mem.M 0, X] = tile (k, t, ts, ts, ff) (m, x)) after)#((core.ncmp.ne (full, 0), tt)#(a#dyn))) ();
+                      (λ (t: Nat, m: mem.M 0, x: X): [mem.M 0, X] =
+                          // A static tile counter carries its bound in its type, which lets index lowering prove reads in range.
+                          let t = ((λ (_: []): Nat = core.idx2nat (core.idx core.mode.nuw full t), λ (_: []): Nat = t)#(a#dyn)) ();
+                          tile (k, t, ts, ts, ff) (m, x)) after)#((core.ncmp.ne (full, 0), tt)#(a#dyn))) ();
             let tail_static = λ (k: Body) (s: [mem.M 0, X]): [mem.M 0, X] =
                 ((λ (_: []): [mem.M 0, X] = s, λ (_: []): [mem.M 0, X] = tile (k, full, tail, tail, ff) s)#(core.ncmp.ne (tail, 0))) ();
             let tail_branch = λ (k: Body) (m: mem.M 0, (dst: D, xs: Bufs)): [mem.M 0, X] =
@@ -2968,7 +2971,9 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d < m_ax, core.select (dep#b#d, core.select (dep#a#d, acc, acc + 1), acc), acc)) (‹d: Rn; d›, 0);
     let window = core.select (1 < slides, 2 * nr < n_ext, ff);
     // A strided read along `N` (a strided convolution's input) packs, so the gather happens once per panel.
-    let keep_b = core.select (swap, ff, core.select (known, core.select (pack_b_o == 0, core.select (unit_b, core.select (window, ff, few), ff), pack_b_o == 2), ff));
+    // Fewer rows than a register tile read each element of a panel once, so packing either operand only adds a copy (a depthwise convolution).
+    let thin   = core.select (known, core.select (pack_b_o == 0, m_ext < mr, ff), ff);
+    let keep_b = core.select (swap, ff, core.select (known, core.select (pack_b_o == 0, core.select (thin, tt, core.select (unit_b, core.select (window, ff, few), ff)), pack_b_o == 2), ff));
     // With only `M` unknown, a few rows of `A` branch to an unpacked `B` at run time.
     let m_dyn  = core.select (swap, ff, core.select (dyn#(core.idx 0 Rn n_ax), ff, core.select (dyn#(core.idx 0 Rn k_ax), ff,
                  core.select (pack_b_o == 0, core.select (unit_b, core.select (b_size <= cache, ff, dyn#(core.idx 0 Rn m_ax)), ff), ff))));
@@ -2986,9 +2991,10 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
                     core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (read, (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
                 (‹d: Rn; d›, t);
         let tree  = batch tt (peel m_ax mr (peel n_ax nr (sched_leaf @(2, Rn) m_ax)));
-        let tree  = ((pack_a, pack_b)#(swap)) tree;
+        let hold_a = λ (t: T): T = (pack_a t, t)#(core.select (swap, ff, thin));
+        let tree  = ((hold_a, pack_b)#(swap)) tree;
         let tree  = split (core.select (swap, n_ax, m_ax)) mc tree;
-        let tree  = ((pack_b, pack_a)#(swap)) tree;
+        let tree  = ((pack_b, hold_a)#(swap)) tree;
         let tree  = ((λ (t: T): T = sched_par @(2, Rn) (on k_ax kc, t),
                       λ (t: T): T = sched_seq @(2, Rn) (k_ax, kc, t))#(core.select (dyn_k == 1, tt, dyn#(core.idx 0 Rn k_ax)))) tree;
         let tree  = split (core.select (swap, m_ax, n_ax)) nc tree;

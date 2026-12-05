@@ -106,6 +106,9 @@ std::optional<LowerIndex::Range> LowerIndex::range_of(const Def* d) const {
 
     if (auto k = const_val(d)) return Range{*k, *k};
 
+    if (auto bc = Axm::isa<core::bitcast>(d))
+        if (auto s = Idx::isa_lit(bc->arg()->type()); s && *s > 0 && *s <= u64(Limit)) return Range{0, int64_t(*s) - 1};
+
     if (auto ex = d->isa<Extract>()) {
         auto i = Lit::isa(ex->index());
         if (ex->tuple() == dom_.idxs && i && *i < dom_.extents.size())

@@ -12,6 +12,8 @@ float* conv_dil(float*, float*);
 float* conv_s2(float*, float*);
 float* conv_g2(float*, float*);
 float* conv_g4(float*, float*);
+float* conv_dw(float*, float*);
+float* conv_dw_s2(float*, float*);
 }
 
 static std::vector<float> fill(size_t n, int p, int q) {
@@ -68,5 +70,7 @@ int main() {
     bad += check("s2", conv_s2, 2, 6, 11, 12, 9, 3, 3, 2, 1, 1);
     bad += check("g2", conv_g2, 2, 8, 9, 10, 12, 3, 3, 1, 1, 1, 2);
     bad += check("g4", conv_g4, 1, 16, 11, 12, 8, 3, 3, 2, 1, 1, 4);
+    bad += check("dw", conv_dw, 1, 5, 13, 70, 5, 3, 3, 1, 1, 1, 5);
+    bad += check("dw_s2", conv_dw_s2, 2, 6, 9, 75, 6, 3, 3, 2, 1, 1, 6);
     return bad != 0;
 }
