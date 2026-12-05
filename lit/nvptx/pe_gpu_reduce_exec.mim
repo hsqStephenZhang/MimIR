@@ -13,6 +13,7 @@
 // CHECK-DAG: reduce (19, 130) on GPU with gpu.simt_reduce_kernel (OutN=19, RedK=130, NT=128)
 // CHECK-DAG: reduce (64, 1, 300) on GPU with gpu.simt_reduce_kernel (OutN=64, RedK=300, NT=256)
 // CHECK-DAG: reduce (23, 275) on GPU with gpu.simt_reduce_kernel (OutN=23, RedK=275, NT=256)
+// CHECK-DAG: reduce (1, 9000, 300) on GPU with gpu.simt_reduce_kernel (OutN=9000, RedK=300, NT=32)
 
 // The same reductions as `tensor.SchedTree`s through `gpu.simt_run`: work-items split the reduction loop and merge across the work-group.
 // TREE-DAG: reduce (17, 513) on GPU with gpu.simt_run (NT=256)
@@ -27,7 +28,7 @@
 // DEV: call i32 @llvm.nvvm.shfl.sync.bfly.i32(i32 -1,
 
 // Row sum (multi-warp), row max (single-warp, zero barriers), F64 row sum (64-bit split shuffle),
-// GEMV (M=64, N=1, K=300), and I16 row sum (sub-32-bit zext/trunc shuffle), executed on GPU.
+// GEMV (M=64, N=1, K=300), I16 row sum (sub-32-bit zext/trunc shuffle), and a row times rows of a weight (M=1, a decode step's linear layer), executed on GPU.
 plugin tensor;
 plugin core;
 plugin math;
@@ -51,3 +52,6 @@ extern fun gemv_f32 (a: tensor.Tensor 2 (64, 300) F32, x: tensor.Tensor 2 (300, 
 
 extern fun row_sum_i16 (x: tensor.Tensor 2 (23, 275) I16): tensor.Tensor 1 23 I16 =
     return (tensor.reduce (core.wrap.add 0, 0I16) 1₂ x);
+
+extern fun linear_m1 (x: tensor.Tensor 2 (1, 300) F32, w: tensor.Tensor 2 (9000, 300) F32): tensor.Tensor 2 (1, 9000) F32 =
+    return (tensor.product_2d R32 (x, tensor.transpose_2d w));

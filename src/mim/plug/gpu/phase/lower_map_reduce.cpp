@@ -1032,6 +1032,9 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t K = *k_lit;
     // Long GEMVs (M == 1 or N == 1 with K >= 32) are better served by parallel warp reduction.
     if (N == 1 && K >= 32) return reject("gemv_to_reduce");
+    if (auto rb = Lit::isa(mr.Ris->proj(2, 1));
+        M == 1 && K >= 32 && rb && *rb != 0 && w.app(maps[1], probe->var())->proj(*rb, *rb - 1) == vars[ro])
+        return reject("gemv_to_reduce");
 
     auto pick_b = [&](nat_t ext, nat_t cap) -> nat_t {
         if (ext >= 128 && cap >= 128) return 128;

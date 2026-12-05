@@ -11,6 +11,7 @@ float* row_max_f32(float*);
 double* row_sum_f64(double*);
 float* gemv_f32(float*, float*);
 int16_t* row_sum_i16(int16_t*);
+float* linear_m1(float*, float*);
 }
 
 int main() {
@@ -96,6 +97,24 @@ int main() {
             for (int k = 0; k < K; ++k) ref = int16_t(ref + x[m * K + k]);
             if (got[m] != ref) {
                 std::fprintf(stderr, "row_sum_i16[%d]: got %d want %d\n", m, int(got[m]), int(ref));
+                ++bad;
+            }
+        }
+        std::free(got);
+    }
+
+    // 6. linear_m1 (1 x 300) * (9000 x 300)^T
+    {
+        int N = 9000, K = 300;
+        std::vector<float> x(K), w(size_t(N) * K);
+        for (int k = 0; k < K; ++k) x[k] = float((k * 7) % 13 - 6) * 0.25f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = float(int(i * 3 % 11) - 5) * 0.25f;
+        float* got = linear_m1(x.data(), w.data());
+        for (int n = 0; n < N; ++n) {
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k) ref += double(x[k]) * double(w[size_t(n) * K + k]);
+            if (std::fabs(got[n] - ref) > 1e-3) {
+                std::fprintf(stderr, "linear_m1[%d]: got %g want %g\n", n, got[n], ref);
                 ++bad;
             }
         }
