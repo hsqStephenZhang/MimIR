@@ -282,10 +282,10 @@ axm cp_async_wait_group: Nat → [GlobalM, SharedM] → [GlobalM, SharedM];
 ///
 /// #### ldmatrix_b16
 ///
-/// Warp-collective shared→register load of `n` 8×8 matrices of 16-bit elements `T`
-/// (`ldmatrix.sync.aligned.m8n8.x{n}{.trans}.b16`). Threads `GlobalM` and `SharedM` to keep
-/// warp convergence and shared-memory ordering intact.
-axm ldmatrix_b16: {T PtrT: *} → [n: Nat, trans: Bool, GlobalM, SharedM, SharedPtr PtrT] → [GlobalM, SharedM, «n; «2; T»»];
+/// Warp-collective shared→register load of `n` 8×8 matrices of 16-bit elements
+/// (`ldmatrix.sync.aligned.m8n8.x{n}{.trans}.b16`), each lane's 32-bit register holding two 16-bit `T`s or one 32-bit `T`.
+/// Threads `GlobalM` and `SharedM` to keep warp convergence and shared-memory ordering intact.
+axm ldmatrix_b16: {T PtrT: *} → [n: Nat, trans: Bool, GlobalM, SharedM, SharedPtr PtrT] → [GlobalM, SharedM, «n; «core.nat.div (4, core.trait.size T); T»»];
 ///
 /// #### mma_m16n8k16_f16 / mma_m16n8k16_bf16
 ///
@@ -293,6 +293,11 @@ axm ldmatrix_b16: {T PtrT: *} → [n: Nat, trans: Bool, GlobalM, SharedM, Shared
 /// Threads `GlobalM` so MimIR's scheduler keeps convergent warp MMA out of divergent branches.
 axm mma_m16n8k16_f16:  [GlobalM, «4; «2; math.F16»»,  «2; «2; math.F16»»,  «4; math.F32»] → [GlobalM, «4; math.F32»];
 axm mma_m16n8k16_bf16: [GlobalM, «4; «2; math.BF16»», «2; «2; math.BF16»», «4; math.F32»] → [GlobalM, «4; math.F32»];
+///
+/// #### mma_m16n8k8_tf32
+///
+/// Warp-collective `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` on F32 fragments, which it rounds to TF32 (`cvt.rna.tf32.f32`) first.
+axm mma_m16n8k8_tf32: [GlobalM, «4; math.F32», «2; math.F32», «4; math.F32»] → [GlobalM, «4; math.F32»];
 ///
 /// #### device_tensor_map
 ///
@@ -1997,13 +2002,13 @@ anx lam simt_reduce_tree {N: Nat} (Rn: Nat) (NT: Nat): tensor.SchedTree (N, Rn) 
 
 /// ## PE-Erased CuTe-Style Layout, Fragment & Tensor Core (`mma.sync.m16n8k16` + `cp.async`) Combinators
 ///
-/// Compile-time-erased layouts and warp-collective Tensor Core fragments over 16-byte (`«8; T»`) chunks:
+/// Compile-time-erased layouts and warp-collective Tensor Core fragments over 16-byte chunks:
 /// - `cu_swizzle_chunk` / `cu_smem_chunk_ptr`: bank-conflict-free 64B (`Swizzle<2,3,2>`) and 128B+ (`Swizzle<3,3,3>`) XOR layouts.
 /// - `cu_mma_m16n8k16_*`: PTX ISA `m16n8k16` coordinate maps for `C`, `A` (`ldmatrix.x4`), and `B` (both `NN` via `.trans` and `NT`).
 /// - `cu_mma_frag_row_reduce` / `cu_mma_frag_c2_to_a`: composable register-fragment algebra (row reductions, C→A in-register recast).
 /// - `cu_copy_tile_cp_async` / `cu_warp_mma_m16n8k16` / `cu_store_mma_c` / `tc_tiled_kernel_m16n8k16`: multi-stage async Tensor Core GEMM.
 
-/// Bank-conflict-free XOR swizzle on 16-byte (`«8; T»`) column chunk index `c8` of row `r`:
+/// Bank-conflict-free XOR swizzle on 16-byte column chunk index `c8` of row `r`:
 /// - `8 | Cols8` (128B+ row stride): `c8 ^ (r & 7)` (`Swizzle<3,3,3>`, 0 bank conflicts on both `cp.async` and `ldmatrix.x4`).
 /// - `Cols8 % 8 == 4` (64B row stride): `c8 ^ ((r >> 1) & 3)` (`Swizzle<2,3,2>`, 0 bank conflicts across 8 consecutive rows).
 /// - otherwise: identity `c8`.
@@ -2014,9 +2019,9 @@ anx lam cu_swizzle_chunk (Cols8: Nat) (r c8: Nat): Nat =
                  core.select (is_64,  core.nat.rem (core.nat.div (r, 2), 4), 0));
     core.bitcast Nat (core.bit2.xor 0 (core.bitcast I64 c8, core.bitcast I64 mask));
 
-/// Typed pointer to swizzled 16-byte chunk `(r, c8)` inside a `Rows × Cols8` shared tile of `«8; T»`.
+/// Typed pointer to swizzled 16-byte chunk `(r, c8)` inside a `Rows × Cols8` shared tile of 16-byte chunks of `T`.
 anx lam cu_smem_chunk_ptr {T: *} (Rows Cols8: Nat)
-    (smem: SharedPtr «Rows; «Cols8; «8; T»»», r c8: Nat): SharedPtr «8; T» =
+    (smem: SharedPtr «Rows; «Cols8; «core.nat.div (16, core.trait.size T); T»»», r c8: Nat): SharedPtr «core.nat.div (16, core.trait.size T); T» =
     let c8_sw = cu_swizzle_chunk Cols8 (r, c8);
     mem.lea (mem.lea (smem, core.idx 0 Rows r), core.idx 0 Cols8 c8_sw);
 
@@ -2067,55 +2072,58 @@ anx lam cu_mma_frag_c2_to_a {T: *} (down: math.F32 → T) (c0 c1: «4; math.F32�
         let r = core.idx2nat reg;
         down (cs#(core.idx 0 2 (core.nat.div (r, 2)))#(core.idx 0 4 (core.nat.add (core.nat.mul (2, core.nat.rem (r, 2)), core.idx2nat h))))››;
 
-/// Cooperative 16-byte (`«8; T»`) `cp.async.cg.16` global→shared tile copy with swizzled destination layout.
+/// Cooperative 16-byte `cp.async.cg.16` global→shared tile copy with swizzled destination layout.
 /// Out-of-bounds chunks zero-fill shared memory via `cp_async_zero_16`; `r_div` / `c_div` statically elide bounds checks.
 anx lam cu_copy_tile_cp_async {T: *} (Rows Cols NT: Nat) (r_div c_div: Bool)
-    (m1: GlobalM, m3: SharedM, smem: SharedPtr «Rows; «core.nat.div (Cols, 8); «8; T»»», tid: Nat,
+    (m1: GlobalM, m3: SharedM, smem: SharedPtr «Rows; «core.nat.div (Cols, core.nat.div (16, core.trait.size T)); «core.nat.div (16, core.trait.size T); T»»», tid: Nat,
      base_r lim_r base_c lim_c: Nat,
      ptr_g: [GlobalM, Nat, Nat] → [GlobalM, GlobalPtr T])
     : [GlobalM, SharedM] =
-    let Cols8 = core.nat.div (Cols, 8);
+    let E     = core.nat.div (16, core.trait.size T);
+    let Cols8 = core.nat.div (Cols, E);
     let total = Rows * Cols8;
     let steps = refly.check (core.nat.rem (total, NT) == 0, core.nat.div (total, NT),
-        "gpu.cu_copy_tile_cp_async: NT must divide Rows*(Cols/8)");
+        "gpu.cu_copy_tile_cp_async: NT must divide the tile's 16-byte chunks");
     simt_unroll @[GlobalM, SharedM] steps (m1, m3)
         (λ (s: Idx steps, (m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
             let idx  = core.nat.add (tid, core.nat.mul (core.idx2nat s, NT));
             let r    = core.nat.div (idx, Cols8);
             let c8   = core.nat.rem (idx, Cols8);
             let gr   = core.nat.add (base_r, r);
-            let gc   = core.nat.add (base_c, core.nat.mul (c8, 8));
+            let gc   = core.nat.add (base_c, core.nat.mul (c8, E));
             let ok   = core.bit2.and 2 (core.select (r_div, tt, core.ncmp.l (gr, lim_r)),
                                         core.select (c_div, tt, core.ncmp.l (gc, lim_c)));
             let sptr = cu_smem_chunk_ptr @T (Rows, Cols8) (smem, r, c8);
             simt_if_else @[GlobalM, SharedM] (ok, (m1, m3),
                 λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
                     let (m1, gptr) = ptr_g (m1, gr, gc);
-                    cp_async_cg_16 @(«8; T», T) (m1, m3, sptr, gptr),
+                    cp_async_cg_16 @(«E; T», T) (m1, m3, sptr, gptr),
                 λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
-                    (m1, cp_async_zero_16 @«8; T» (m3, sptr))));
+                    (m1, cp_async_zero_16 @«E; T» (m3, sptr))));
 
-/// Warp-level `mma.sync.m16n8k16` micro-kernel over swizzled shared A (`BM × BK`) and B (`BK × BN` or `BN × BK`).
-/// Uses `ldmatrix.x4` for A and `ldmatrix.x4{.trans}` for pairs of N-tiles of B.
+/// Warp-level `mma.sync` micro-kernel over swizzled shared A (`BM × BK`) and B (`BK × BN` or `BN × BK`), `m16n8k16` for 16-bit `T` and `m16n8k8` for 32-bit `T`.
+/// Uses `ldmatrix.x4` for A and `ldmatrix.x4{.trans}` for pairs of N-tiles of B; a 32-bit `B` along `n` is read element by element, since `.trans` moves 16-bit halves.
 anx lam cu_warp_mma_m16n8k16 {T: *} (BM BN BK WY WX: Nat) (b_k_major: Bool)
-    (mma_op: [GlobalM, «4; «2; T»», «2; «2; T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
+    (mma_op: [GlobalM, «4; «core.nat.div (4, core.trait.size T); T»», «2; «core.nat.div (4, core.trait.size T); T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
     (m1: GlobalM, m3: SharedM,
-     sa: SharedPtr «BM; «core.nat.div (BK, 8); «8; T»»»,
-     sb: SharedPtr «core.select (b_k_major, BN, BK); «core.nat.div (core.select (b_k_major, BK, BN), 8); «8; T»»»,
+     sa: SharedPtr «BM; «core.nat.div (BK, core.nat.div (16, core.trait.size T)); «core.nat.div (16, core.trait.size T); T»»»,
+     sb: SharedPtr «core.select (b_k_major, BN, BK); «core.nat.div (core.select (b_k_major, BK, BN), core.nat.div (16, core.trait.size T)); «core.nat.div (16, core.trait.size T); T»»»,
      wy wx lane: Nat,
      acc0: «core.nat.div (core.nat.div (BM, WY), 16); «core.nat.div (core.nat.div (BN, WX), 8); «4; math.F32»»»)
     : [GlobalM, SharedM, «core.nat.div (core.nat.div (BM, WY), 16); «core.nat.div (core.nat.div (BN, WX), 8); «4; math.F32»»»] =
-    let BK8    = core.nat.div (BK, 8);
+    let E      = core.nat.div (16, core.trait.size T);
+    let R      = core.nat.div (4, core.trait.size T);
+    let BK8    = core.nat.div (BK, E);
     let Brows  = core.select (b_k_major, BN, BK);
     let Bcols  = core.select (b_k_major, BK, BN);
-    let Bcols8 = core.nat.div (Bcols, 8);
+    let Bcols8 = core.nat.div (Bcols, E);
     let WM     = core.nat.div (core.nat.div (BM, WY), 16);
     let WN     = core.nat.div (core.nat.div (BN, WX), 8);
     let WN2    = core.nat.div (WN, 2);
-    let KS     = core.nat.div (BK, 16);
+    let KS     = core.nat.div (BK, core.nat.mul (2, E));
     let Acc    = «WM; «WN; «4; math.F32»»»;
-    let FragA  = «4; «2; T»»;
-    let FragB  = «2; «2; T»»;
+    let FragA  = «4; «R; T»»;
+    let FragB  = «2; «R; T»»;
     let AFrags = «WM; FragA»;
     let BFrags = «WN; FragB»;
     let wm_off = core.nat.mul (wy, core.nat.mul (WM, 16));
@@ -2125,10 +2133,11 @@ anx lam cu_warp_mma_m16n8k16 {T: *} (BM BN BK WY WX: Nat) (b_k_major: Bool)
     let (db_kr, db_n8) = cu_mma_m16n8k16_b_addr_rn lane;
     let (db_nr, db_k8) = cu_mma_m16n8k16_b_addr_rk lane;
     let b_trans        = core.select (b_k_major, ff, tt);
+    let b_elems        = core.select (b_k_major, ff, R == 1);
 
     simt_unroll @[GlobalM, SharedM, Acc] KS (m1, m3, acc0)
         (λ (ks: Idx KS, (m1: GlobalM, m3: SharedM, acc: Acc)): [GlobalM, SharedM, Acc] =
-            let k_base  = core.nat.mul (core.idx2nat ks, 16);
+            let k_base  = core.nat.mul (core.idx2nat ks, core.nat.mul (2, E));
             let k8_base = core.nat.mul (core.idx2nat ks, 2);
             // Load WM A fragments via ldmatrix.x4.
             let (m1, m3, a_frags) = simt_unroll @[GlobalM, SharedM, AFrags] WM (m1, m3, ‹WM; ⊥:FragA›)
@@ -2136,10 +2145,21 @@ anx lam cu_warp_mma_m16n8k16 {T: *} (BM BN BK WY WX: Nat) (b_k_major: Bool)
                     let sr   = core.nat.add (wm_off, core.nat.add (core.nat.mul (core.idx2nat mi, 16), da_r));
                     let sc8  = core.nat.add (k8_base, da_k8);
                     let sptr = cu_smem_chunk_ptr @T (BM, BK8) (sa, sr, sc8);
-                    let (m1, m3, a4) = ldmatrix_b16 @(T, «8; T») (4, ff, m1, m3, sptr);
+                    let (m1, m3, a4) = ldmatrix_b16 @(T, «E; T») (4, ff, m1, m3, sptr);
                     (m1, m3, af#mi ← a4));
+            let ld_b = λ (m1: GlobalM, m3: SharedM, bf: BFrags): [GlobalM, SharedM, BFrags] =
+                simt_unroll @[GlobalM, SharedM, BFrags] WN (m1, m3, bf)
+                (λ (ni: Idx WN, (m1: GlobalM, m3: SharedM, bf: BFrags)): [GlobalM, SharedM, BFrags] =
+                    let n  = core.nat.add (wn_off, core.nat.add (core.nat.mul (core.idx2nat ni, 8), core.nat.div (lane, 4)));
+                    let at = λ (k: Nat): SharedPtr T =
+                        mem.lea (cu_smem_chunk_ptr @T (Brows, Bcols8) (sb, core.nat.add (k_base, k), core.nat.div (n, E)), core.idx 0 E (core.nat.rem (n, E)));
+                    let (m3, b0) = mem.load (m3, at (core.nat.rem (lane, 4)));
+                    let (m3, b1) = mem.load (m3, at (core.nat.add (core.nat.rem (lane, 4), 4)));
+                    let b: «2; T» = (b0, b1);
+                    (m1, m3, bf#ni ← core.bitcast FragB b));
             // Load WN = 2*WN2 B fragments via WN2 calls to ldmatrix.x4{.trans}.
-            let (m1, m3, b_frags) = simt_unroll @[GlobalM, SharedM, BFrags] WN2 (m1, m3, ‹WN; ⊥:FragB›)
+            let ld_b_x4 = λ (m1: GlobalM, m3: SharedM, bf: BFrags): [GlobalM, SharedM, BFrags] =
+                simt_unroll @[GlobalM, SharedM, BFrags] WN2 (m1, m3, bf)
                 (λ (ni2: Idx WN2, (m1: GlobalM, m3: SharedM, bf: BFrags)): [GlobalM, SharedM, BFrags] =
                     let n_pair = core.nat.mul (core.idx2nat ni2, 2);
                     let sb_r   = core.select (b_k_major,
@@ -2149,12 +2169,13 @@ anx lam cu_warp_mma_m16n8k16 {T: *} (BM BN BK WY WX: Nat) (b_k_major: Bool)
                                      core.nat.add (k8_base, db_k8),
                                      core.nat.add (wn8_off, core.nat.add (n_pair, db_n8)));
                     let sptr   = cu_smem_chunk_ptr @T (Brows, Bcols8) (sb, sb_r, sb_c8);
-                    let (m1, m3, b4) = ldmatrix_b16 @(T, «8; T») (4, b_trans, m1, m3, sptr);
+                    let (m1, m3, b4) = ldmatrix_b16 @(T, «E; T») (4, b_trans, m1, m3, sptr);
                     let b_lo: FragB = (b4#(core.idx 0 4 0), b4#(core.idx 0 4 1));
                     let b_hi: FragB = (b4#(core.idx 0 4 2), b4#(core.idx 0 4 3));
                     let bf = bf#(core.idx 0 WN n_pair) ← b_lo;
                     let bf = bf#(core.idx 0 WN (core.nat.add (n_pair, 1))) ← b_hi;
                     (m1, m3, bf));
+            let (m1, m3, b_frags) = ((ld_b_x4, ld_b)#b_elems) (m1, m3, ‹WN; ⊥:FragB›);
             // Outer-product MMA over WM × WN tiles.
             let (m1, acc) = simt_unroll @[GlobalM, Acc] WM (m1, acc)
                 (λ (mi: Idx WM, (m1: GlobalM, acc: Acc)): [GlobalM, Acc] =
@@ -2196,12 +2217,12 @@ anx lam cu_store_mma_c (M N BM BN WY WX: Nat)
             simt_when @GlobalM (core.bit2.and 2 (ok_m1, ok_n), m1,
                 λ (m1: GlobalM): GlobalM = write2 (m1, gm1, gn, v1))));
 
-/// Multi-stage asynchronous Tensor Core (`mma.sync.m16n8k16` + `cp.async.cg.16` + `ldmatrix.x4`) contraction kernel.
+/// Multi-stage asynchronous Tensor Core (`mma.sync.m16n8k16`, or `m16n8k8` for 32-bit `T`, + `cp.async.cg.16` + `ldmatrix.x4`) contraction kernel.
 /// Composes grouped L2 CTA swizzle, `simt_with_shared_ring`, `ring_fold` over an `async_ring`, swizzled shared tiles,
 /// `cu_warp_mma_m16n8k16`, and coalesced `cu_store_mma_c`. Supports both `NN` (`b_k_major = ff`) and `NT` (`b_k_major = tt`).
 anx lam tc_tiled_kernel_m16n8k16 {T: *}
     (B M N K BM BN BK WY WX Stages: Nat) (b_k_major: Bool)
-    (mma_op: [GlobalM, «4; «2; T»», «2; «2; T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
+    (mma_op: [GlobalM, «4; «core.nat.div (4, core.trait.size T); T»», «2; «core.nat.div (4, core.trait.size T); T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
     (ptr_a:    [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T],
      ptr_b:    [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T],
      write_c2: [GlobalM, Nat, Nat, Nat, «2; math.F32»] → GlobalM)
@@ -2211,14 +2232,15 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
         "gpu.tc_tiled_kernel_m16n8k16: WY*16 must divide BM");
     let WX     = refly.check (core.bit2.and 2 (0 < WX, core.nat.rem (BN, core.nat.mul (WX, 16)) == 0), WX,
         "gpu.tc_tiled_kernel_m16n8k16: WX*16 must divide BN");
-    let BK     = refly.check (core.bit2.and 2 (0 < BK, core.nat.rem (BK, 16) == 0), BK,
-        "gpu.tc_tiled_kernel_m16n8k16: BK must be a positive multiple of 16");
+    let E      = core.nat.div (16, core.trait.size T);
+    let BK     = refly.check (core.bit2.and 2 (0 < BK, core.nat.rem (BK, core.nat.mul (2, E)) == 0), BK,
+        "gpu.tc_tiled_kernel_m16n8k16: BK must be a positive multiple of 32 bytes");
     let NT     = refly.check (core.nat.mul (core.nat.mul (WY, WX), 32) <= 1024, core.nat.mul (core.nat.mul (WY, WX), 32),
         "gpu.tc_tiled_kernel_m16n8k16: block thread count WY*WX*32 exceeds 1024");
-    let BK8    = core.nat.div (BK, 8);
+    let BK8    = core.nat.div (BK, E);
     let Brows  = core.select (b_k_major, BN, BK);
     let Bcols  = core.select (b_k_major, BK, BN);
-    let Bcols8 = core.nat.div (Bcols, 8);
+    let Bcols8 = core.nat.div (Bcols, E);
     let WM     = core.nat.div (core.nat.div (BM, WY), 16);
     let WN     = core.nat.div (core.nat.div (BN, WX), 8);
     let gm_blks = core.nat.div (core.nat.add (M, core.nat.sub (BM, 1)), BM);
@@ -2245,8 +2267,8 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
     let n_div   = core.nat.rem (N, BN) == 0;
     let k_div   = core.nat.rem (K, BK) == 0;
     let k_tiles = core.nat.div (core.nat.add (K, core.nat.sub (BK, 1)), BK);
-    let SaTile  = «BM; «BK8; «8; T»»»;
-    let SbTile  = «Brows; «Bcols8; «8; T»»»;
+    let SaTile  = «BM; «BK8; «E; T»»»;
+    let SbTile  = «Brows; «Bcols8; «E; T»»»;
     let SaPtr   = SharedPtr SaTile;
     let SbPtr   = SharedPtr SbTile;
     let Slot    = [SaPtr, SbPtr];
@@ -2546,7 +2568,7 @@ lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», piped: Bool, t: tensor.
 /// `write2` stores two cells along the last output loop, the second only within the extent.
 anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     (Sr: «Rn; Nat», kind stages swizzle: Nat)
-    (mma_op: [GlobalM, «4; «2; T»», «2; «2; T»», «4; math.F32»] → [GlobalM, «4; math.F32»],
+    (mma_op: [GlobalM, «4; «core.nat.div (4, core.trait.size T); T»», «2; «core.nat.div (4, core.trait.size T); T»», «4; math.F32»] → [GlobalM, «4; math.F32»],
      wgmma_op: [nt: Nat, GlobalM, SharedM, I64, I64, Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»])
     (ptrs: «N; [GlobalM, «Rn; Nat»] → [GlobalM, GlobalPtr T]», maps: «N; GlobalPtr «16; I64»», deps: «N; «Rn; Bool»», inner: «N; Nat»,
      write2: [GlobalM, «Ro; Nat», «2; math.F32»] → GlobalM)
@@ -2644,8 +2666,8 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
         let (da_r, da_k8)  = cu_mma_m16n8k16_a_addr lane;
         let (db_kr, db_n8) = cu_mma_m16n8k16_b_addr_rn lane;
         let (db_nr, db_k8) = cu_mma_m16n8k16_b_addr_rk lane;
-        let FragA = «4; «2; T»»;
-        let FragB = «2; «2; T»»;
+        let FragA = «4; «core.nat.div (4, core.trait.size T); T»»;
+        let FragB = «2; «core.nat.div (4, core.trait.size T); T»»;
         let warps = λ (_: []): Out = simt_unroll @Out KS (m1, m3, acc) (λ (ks: Idx KS, (m1: GlobalM, m3: SharedM, acc: Acc)): Out =
             let k0  = core.nat.mul (core.idx2nat ks, 16);
             let k8  = core.nat.mul (core.idx2nat ks, 2);

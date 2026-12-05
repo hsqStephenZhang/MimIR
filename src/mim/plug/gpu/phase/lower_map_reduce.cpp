@@ -271,8 +271,10 @@ Lam* build_kernel(World& w,
 struct TcPlan {
     nat_t B, M, N, K;
     nat_t BM, BN, BK, WY, WX, Stages;
-    bool is_bf16, b_k_major;
+    bool is_bf16, is_tf32, b_k_major;
     Vector<nat_t> batch_dims;
+
+    const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -382,13 +384,17 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     auto [Ta, Tb] = mr.Tis->projs<2>();
     bool is_f16   = math::isa_f(Ta) == 16 && math::isa_f(Tb) == 16;
     bool is_bf16  = math::isa_bf16(Ta) && math::isa_bf16(Tb);
-    if (!is_f16 && !is_bf16) return reject("input_dtype");
+    bool is_tf32  = math::isa_f(Ta) == 32 && math::isa_f(Tb) == 32 && w.driver().arg_nat("gpu", "tf32").value_or(0);
+    if (!is_f16 && !is_bf16 && !is_tf32) return reject("input_dtype");
     if (math::isa_f(mr.To) != 32) return reject("acc_dtype");
     if (!is_canonical_f32_mac(global_comb, mr.init)) return reject("not_mac");
 
-    auto rn    = ro + rr;
-    auto k_lit = Lit::isa<nat_t>(mr.Sr->proj(rn, ro));
-    if (!k_lit || *k_lit == 0 || *k_lit % 8 != 0) return reject("k_lit");
+    // A 16-byte chunk holds `E` elements, and an MMA step takes `2 E` of k.
+    nat_t elem_bytes = is_tf32 ? 4 : 2;
+    nat_t E          = 16 / elem_bytes;
+    auto rn          = ro + rr;
+    auto k_lit       = Lit::isa<nat_t>(mr.Sr->proj(rn, ro));
+    if (!k_lit || *k_lit == 0 || *k_lit % E != 0) return reject("k_lit");
     for (nat_t d = 0; d != ro; ++d) {
         auto so_d = Lit::isa<nat_t>(mr.So->proj(ro, d));
         if (!so_d || *so_d != out_dims[d]) return reject("so_mismatch");
@@ -420,7 +426,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     if (M < 16 || N < 16 || K < 16) return reject("too_small");
 
     auto is_inner_contig8 = [&](size_t slot, size_t ax, nat_t ext) -> bool {
-        if (ext % 8 != 0) return false;
+        if (ext % E != 0) return false;
         auto r_lit = Lit::isa<nat_t>(mr.Ris->proj(2, slot));
         if (!r_lit || *r_lit == 0) return false;
         auto r     = *r_lit;
@@ -476,20 +482,20 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
         wy = (bm >= 64) ? 2 : 1;
         wx = (bn >= 128) ? 4 : 2;
     }
-    if (bk == 0) bk = (bm >= 64 && bn >= 64 && K >= 32) ? 32 : 16;
+    if (bk == 0) bk = (bm >= 64 && bn >= 64 && K >= 32 ? 64 : 32) / elem_bytes;
 
     nat_t nt = wy * wx * 32;
-    if (bm % (wy * 16) != 0 || bn % (wx * 16) != 0 || bk % 16 != 0) return reject("tile_div");
-    if ((bm * (bk / 8)) % nt != 0 || (bn * (bk / 8)) % nt != 0) return reject("copy_div");
+    if (bm % (wy * 16) != 0 || bn % (wx * 16) != 0 || bk % (2 * E) != 0) return reject("tile_div");
+    if ((bm * (bk / E)) % nt != 0 || (bn * (bk / E)) % nt != 0) return reject("copy_div");
 
-    nat_t bytes_per_stage = (bm * bk + bk * bn) * 2;
+    nat_t bytes_per_stage = (bm * bk + bk * bn) * elem_bytes;
     nat_t max_stages      = std::max<nat_t>(1, 49152 / bytes_per_stage);
     nat_t k_tiles         = (K + bk - 1) / bk;
     // `gpu.ring_fold` needs two slots even for a single K tile.
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min<nat_t>(k_tiles, 4)));
     if (st < 2 || st * bytes_per_stage > 49152) return reject("smem_limit");
 
-    return TcPlan{B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, b_k_contig, std::move(batch_dims)};
+    return TcPlan{B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, is_tf32, b_k_contig, std::move(batch_dims)};
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -645,7 +651,9 @@ Lam* build_tc_kernel(World& w,
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
 
-    const Def* mma_op = plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
+    const Def* mma_op = plan.is_tf32 ? w.annex<gpu::mma_m16n8k8_tf32>()
+                      : plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>()
+                                     : w.annex<gpu::mma_m16n8k16_f16>();
     const Def* tc     = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
     tc                = w.app(tc, Ta);
     tc = w.app(tc, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
@@ -2619,10 +2627,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                                         global_post, out_dptr, grid);
         }
     } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
+        // `gpu.tc_run` multiplies 16-bit elements only.
+        tree = tree && !tc_plan->is_tf32;
         log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
                 "b_k_major={})",
-                tc_plan->is_bf16 ? "bf16" : "f16", Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM,
-                tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0);
+                tc_plan->dtype(), Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN,
+                tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0);
         grid    = tc_plan->grid();
         auto tt = TcTree{0,           tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,
                          tc_plan->WX, tc_plan->Stages, tc_plan->N,  8,           tc_plan->is_bf16};

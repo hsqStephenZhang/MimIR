@@ -1021,13 +1021,26 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto regs      = count == 1 ? "i32"s : std::format("{{ {} }}", fe::Join(std::vector(count, "i32"s), ", "));
         auto intrinsic = std::format("llvm.nvvm.ldmatrix.sync.aligned.m8n8.x{}{}.b16.p3", count, trans ? ".trans" : "");
         declare("{} @{}(i8 addrspace(3)*)", regs, intrinsic);
-        auto loaded       = bb.assign(name + ".r", "call {} @{}(i8 addrspace(3)* {})", regs, intrinsic, p3);
+        auto loaded = bb.assign(name + ".r", "call {} @{}(i8 addrspace(3)* {})", regs, intrinsic, p3);
+        auto reg_of = [&](u64 i) {
+            return count == 1 ? loaded
+                              : bb.assign(std::format("{}.i{}", name, i), "extractvalue {} {}, {}", regs, loaded, i);
+        };
+        if (elem == "float") {
+            auto t_val        = count == 1 ? "float"s : std::format("[{} x float]", count);
+            std::string value = "undef";
+            for (u64 i = 0; i != count; ++i) {
+                auto x = bb.assign(std::format("{}.f{}", name, i), "bitcast i32 {} to float", reg_of(i));
+                if (count == 1) return bb.assign(name, "insertvalue {{ float }} undef, float {}, 0", x);
+                value
+                    = bb.assign(std::format("{}.v{}", name, i), "insertvalue {} {}, float {}, {}", t_val, value, x, i);
+            }
+            return bb.assign(name, "insertvalue {{ {} }} undef, {} {}, 0", t_val, t_val, value);
+        }
         auto t_val        = count == 1 ? std::format("[2 x {}]", elem) : std::format("[{} x [2 x {}]]", count, elem);
         std::string value = "undef";
         for (u64 i = 0; i != count; ++i) {
-            auto reg  = count == 1
-                          ? loaded
-                          : bb.assign(std::format("{}.i{}", name, i), "extractvalue {} {}, {}", regs, loaded, i);
+            auto reg  = reg_of(i);
             auto pair = bb.assign(std::format("{}.p{}", name, i), "bitcast i32 {} to <2 x {}>", reg, elem);
             for (u64 h = 0; h != 2; ++h) {
                 auto x   = bb.assign(std::format("{}.e{}_{}", name, i, h), "extractelement <2 x {}> {}, i32 {}", elem,
@@ -1071,6 +1084,36 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto reg_ty = bf ? "i32"s : "<2 x half>"s;
         declare("{} @{}({}, {}, {}, {}, {}, {}, float, float, float, float)", regs, intr, reg_ty, reg_ty, reg_ty,
                 reg_ty, reg_ty, reg_ty);
+        auto d            = bb.assign(name + ".d", "call {} @{}({})", regs, intr, fe::Join(operands, ", "));
+        std::string value = "undef";
+        for (u64 i = 0; i != 4; ++i) {
+            auto f   = bb.assign(std::format("{}.d{}", name, i), "extractvalue {} {}, {}", regs, d, i);
+            auto dst = i == 3 ? name : std::format("{}.v{}", name, i);
+            value    = bb.assign(dst, "insertvalue [4 x float] {}, float {}, {}", value, f, i);
+        }
+        return value;
+    } else if (Axm::isa<gpu::mma_m16n8k8_tf32>(def)) {
+        auto [m1_def, a, b, c] = def->as<App>()->args<4>();
+        emit_unsafe(m1_def);
+        auto v_a = emit(a), v_b = emit(b), v_c = emit(c);
+        declare("i32 @llvm.nvvm.f2tf32.rna(float)");
+        std::vector<std::string> operands;
+        auto round = [&](const std::string& v, u64 n, std::string_view tag) {
+            for (u64 i = 0; i != n; ++i) {
+                auto x = bb.assign(std::format("{}.{}{}", name, tag, i), "extractvalue [{} x float] {}, {}", n, v, i);
+                operands.push_back(
+                    "i32 "
+                    + bb.assign(std::format("{}.{}{}t", name, tag, i), "call i32 @llvm.nvvm.f2tf32.rna(float {})", x));
+            }
+        };
+        round(v_a, 4, "a");
+        round(v_b, 2, "b");
+        for (u64 i = 0; i != 4; ++i)
+            operands.push_back("float "
+                               + bb.assign(std::format("{}.c{}", name, i), "extractvalue [4 x float] {}, {}", v_c, i));
+        auto regs = "{ float, float, float, float }"s;
+        auto intr = "llvm.nvvm.mma.m16n8k8.row.col.tf32"s;
+        declare("{} @{}(i32, i32, i32, i32, i32, i32, float, float, float, float)", regs, intr);
         auto d            = bb.assign(name + ".d", "call {} @{}({})", regs, intr, fe::Join(operands, ", "));
         std::string value = "undef";
         for (u64 i = 0; i != 4; ++i) {
