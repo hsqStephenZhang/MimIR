@@ -924,6 +924,7 @@ struct WgmmaPlan {
     nat_t up, down;   ///< What the consumers raise and the producer lowers their registers to, or `0`.
     nat_t ctas;       ///< The work-groups of a persistent kernel, or `0`.
     nat_t group;      ///< The tile rows the tiles are numbered down.
+    bool tree;        ///< Run as an `Aam` tree where it has the nodes for the kernel.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -934,6 +935,7 @@ struct WgmmaPlan {
     /// The elements of `k` in a tile's row of 128 bytes.
     nat_t BK() const { return is_tf32 ? 32 : 64; }
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
+    bool aam() const { return tree && !ws && !ctas && !regs; }
 };
 
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
@@ -1065,7 +1067,8 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
             group *= 2;
     }
     if (auto g = w.driver().arg_nat("gpu", "swizzle")) group = *g;
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, is_tf32, b_nt, *pro_a, ws, regs, up, down, ctas, group};
+    bool aam = w.driver().arg_nat("gpu", "aam").value_or(0) != 0;
+    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, is_tf32, b_nt, *pro_a, ws, regs, up, down, ctas, group, aam};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -1180,11 +1183,7 @@ Lam* build_wgmma_kernel(World& w,
     const Def* wgmma_op = plan.is_tf32 ? w.annex<gpu::wgmma_tf32>()
                         : plan.is_bf16 ? w.annex<gpu::wgmma_bf16>()
                                        : w.annex<gpu::wgmma_f16>();
-    const Def* wg       = w.annex<gpu::tc_wgmma_kernel>();
-    wg                  = w.app(wg, Ta);
-    wg       = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
-    wg       = w.app(wg, w.lit_bool(plan.b_k_major));
-    auto pro = plan.pro_a;
+    auto pro            = plan.pro_a;
     if (plan.is_tf32) {
         // `wgmma` truncates its TF32 inputs, so each landed tile is rounded first as `cvt.rna.tf32.f32` does.
         auto i32   = w.type_i32();
@@ -1197,11 +1196,39 @@ Lam* build_wgmma_kernel(World& w,
         auto id = w.mut_lam(Ta, Ta)->set("prologueId");
         pro     = id->set(true, id->var());
     }
-    wg = w.app(wg, w.tuple({w.lit_bool(plan.pro_a != nullptr || plan.is_tf32), w.lit_bool(plan.is_tf32), pro}));
-    wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down),
-                    w.lit_nat(plan.ctas), w.lit_nat(plan.group)});
-    wg = w.app(wg, wgmma_op);
-    wg = w.app(wg, {k_map_a, k_map_b, write_c2});
+    auto map_a    = w.lit_bool(plan.pro_a != nullptr || plan.is_tf32);
+    auto map_b    = w.lit_bool(plan.is_tf32);
+    const Def* wg = nullptr;
+    if (plan.aam()) {
+        auto two   = w.lit_nat(2);
+        auto three = w.lit_nat(3);
+        auto Sr    = w.tuple({m_lit, n_lit, k_lit});
+        auto outer = w.tuple({w.lit_nat_0(), w.lit_nat(plan.b_k_major ? 1 : 2)});
+        auto inner = w.tuple({two, w.lit_nat(plan.b_k_major ? 2 : 1)});
+        auto tree = w.app(w.annex<gpu::aam_wgmma_tree>(), {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()),
+                                                           w.lit_nat(plan.Stages), map_a, map_b});
+        auto cert = w.app(
+            w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}), {Sr, outer, inner, core::op(core::trait::size, Ta)}),
+            tree);
+        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
+        w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr, cert, mask);
+        if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
+            Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr, *broken).bail();
+        wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
+        wg = w.app(wg, {Sr, w.lit_nat(plan.group)});
+        wg = w.app(wg, wgmma_op);
+        wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), outer, inner, pro, write_c2});
+        wg = w.app(wg, tree);
+    } else {
+        wg = w.app(w.annex<gpu::tc_wgmma_kernel>(), Ta);
+        wg = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
+        wg = w.app(wg, w.lit_bool(plan.b_k_major));
+        wg = w.app(wg, w.tuple({map_a, map_b, pro}));
+        wg = w.app(wg, {w.lit_bool(plan.ws), w.lit_nat(plan.regs), w.lit_nat(plan.up), w.lit_nat(plan.down),
+                        w.lit_nat(plan.ctas), w.lit_nat(plan.group)});
+        wg = w.app(wg, wgmma_op);
+        wg = w.app(wg, {k_map_a, k_map_b, write_c2});
+    }
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -3140,9 +3167,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         bool wg_tree = tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32;
         log().i(
             "tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, Stages={}, b_k_major={}{}{}{})",
-            wg_plan->dtype(), Sr, wg_tree ? "tc_run" : "tc_wgmma_kernel", wg_plan->BM, wg_plan->BN, wg_plan->BK(),
-            wg_plan->Stages, wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "",
-            wg_plan->ws ? ", warp-specialized" : "",
+            wg_plan->dtype(), Sr,
+            wg_tree          ? "tc_run"
+            : wg_plan->aam() ? "aam_run"
+                             : "tc_wgmma_kernel",
+            wg_plan->BM, wg_plan->BN, wg_plan->BK(), wg_plan->Stages, wg_plan->b_k_major ? 1 : 0,
+            wg_plan->pro_a ? ", prologue on A" : "", wg_plan->ws ? ", warp-specialized" : "",
             wg_plan->ctas ? std::format(", persistent over {} CTAs", wg_plan->ctas) : std::string());
         auto Ta          = mr.Tis->proj(2, 0);
         auto a_point     = Axm::expect<mem::Ptr>(in_dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);

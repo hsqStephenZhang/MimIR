@@ -1,0 +1,40 @@
+// RUN: %mim %s -o -
+
+// The certificate `gpu.aam_cert` reads off an `Aam` tree, and the rules `gpu.aam_check` reports for certificates with one fact changed.
+plugin gpu;
+plugin core;
+plugin refly;
+
+// A TF32 contraction over (m, n | k) = (256, 192, 128): 64 × 128 tiles, 3 stages of 32 elements along k, both tiles mapped.
+let tree = gpu.aam_wgmma_tree (64, 128, 32, 3, tt, tt);
+let good = (8, 128, 1, (256, 192, 128), (64, 128, 32), 2, 32, 4, 3, 2, 1, 4, (64, 128), (32, 32), (tt, tt), (tt, tt), 2, 24576, 73752, tt, (64, 128, 32));
+let _    = refly.struc.e (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4) tree, good);
+
+let rules = λ (c: gpu.AamCert (2, 3)): Nat = gpu.aam_check @(2, 3) 2 c;
+let _     = refly.struc.e (rules good, 0);
+
+let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf) = good;
+// 1: the shared memory is not what the tiles and mbarriers take.
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, 73744, fe, lf), 1);
+// 2: a fill expects other bytes or copies than it starts.
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, 24704, sm, fe, lf), 2);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, 3, tx, sm, fe, lf), 2);
+// 4 and 8: a fill a whole ring ahead arrives on a stage no one waited for, whose group is still in flight.
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, 3, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 12);
+// 8: two groups in flight read the stage that is filled again.
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 2, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 8);
+// 16: a mapped tile is not published.
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, ff, lf), 16);
+// 32: the work-items are not the warpgroups that compute.
+let _ = refly.struc.e (rules (gx, 96, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 32);
+let _ = refly.struc.e (rules (gx, 256, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 32);
+// 64: a tile of the output has no work-group.
+let _ = refly.struc.e (rules (7, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 64);
+// 256: the Pipeline starts more fills ahead than it has tiles.
+let _ = refly.struc.e (rules (gx, bx, cs, (256, 192, 32), tl, ax, sp, 1, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf), 256);
+
+// Trees that break a rule by themselves: one stage, and more stages than shared memory holds.
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4) (gpu.aam_wgmma_tree (64, 128, 32, 1, ff, ff))), 4);
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 512, 512), (0, 1), (2, 2), 4) (gpu.aam_wgmma_tree (128, 256, 32, 8, ff, ff))), 1);
+// A box of 48 elements along k is no whole number of 128-byte TMA rows: rules 128 (box) and 256 (step).
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 144), (0, 1), (2, 2), 4) (gpu.aam_wgmma_tree (64, 128, 48, 3, ff, ff))), 384);
