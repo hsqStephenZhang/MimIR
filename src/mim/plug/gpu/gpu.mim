@@ -2254,7 +2254,7 @@ anx lam cu_store_mma_c (M N BM BN WY WX: Nat)
 /// `cu_warp_mma_m16n8k16`, and coalesced `cu_store_mma_c`. Supports both `NN` (`b_k_major = ff`) and `NT` (`b_k_major = tt`).
 /// With `b_gather`, an `NN` `B` of 32-bit `T` is gathered element by element, as a convolution's input along its window.
 anx lam tc_tiled_kernel_m16n8k16 {T: *}
-    (B M N K BM BN BK WY WX Stages: Nat) (b_k_major b_gather: Bool)
+    (B M N K BM BN BK WY WX Stages Split: Nat) (b_k_major b_gather: Bool)
     (mma_op: [GlobalM, «4; «core.nat.div (4, core.trait.size T); T»», «2; «core.nat.div (4, core.trait.size T); T»», «4; math.F32»] → [GlobalM, «4; math.F32»])
     (ptr_a:    [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T],
      ptr_b:    [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T],
@@ -2282,6 +2282,11 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
     let gm_blks = core.nat.div (core.nat.add (M, core.nat.sub (BM, 1)), BM);
     let gn_blks = core.nat.div (core.nat.add (N, core.nat.sub (BN, 1)), BN);
     let mn_blks = gm_blks * gn_blks;
+    // Split-K: the work-groups of split `s` reduce the `s`-th of `Split` equal runs of K tiles, which `write_c2` accumulates.
+    let Split   = refly.check (core.bit2.and 2 (0 < Split, core.select (Split == 1, tt, core.nat.rem (K, BK * Split) == 0)), Split,
+        "gpu.tc_tiled_kernel_m16n8k16: Split must be positive and split K into whole BK tiles");
+    let split   = (0, core.nat.div (group_id, B * mn_blks))#(1 < Split);
+    let group_id = (group_id, core.nat.rem (group_id, B * mn_blks))#(1 < Split);
     let batch   = (0, core.nat.div (group_id, mn_blks))#(1 < B);
     let blk_rem = (group_id, core.nat.rem (group_id, mn_blks))#(1 < B);
     let sw_m    = core.select (gm_blks < 8, gm_blks, 8);
@@ -2302,7 +2307,8 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
     let m_div   = core.nat.rem (M, BM) == 0;
     let n_div   = core.nat.rem (N, BN) == 0;
     let k_div   = core.nat.rem (K, BK) == 0;
-    let k_tiles = core.nat.div (core.nat.add (K, core.nat.sub (BK, 1)), BK);
+    let k_tiles = core.nat.div (core.nat.div (core.nat.add (K, core.nat.sub (BK, 1)), BK), Split);
+    let kt0     = core.nat.mul (split, k_tiles);
     let SaTile  = «BM; «BK8; «E; T»»»;
     let SbTile  = «Brows; «Bcols8; «E; T»»»;
     let SaPtr   = SharedPtr SaTile;
@@ -2324,7 +2330,7 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
                     let ring: «Stages; Slot» = ‹st: Stages; (sa_slots#st, sb_slots#st)›;
                     fun fill ((m1: GlobalM, m3: SharedM), kt: Nat, _: Nat, (sa: SaPtr, sb: SbPtr))@tt: KMem =
                         let copy = λ ((m1: GlobalM, m3: SharedM)): KMem =
-                            let kb       = core.nat.mul (kt, BK);
+                            let kb       = core.nat.mul (core.nat.add (kt0, kt), BK);
                             let (m1, m3) = cu_copy_tile_cp_async @T (BM, BK, NT) (m_div, k_div) (m1, m3, sa, item_id, block_m, M, kb, K, pa);
                             let b_r_div  = core.select (b_k_major, n_div, k_div);
                             let b_c_div  = core.select (b_k_major, k_div, n_div);

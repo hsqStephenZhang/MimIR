@@ -63,7 +63,8 @@ static void check(const char* name,
     std::printf("PASS %-12s max_err=%.2e\n", name, max_err);
 }
 
-int main() {
+// An argument says that `gemm_wg` runs on `mma.sync`, which rounds.
+int main(int argc, char**) {
     {
         auto a = fill(128 * 64, 1), b = fill(64 * 128, 3);
         auto* out = static_cast<float*>(gemm_nn(a.data(), b.data()));
@@ -100,7 +101,7 @@ int main() {
     {
         auto a = fill(256 * 128, 1), b = fill(192 * 128, 3);
         auto* out = static_cast<float*>(gemm_wg(a.data(), b.data()));
-        check("gemm_wg", 1, 256, 192, 128, true, a.data(), b.data(), nullptr, out, true);
+        check("gemm_wg", 1, 256, 192, 128, true, a.data(), b.data(), nullptr, out, argc < 2);
         std::free(out);
     }
     return 0;

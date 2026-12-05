@@ -1,17 +1,24 @@
-// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:tf32-wgmma=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:bm=64 -X gpu:bn=128 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=BIG
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 tf32 %}
 // RUN: %mim -VVV -p opt -p gpu %s 2>&1 | %FileCheck %s --check-prefix=OFF
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s --check-prefix=NOWG
 
-// CHECK-DAG: tile the tf32 contraction over (128, 128, 64) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=16, WY=2, WX=4, Stages=4, b_k_major=0)
-// CHECK-DAG: tile the tf32 contraction over ‹3; 64› on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=64, BK=16, WY=2, WX=2, Stages=4, b_k_major=1)
+// CHECK-DAG: tile the tf32 contraction over (128, 128, 64) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0)
+// CHECK-DAG: tile the tf32 contraction over ‹3; 64› on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1)
 // CHECK-DAG: tile the tf32 contraction over (53, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0)
 // CHECK-DAG: tile the tf32 contraction over (3, 32, 32, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0)
-// CHECK-DAG: tile the tf32 contraction over (64, 64, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=64, BK=16, WY=2, WX=2, Stages=2, b_k_major=0)
+// CHECK-DAG: tile the tf32 contraction over (64, 64, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0)
 // CHECK-DAG: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=32, Stages=3, b_k_major=1)
+// BIG-DAG: tile the tf32 contraction over (128, 128, 64) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=16, WY=2, WX=4, Stages=4, b_k_major=0)
+// BIG-DAG: tile the tf32 contraction over ‹3; 64› on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=16, WY=2, WX=4, Stages=4, b_k_major=1)
+// BIG-DAG: tile the tf32 contraction over (53, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=16, WY=2, WX=4, Stages=3, b_k_major=0)
+// BIG-DAG: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=16, WY=2, WX=4, Stages=4, b_k_major=1)
 
 // DEV-DAG: call { i32, i32, i32, i32 } @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16.p3
 // DEV-DAG: call i32 @llvm.nvvm.f2tf32.rna(float

@@ -406,7 +406,7 @@ const Def* k_part(World& w, const Def* e, const DefVec& vars, nat_t k, const Def
 
 struct TcPlan {
     nat_t B, M, N, K;
-    nat_t BM, BN, BK, WY, WX, Stages;
+    nat_t BM, BN, BK, WY, WX, Stages, Split;
     bool is_bf16, is_tf32, b_k_major, b_gather;
     Vector<nat_t> batch_dims;
 
@@ -415,7 +415,7 @@ struct TcPlan {
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
-        return {B * gm * gn, WY * WX * 32, B * M * N};
+        return {Split * B * gm * gn, WY * WX * 32, B * M * N};
     }
 };
 
@@ -510,7 +510,8 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                                           nat_t ro,
                                           nat_t rr,
                                           const Vector<nat_t>& out_dims,
-                                          Lam* global_comb) {
+                                          Lam* global_comb,
+                                          bool post_id) {
     auto reject = [&](const char* why) -> std::optional<TcPlan> {
         w.log().d("gpu.pe-tc skip {}: {}", mr.Sr, why);
         return std::nullopt;
@@ -603,8 +604,32 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     nat_t bk = w.driver().arg_nat("gpu", "bk").value_or(0);
     nat_t st = w.driver().arg_nat("gpu", "tc-stages").value_or(0);
 
-    nat_t wy, wx;
-    if (bm == 0 && bn == 0) {
+    nat_t wy, wx, split = 1;
+    if (bm == 0 && bn == 0 && is_tf32) {
+        // As `plan_simt_contraction` does: a smaller tile or a split of K fills the SMs that a few big tiles leave
+        // idle.
+        struct Tile {
+            nat_t bm, bn, wy, wx;
+            double eff; // relative speed of a full grid of this tile (H200, TF32 implicit GEMM)
+        };
+        static constexpr Tile tiles[]
+            = {{128, 128, 2, 4, 1.0}, {64, 128, 2, 4, 0.9}, {64, 64, 2, 2, 0.7}, {32, 32, 1, 2, 0.4}};
+        nat_t sms   = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
+        double best = -1;
+        for (auto t : tiles) {
+            if ((M < t.bm || N < t.bn || K < 32) && t.bm != 32) continue;
+            nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
+            nat_t tbk = (t.bm >= 64 && t.bn >= 64 && K >= 32 ? 64 : 32) / elem_bytes, tiles_k = K / tbk, sp = 1;
+            // Partial sums add into C, so a split needs whole K tiles and no epilogue.
+            if (post_id && K % tbk == 0)
+                while (blocks * sp * 2 <= 2 * sms && sp < 16 && tiles_k % (2 * sp) == 0 && tiles_k / (2 * sp) >= 8)
+                    sp *= 2;
+            nat_t slots  = (blocks * sp + sms - 1) / sms * sms;
+            double score = t.eff * double(blocks * sp) / double(slots) * (sp > 1 ? 0.85 : 1.0);
+            score *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
+            if (score > best) best = score, bm = t.bm, bn = t.bn, wy = t.wy, wx = t.wx, split = sp;
+        }
+    } else if (bm == 0 && bn == 0) {
         if (M >= 128 && N >= 128 && K >= 32 && B * (M / 128) * (N / 128) >= 128) {
             bm = 128;
             bn = 128;
@@ -645,10 +670,18 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     // `gpu.ring_fold` needs two slots even for a single K tile.
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min<nat_t>(k_tiles, 4)));
     if (st < 2 || st * bytes_per_stage > 49152) return reject("smem_limit");
+    if (auto sp = w.driver().arg_nat("gpu", "tc-split")) split = *sp;
+    if (split == 0 || !post_id || K % (bk * split) != 0) split = 1;
 
     // A gathered B lands K-major, so that `ldmatrix` reads it.
-    return TcPlan{
-        B, M, N, K, bm, bn, bk, wy, wx, st, is_bf16, is_tf32, b_k_contig || b_gather, b_gather, std::move(batch_dims)};
+    return TcPlan{B,        M,
+                  N,        K,
+                  bm,       bn,
+                  bk,       wy,
+                  wx,       st,
+                  split,    is_bf16,
+                  is_tf32,  b_k_contig || b_gather,
+                  b_gather, std::move(batch_dims)};
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -824,15 +857,18 @@ Lam* build_tc_kernel(World& w,
         }
         auto [post_mem, elem_post]
             = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-        auto stored = w.call<mem::store>(
-            Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
-        write_c->set(true, stored);
+        auto out_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So));
+        if (plan.Split > 1)
+            write_c->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, w.annex<gpu::addr_space_global>()}),
+                                     {post_mem, out_ptr, elem_post}));
+        else
+            write_c->set(true, w.call<mem::store>(Defs{post_mem, out_ptr, elem_post}));
     }
 
     auto arr2_o   = w.arr(2, To);
     auto write_c2 = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, arr2_o}, global_ty)->set("writeC2Tc");
     auto [wm2, wb2, wr2, wc0, wv2] = write_c2->vars<5>();
-    if (post_is_id && plan.N % 2 == 0) {
+    if (post_is_id && plan.N % 2 == 0 && plan.Split == 1) {
         auto [wbm2, wbcoords2] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb2), plan.batch_dims, wm2);
         DefVec wcoords2        = wbcoords2;
         wcoords2.push_back(to_idx(m_lit, wr2));
@@ -848,8 +884,8 @@ Lam* build_tc_kernel(World& w,
             cm = w.app(write_c, Defs{cm, wb2, wr2, c1, wv2->proj(2, 1)});
         } else {
             // Past the last column, the first cell is written again instead, since a device kernel cannot branch here.
-            cm = w.app(write_c,
-                       Defs{cm, wb2, wr2, w.select(ok1, c1, wc0), w.select(ok1, wv2->proj(2, 1), wv2->proj(2, 0))});
+            auto again = plan.Split > 1 ? w.lit(To, 0) : wv2->proj(2, 0);
+            cm = w.app(write_c, Defs{cm, wb2, wr2, w.select(ok1, c1, wc0), w.select(ok1, wv2->proj(2, 1), again)});
         }
         write_c2->set(true, cm);
     }
@@ -863,7 +899,7 @@ Lam* build_tc_kernel(World& w,
     const Def* tc     = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
     tc                = w.app(tc, Ta);
     tc = w.app(tc, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
-                    w.lit_nat(plan.WY), w.lit_nat(plan.WX), w.lit_nat(plan.Stages)});
+                    w.lit_nat(plan.WY), w.lit_nat(plan.WX), w.lit_nat(plan.Stages), w.lit_nat(plan.Split)});
     tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
     tc = w.app(tc, mma_op);
     tc = w.app(tc, {ptr_a, ptr_b, write_c2});
@@ -2775,14 +2811,18 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
                                         global_post, out_dptr, grid);
         }
-    } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
+    } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb,
+                                                  is_identity_post(global_post, nps_n))) {
         // `gpu.tc_run` multiplies 16-bit elements only.
         tree = tree && !tc_plan->is_tf32;
         log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
-                "b_k_major={}){}",
+                "b_k_major={}){}{}",
                 tc_plan->dtype(), Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN,
                 tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0,
-                tc_plan->b_gather ? ", gathering B" : "");
+                tc_plan->b_gather ? ", gathering B" : "",
+                tc_plan->Split > 1 ? std::format(", split={}", tc_plan->Split) : std::string());
+        if (tc_plan->Split > 1)
+            out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
         grid    = tc_plan->grid();
         auto tt = TcTree{0,           tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,
                          tc_plan->WX, tc_plan->Stages, tc_plan->N,  8,           tc_plan->is_bf16};
