@@ -612,19 +612,19 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
         // idle.
         struct Tile {
             nat_t bm, bn, wy, wx;
-            double eff; // relative speed of a full grid of this tile (H200, TF32 implicit GEMM)
+            double eff; // relative speed of a full grid of this tile (H200, ResNet18 and VGG16 convolutions)
         };
         static constexpr Tile tiles[]
-            = {{128, 128, 2, 4, 1.0}, {64, 128, 2, 4, 0.9}, {64, 64, 2, 2, 0.7}, {32, 32, 1, 2, 0.4}};
+            = {{128, 128, 2, 4, 1.0}, {64, 128, 2, 4, 0.8}, {64, 64, 2, 2, 0.85}, {32, 32, 1, 2, 0.3}};
         nat_t sms   = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
         double best = -1;
         for (auto t : tiles) {
-            if ((M < t.bm || N < t.bn || K < 32) && t.bm != 32) continue;
+            if (K < 32 && t.bm != 32) continue;
             nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
             nat_t tbk = (t.bm >= 64 && t.bn >= 64 && K >= 32 ? 64 : 32) / elem_bytes, tiles_k = K / tbk, sp = 1;
             // Partial sums add into C, so a split needs whole K tiles and no epilogue.
             if (post_id && K % tbk == 0)
-                while (blocks * sp * 2 <= 2 * sms && sp < 16 && tiles_k % (2 * sp) == 0 && tiles_k / (2 * sp) >= 8)
+                while (blocks * sp * 2 <= 2 * sms && sp < 16 && tiles_k % (2 * sp) == 0 && tiles_k / (2 * sp) >= 4)
                     sp *= 2;
             nat_t slots  = (blocks * sp + sms - 1) / sms * sms;
             double score = t.eff * double(blocks * sp) / double(slots) * (sp > 1 ? 0.85 : 1.0);
