@@ -119,6 +119,11 @@ const Def* LegalizeIdx::rewrite_imm_App(const App* app) {
     if (auto op = Axm::isa<idx>(app); op && dyn_idx(app->type()))
         return w.app(w.app(rewrite(op->callee()->as<App>()->callee()), size(app->type())), rewrite(op->arg()));
 
+    // A run-time `Nat` that a `core.idx` must not wrap is in range, so it narrows without a remainder.
+    if (auto op = Axm::isa<idx>(app); op && !Lit::isa(op->arg()))
+        if (auto d = odd(app->type()); d && Lit::isa(op->decurry()->decurry()->arg()).value_or(0) != 0)
+            return narrow(w, *d, w.call<bitcast>(w.type_i64(), rewrite(op->arg())));
+
     if (auto op = Axm::isa<conv>(app); op && op.id() == conv::u) {
         auto x = op->arg();
         if (auto d = odd(app->type())) {

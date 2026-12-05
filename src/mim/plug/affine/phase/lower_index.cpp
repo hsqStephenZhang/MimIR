@@ -397,16 +397,29 @@ const Def* LowerIndex::rewrite_imm_App(const App* app) {
                 if (rw_idx_lam) return rw_idx_lam->reduce_body(idx_map_lam->var(2, 1));
                 return rewrite(f_lam->body());
             };
-            idx_map_lam->set(true, w.tuple({mem_, get_body()}))->set(f_lam->dbg_key());
+            auto body   = get_body();
+            auto n_res  = Lit::isa(sout->arity());
+            auto& range = out_ranges_[idx_map_lam];
+            if (n_res)
+                range = fe::Vector<std::optional<Range>>(*n_res,
+                                                         [&](size_t j) { return range_of(body->proj(*n_res, j)); });
+            idx_map_lam->set(true, w.tuple({mem_, body}))->set(f_lam->dbg_key());
             pop();
         }
 
         auto [out_mem, out_idxs] = w.app(idx_map_lam, {mem, lifted})->projs<2>();
 
-        auto sout_n   = rewrite(sout);
-        auto n_out    = sout_n->num_projs();
-        auto narrowed = w.tuple(DefVec(
-            n_out, [&](size_t j) { return w.call(core::conv::u, sout_n->proj(n_out, j), out_idxs->proj(n_out, j)); }));
+        auto sout_n       = rewrite(sout);
+        auto n_out        = sout_n->num_projs();
+        const auto& range = out_ranges_[idx_map_lam];
+        auto narrowed     = w.tuple(DefVec(n_out, [&](size_t j) {
+            auto s = sout_n->proj(n_out, j);
+            auto x = out_idxs->proj(n_out, j);
+            // An index proven inside its extent narrows without the remainder a wrapping conversion costs.
+            if (auto l = Lit::isa(s); l && j < range.size() && range[j] && range[j]->lo >= 0 && u64(range[j]->hi) < *l)
+                return w.call<core::idx>(core::Mode::nuw, s, w.call<core::idx2nat>(x));
+            return w.call(core::conv::u, s, x);
+        }));
 
         return w.tuple({out_mem, narrowed});
     }

@@ -71,6 +71,7 @@ private:
     /// `tensor.proj_map` are reached from `affine.map`s over different domains, and a fold only holds for the extents
     /// that justified it.
     DefMap<DefMap<DefMap<Lam*>>> specialized_;
+    DefMap<fe::Vector<std::optional<Range>>> out_ranges_;
     DefMap<Lam*> etas_;
 };
 
