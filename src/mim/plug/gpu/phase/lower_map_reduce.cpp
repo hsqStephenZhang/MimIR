@@ -713,11 +713,9 @@ Lam* build_tc_kernel(World& w,
         if (plan.N % 2 == 0) {
             cm = w.app(write_c, Defs{cm, wb2, wr2, c1, wv2->proj(2, 1)});
         } else {
-            auto guard_f = w.mut_lam(global_ty, global_ty)->set("writeC2Odd");
-            guard_f->set(true, w.app(write_c, Defs{guard_f->var(), wb2, wr2, c1, wv2->proj(2, 1)}));
-            auto skip_f = w.mut_lam(global_ty, global_ty)->set("writeC2Skip");
-            skip_f->set(true, skip_f->var());
-            cm = w.app(w.extract(w.tuple({skip_f, guard_f}), ok1), cm);
+            // Past the last column, the first cell is written again instead, since a device kernel cannot branch here.
+            cm = w.app(write_c,
+                       Defs{cm, wb2, wr2, w.select(ok1, c1, wc0), w.select(ok1, wv2->proj(2, 1), wv2->proj(2, 0))});
         }
         write_c2->set(true, cm);
     }
