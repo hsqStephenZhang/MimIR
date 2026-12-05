@@ -521,7 +521,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     bool b_n_contig = is_inner_contig8(1, n_ax, N);
     bool b_k_contig = !b_n_contig && is_inner_contig8(1, ro, K);
     // `cp.async` copies 32-bit elements one at a time, as from a convolution's input along its window.
-    bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(1);
+    bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(0);
     if (!b_n_contig && !b_k_contig && !b_gather) return reject("b_not_contig8");
 
     nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);

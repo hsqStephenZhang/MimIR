@@ -1,14 +1,16 @@
 // RUN: rm -f %t.ll %t_dev.ll %t
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:tc-gather=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_conv_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s --check-prefix=NOGATHER
 
 // CHECK-DAG: tile the tf32 contraction over (2, 32, 210, 72) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0), gathering B
 // CHECK-DAG: tile the tf32 contraction over (1, 24, 81, 144) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0), gathering B
 // CHECK-DAG: tile the tf32 contraction over (2, 48, 90, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=0), gathering B
 // A window of 27 elements is no whole number of 16-byte chunks.
 // CHECK-DAG: tile the contraction over (1, 16, 400, 27) on GPU with gpu.simt_tiled_kernel
+// NOGATHER-NOT: gathering B
 
 // DEV-DAG: call void @llvm.nvvm.cp.async.ca.shared.global.4
 // DEV-DAG: call { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.tf32
