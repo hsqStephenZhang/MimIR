@@ -1,0 +1,48 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_rows_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// An elementwise kernel that reads row reductions of its own loops computes them itself, a warp per row or a work-group per long row.
+// A work-item keeps the elements of a row in registers where the row divides evenly (all but 197 and 3000 cells).
+// CHECK-DAG: compute the 37 rows of 3000 cells of (37, 3000) with 2 row reductions and 0 row maps on GPU with gpu.simt_rows (NT=256, RPG=1)
+// CHECK-DAG: compute the 16 rows of 2048 cells of (16, 2048) with 2 row reductions and 0 row maps on GPU with gpu.simt_rows (NT=256, RPG=1)
+// CHECK-DAG: compute the 9009 rows of 197 cells of (3, 3003, 197) with 2 row reductions and 0 row maps on GPU with gpu.simt_rows (NT=32, RPG=4)
+// CHECK-DAG: compute the 9000 rows of 64 cells of (9000, 64) with 2 row reductions and 0 row maps on GPU with gpu.simt_rows (NT=32, RPG=4)
+// CHECK-DAG: compute the 9000 rows of 96 cells of (9000, 96) with 2 row reductions and 0 row maps on GPU with gpu.simt_rows (NT=32, RPG=4)
+// A reduction over the first loop is no row of the elementwise kernel.
+// CHECK-DAG: reduce (64, 300) on GPU with gpu.simt_reduce_kernel
+// CHECK-NOT: cells of (300, 64)
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32  = math.F32;
+let fast = math.mode.fast;
+
+extern fun softmax_few (x: tensor.Tensor 2 (37, 3000) F32): tensor.Tensor 2 (37, 3000) F32 =
+    return (tensor.softmax fast 1₂ x);
+
+extern fun softmax_wide (x: tensor.Tensor 2 (16, 2048) F32): tensor.Tensor 2 (16, 2048) F32 =
+    return (tensor.softmax fast 1₂ x);
+
+extern fun softmax_many (x: tensor.Tensor 3 (3, 3003, 197) F32): tensor.Tensor 3 (3, 3003, 197) F32 =
+    return (tensor.softmax fast 2₃ x);
+
+extern fun log_softmax (x: tensor.Tensor 2 (9000, 64) F32): tensor.Tensor 2 (9000, 64) F32 =
+    let mx    = tensor.reduce (math.extrema.fmax fast, math.neg_inf math.f32) 1₂ x;
+    let sh    = tensor.binary_ax (math.arith.sub fast) 1₂ (x, mx);
+    let s     = tensor.reduce (math.arith.add fast, 0:F32) 1₂ (tensor.unary (math.exp.exp fast) sh);
+    return (tensor.binary_ax (math.arith.sub fast) 1₂ (sh, tensor.unary (math.exp.log fast) s));
+
+extern fun layer_norm (x: tensor.Tensor 2 (9000, 96) F32): tensor.Tensor 2 (9000, 96) F32 =
+    let n    = 96.0:F32;
+    let mean = tensor.unary (λ (v: F32): F32 = math.arith.div fast (v, n))
+                   (tensor.reduce (math.arith.add fast, 0:F32) 1₂ x);
+    let c    = tensor.binary_ax (math.arith.sub fast) 1₂ (x, mean);
+    let var  = tensor.reduce (math.arith.add fast, 0:F32) 1₂ (tensor.binary (math.arith.mul fast) (c, c));
+    let rstd = tensor.unary (λ (v: F32): F32 = math.arith.div fast (1.0:F32, math.rt.sq fast (math.arith.add fast (math.arith.div fast (v, n), 0.00001:F32)))) var;
+    return (tensor.binary_ax (math.arith.mul fast) 1₂ (c, rstd));
+
+extern fun col_norm (x: tensor.Tensor 2 (300, 64) F32): tensor.Tensor 2 (300, 64) F32 =
+    return (tensor.binary_ax (math.arith.div fast) 0₂ (x, tensor.reduce (math.arith.add fast, 0:F32) 0₂ x));

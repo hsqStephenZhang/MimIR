@@ -1746,6 +1746,247 @@ Lam* build_simt_reduce_kernel(World& w,
     return kernel;
 }
 
+/// The offset of the cell that @p map picks in a buffer of rank @p r and shape @p shape at the literal loop indices
+/// @p pt, if the map decides it.
+std::optional<nat_t> offset_at(World& w, const Def* map, nat_t r, const Def* shape, const Vector<nat_t>& pt) {
+    DefVec args(pt.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
+    auto coords = w.app(map, w.tuple(args));
+    nat_t flat  = 0;
+    for (nat_t d = 0; d != r; ++d) {
+        auto v = eval_index(coords->proj(r, d));
+        auto s = Lit::isa(shape->proj(r, d));
+        if (!v || !s || *v < 0) return {};
+        flat = flat * *s + nat_t(*v);
+    }
+    return flat;
+}
+
+/// Whether input @p i of @p reader reads, at each point of its loops, the cell that @p row writes for that point's row,
+/// sampled at corners and inner points of the loops @p ext.
+/// The first loops of both are the row's, and @p row may lack the last loop or reduce it.
+bool reads_at_row(World& w,
+                  const btensor::MapRedPost& reader,
+                  nat_t i,
+                  const btensor::MapRedPost& row,
+                  const Vector<nat_t>& ext) {
+    auto nis = Lit::as<nat_t>(reader.nis);
+    auto r   = Lit::isa(reader.Ris->proj(nis, i));
+    auto n   = Lit::as<nat_t>(reader.Rn);
+    auto np  = Lit::as<nat_t>(row.Rn);
+    if (!r) return false;
+    for (nat_t sample = 0; sample != 8; ++sample) {
+        Vector<nat_t> pt(n, [&](size_t d) {
+            nat_t e = ext[d];
+            return sample == 0 ? 0 : sample == 1 ? e - 1 : sample == 2 ? e / 2 : (sample * 7919 + d * 104729) % e;
+        });
+        auto at   = offset_at(w, reader.maps->proj(nis, i), *r, reader.Sis->proj(nis, i), pt);
+        auto cell = offset_at(w, row.map_out, Lit::as<nat_t>(row.Ro), row.So,
+                              Vector<nat_t>(np, [&](size_t d) { return d < n ? pt[d] : 0; }));
+        if (!at || !cell || *at != *cell) return false;
+    }
+    return true;
+}
+
+/// Where an input of a row kernel's map-reduce comes from: a kernel argument or the value of an earlier reduction.
+struct RowSrc {
+    bool folded;
+    size_t idx;
+};
+
+/// One map-reduce of a row kernel with its combiner, merge and epilogue in `gpu.GlobalM`.
+struct RowStage {
+    btensor::MapRedPost mr;
+    Vector<RowSrc> srcs;
+    Vector<size_t> post_srcs;
+    Lam* comb;
+    Lam* merge;
+    Lam* post;
+};
+
+/// The elements of a row that a work-item reads from kernel argument `slot` through `map`, loaded once.
+struct RowCache {
+    size_t slot;
+    const Def* map;
+    const Def* vals;
+};
+
+/// The row kernel's view of the loops and memory while it builds a stage.
+struct RowCtx {
+    World& w;
+    const Def* args;
+    nat_t nargs;
+    nat_t full;
+    DefVec rcoords;
+    nat_t Cols;
+    Vector<RowCache> caches;
+
+    /// The loop indices of cell @p k of the row.
+    std::pair<const Def*, const Def*> at(const Def* k, const Def* mem) const {
+        auto [m, kc] = unflatten_index(w, w.call<core::bitcast>(w.type_i64(), k), {Cols}, mem);
+        auto iters   = rcoords;
+        iters.emplace_back(kc[0]);
+        return {m, w.tuple(iters)};
+    }
+
+    const RowCache* cache(size_t slot, const Def* map) const {
+        for (const auto& c : caches)
+            if (c.slot == slot && (c.map == map || Check::test_alpha(c.map, map))) return &c;
+        return nullptr;
+    }
+
+    /// Input @p i of @p st at @p iters.
+    std::pair<const Def*, const Def*> load(const RowStage& st, size_t i, const Def* iters, const Def* mem) const {
+        auto nis = st.srcs.size();
+        auto ri = st.mr.Ris->proj(nis, i), si = st.mr.Sis->proj(nis, i);
+        auto [mc_mem, coords]
+            = btensor::op_affine_map(st.mr.maps->proj(nis, i), ri, st.mr.Rn, st.mr.Sr, si, iters, mem)->projs<2>();
+        auto ptr = args->proj(nargs, st.srcs[i].idx);
+        auto ld  = w.call<mem::load>(Defs{mc_mem, mem::op_lea_tuple(ptr, *Shape(coords).fold(si))});
+        return {ld->proj(2, 0), ld->proj(2, 1)};
+    }
+
+    /// The inputs of @p st at cell @p k of step @p s: a reduced value of @p vals, a cached element, or a load.
+    std::pair<const Def*, DefVec>
+    inputs(const RowStage& st, Defs vals, const Def* k, const Def* s, const Def* mem) const {
+        auto nis        = st.srcs.size();
+        auto [m, iters] = at(k, mem);
+        DefVec elems(nis);
+        for (size_t i = 0; i != nis; ++i) {
+            if (st.srcs[i].folded) {
+                elems[i] = vals[st.srcs[i].idx];
+            } else if (auto c = cache(st.srcs[i].idx, st.mr.maps->proj(nis, i))) {
+                elems[i] = w.extract(c->vals, w.call<core::idx>(core::Mode::nuw, w.lit_nat(full), s));
+            } else {
+                auto [lm, v] = load(st, i, iters, m);
+                m            = lm;
+                elems[i]     = v;
+            }
+        }
+        return {m, elems};
+    }
+};
+
+/// Builds a kernel in which @p NT work-items own a row: they compute the row reductions and maps @p reds in turn, each
+/// work-item keeping every result, and then the cells of @p cells, which read those results instead of their buffers.
+/// A row whose inputs fit into registers is loaded once.
+/// The last kernel argument is the output.
+Lam* build_row_kernel(World& w,
+                      const Vector<RowStage>& reds,
+                      const RowStage& cells,
+                      const Vector<nat_t>& row_dims,
+                      nat_t Cols,
+                      nat_t NT,
+                      nat_t RPG,
+                      Defs arg_tys,
+                      const Grid& grid) {
+    auto global_ty = w.annex<gpu::GlobalM>();
+    auto shared_ty = w.annex<gpu::SharedM>();
+    auto const_ty  = w.annex<gpu::ConstM>();
+    auto local_ty  = w.annex<gpu::LocalM>();
+    auto nat_ty    = w.type_nat();
+
+    auto kernel
+        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
+                         w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
+              ->set("mapReduceRowKernel");
+    auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
+
+    nat_t Rows = 1;
+    for (auto d : row_dims)
+        Rows *= d;
+
+    auto row_fn = w.mut_lam(Defs{global_ty, shared_ty, nat_ty, nat_ty}, w.sigma({global_ty, shared_ty}))->set("row");
+    auto [rm, rs, row, lane] = row_fn->vars<4>();
+    auto [gm, rcoords]       = unflatten_index(w, w.call<core::bitcast>(w.type_i64(), row), row_dims, rm);
+    auto ctx                 = RowCtx{w, k_args, arg_tys.size(), Cols / NT, rcoords, Cols, {}};
+
+    nat_t budget = Cols % NT == 0 && ctx.full <= 32 ? w.driver().arg_nat("gpu", "row-regs").value_or(64) : 0;
+    auto stages  = Vector<const RowStage*>();
+    for (const auto& red : reds)
+        stages.emplace_back(&red);
+    stages.emplace_back(&cells);
+    for (auto st : stages) {
+        auto nis = st->srcs.size();
+        for (size_t i = 0; i != nis; ++i) {
+            auto map = st->mr.maps->proj(nis, i);
+            if (st->srcs[i].folded || ctx.cache(st->srcs[i].idx, map) || budget < ctx.full) continue;
+            budget -= ctx.full;
+            auto T           = st->mr.Tis->proj(nis, i);
+            auto load        = w.mut_lam(Defs{global_ty, nat_ty}, w.sigma({global_ty, T}))->set("rowLoad");
+            auto [lm, k]     = load->vars<2>();
+            auto [im, iters] = ctx.at(k, lm);
+            auto [ldm, v]    = ctx.load(*st, i, iters, im);
+            load->set(true, w.tuple({ldm, v}));
+            auto rl = w.app(w.app(w.app(w.annex<gpu::simt_row_load>(), T), {w.lit_nat(ctx.full), w.lit_nat(NT)}), load);
+            auto [g, vals] = w.app(rl, {gm, lane})->projs<2>();
+            gm             = g;
+            ctx.caches.emplace_back(RowCache{st->srcs[i].idx, map, vals});
+        }
+    }
+
+    const Def* sm = rs;
+    DefVec vals;
+    for (const auto& st : reds) {
+        if (!st.merge) {
+            auto elems     = DefVec(st.srcs.size(), [&](size_t i) { return vals[st.srcs[i].idx]; });
+            auto [am, acc] = w.app(cps::op_cps2ds_dep(st.comb), w.tuple({gm, st.mr.init, w.tuple(elems)}))->projs<2>();
+            auto [pm, pv]  = w.app(cps::op_cps2ds_dep(st.post), w.tuple({am, acc, w.tuple(Defs{})}))->projs<2>();
+            gm             = pm;
+            vals.emplace_back(pv);
+            continue;
+        }
+        auto To   = st.mr.To;
+        auto step = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, w.sigma({global_ty, To}))->set("rowStep");
+        auto [sm0, k, s, acc] = step->vars<4>();
+        auto [lm, elems]      = ctx.inputs(st, vals, k, s, sm0);
+        step->set(true, w.app(cps::op_cps2ds_dep(st.comb), w.tuple({lm, acc, w.tuple(elems)})));
+        const Def* red   = w.app(w.annex<gpu::simt_row_reduce>(), To);
+        red              = w.app(red, {w.lit_nat(Cols), w.lit_nat(NT)});
+        red              = w.app(red, {st.mr.init, st.merge});
+        red              = w.app(red, step);
+        auto [g2, s2, v] = w.app(red, {gm, sm, lane})->projs<3>();
+        auto [g3, pv]    = w.app(cps::op_cps2ds_dep(st.post), w.tuple({g2, v, w.tuple(Defs{})}))->projs<2>();
+        gm               = g3;
+        sm               = s2;
+        vals.emplace_back(pv);
+    }
+
+    const auto& mr     = cells.mr;
+    auto nps           = Lit::as<nat_t>(mr.nps);
+    auto cell          = w.mut_lam(Defs{global_ty, nat_ty, nat_ty}, global_ty)->set("rowCell");
+    auto [cm, k, s]    = cell->vars<3>();
+    auto [lm, elems]   = ctx.inputs(cells, vals, k, s, cm);
+    auto iters         = ctx.at(k, lm).second;
+    auto [am, acc]     = w.app(cps::op_cps2ds_dep(cells.comb), w.tuple({lm, mr.init, w.tuple(elems)}))->projs<2>();
+    auto [wm, wcoords] = btensor::op_affine_map(mr.map_out, mr.Ro, mr.Rn, mr.Sr, mr.So, iters, am)->projs<2>();
+    auto pcur          = wm;
+    DefVec post_elems(nps);
+    for (nat_t j = 0; j != nps; ++j) {
+        auto rp = mr.Rps->proj(nps, j), sp = mr.Sps->proj(nps, j);
+        auto [pc_mem, pcoords]
+            = btensor::op_affine_map(mr.post_maps->proj(nps, j), rp, mr.Ro, mr.So, sp, wcoords, pcur)->projs<2>();
+        auto ptr = k_args->proj(ctx.nargs, cells.post_srcs[j]);
+        auto [rd_mem, rd_val]
+            = w.call<mem::load>(Defs{pc_mem, mem::op_lea_tuple(ptr, *Shape(pcoords).fold(sp))})->projs<2>();
+        pcur          = rd_mem;
+        post_elems[j] = rd_val;
+    }
+    auto [pm, out] = w.app(cps::op_cps2ds_dep(cells.post), w.tuple({pcur, acc, w.tuple(post_elems)}))->projs<2>();
+    auto out_ptr   = k_args->proj(ctx.nargs, ctx.nargs - 1);
+    cell->set(true, w.call<mem::store>(Defs{pm, mem::op_lea_tuple(out_ptr, *Shape(wcoords).fold(mr.So)), out}));
+
+    auto map      = w.app(w.app(w.annex<gpu::simt_row_cells>(), {w.lit_nat(Cols), w.lit_nat(NT)}), cell);
+    auto [g4, s4] = w.app(map, {gm, sm, lane})->projs<2>();
+    row_fn->set(true, w.tuple({g4, s4}));
+
+    auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
+    auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
+    auto rows      = w.app(w.app(w.annex<gpu::simt_rows>(), {w.lit_nat(Rows), w.lit_nat(NT), w.lit_nat(RPG)}), row_fn);
+    auto [fg, fs]  = w.app(rows, {k_global, k_shared, group_nat, item_nat})->projs<2>();
+    kernel->app(true, k_ret, Defs{fg, fs, k_const, k_local});
+    return kernel;
+}
+
 /// The continuation of a launch: copies @p out_dptr to @p host_buf if @p download, frees @p frees and returns.
 Lam* build_teardown(World& w,
                     const Def* rsT,
@@ -2102,7 +2343,110 @@ bool LowerMapReduce::analyze() {
     }
     log().i("{} kernels: {} copy their result to the host, {} buffers stay on the device", kernels_.size(),
             download_.size(), last_.size());
+    fold_rows();
     return false;
+}
+
+void LowerMapReduce::fold_rows() {
+    auto& w = old_world();
+    if (!w.driver().arg_nat("gpu", "rows").value_or(1)) return;
+    auto map_reduce = [](const Def* def) {
+        auto app = def->isa<App>();
+        return app && Axm::isa<btensor::map_reduce_post>(app) ? app : nullptr;
+    };
+
+    for (auto def : kernels_) {
+        auto cells = map_reduce(def);
+        if (!cells) continue;
+        auto mr = btensor::MapRedPost::of_btensor(cells->callee()->as<App>());
+        auto rk = *mr.ranks();
+        if (rk.rr != 0 || rk.ro == 0) continue;
+        auto ext = Vector<nat_t>(rk.ro, [&](size_t d) { return Lit::as<nat_t>(mr.Sr->proj(rk.ro, d)); });
+        if (ext.back() < 32) continue;
+        auto where = position(cells);
+        auto bufs  = DefSet();
+        for (auto in : cells->arg(4, 2)->projs(rk.nis))
+            bufs.emplace(in);
+        for (auto in : cells->arg(4, 3)->projs(rk.nps))
+            bufs.emplace(in);
+
+        // A reduction over the last loop of the same loops, or a map over the rows alone.
+        auto per_row = [&](const App* red) {
+            auto rm = btensor::MapRedPost::of_btensor(red->callee()->as<App>());
+            auto rr = rm.ranks();
+            if (!rr || rr->rr > 1 || rr->ro + 1 != rk.ro || rr->nps != 0) return false;
+            for (nat_t d = 0, n = rr->nloops(); d != n; ++d)
+                if (Lit::isa<nat_t>(rm.Sr->proj(n, d)) != ext[d]) return false;
+            if (rm.To == w.type_nat() || rm.To->isa<Sigma>() || rm.To->isa<Arr>()) return false;
+            auto bytes = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), rm.To));
+            if (!bytes || (*bytes != 1 && *bytes != 2 && *bytes != 4 && *bytes != 8)) return false;
+            auto comb = rebuild_lam_global_mem(rm.comb->as_mut<Lam>(), rm.To, w.sym("combGlobal"));
+            if (rr->rr == 1 && !extract_merge_fn(w, comb, rm.To, rm.init)) return false;
+            auto dst = kernel_dst(red)->isa<Extract>();
+            if (!dst || !unallocated_.contains(dst->tuple()) || download_.contains(red)) return false;
+            auto pos = position(red);
+            if (pos.root != where.root || pos.depth >= where.depth) return false;
+            return std::ranges::none_of(red->arg(4, 2)->projs(rr->nis), [&](const Def* in) {
+                auto uses = fe::lookup(uses_, in);
+                return uses && !uses->writers.empty();
+            });
+        };
+
+        auto group = DefSet();
+        auto todo  = DefVec(cells->arg(4, 2)->projs(rk.nis));
+        while (!todo.empty()) {
+            auto buf = todo.back();
+            todo.pop_back();
+            auto ex  = buf->isa<Extract>();
+            auto red = ex && Lit::isa(ex->index()) == 1 && kernels_.contains(ex->tuple()) ? map_reduce(ex->tuple())
+                                                                                          : nullptr;
+            if (!red || group.contains(red) || !per_row(red)) continue;
+            group.emplace(red);
+            auto nis = Lit::as<nat_t>(btensor::MapRedPost::of_btensor(red->callee()->as<App>()).nis);
+            for (auto in : red->arg(4, 2)->projs(nis))
+                todo.emplace_back(in);
+        }
+
+        // Drop a member that a kernel outside the group reads, or that a member reads elsewhere than at its row, until
+        // none is left to drop; an input from outside the group must be the cells' own, and a map reads none.
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (auto red : DefVec(group.begin(), group.end())) {
+                auto res  = red->as<App>()->proj(2, 1);
+                auto uses = fe::lookup(uses_, res);
+                auto rm   = btensor::MapRedPost::of_btensor(red->as<App>()->callee()->as<App>());
+                bool ok   = uses && !uses->host && !uses->opaque && uses->writers.empty();
+                for (auto reader : ok ? uses->kernels : fe::Vector<const App*>()) {
+                    if (reader != cells && !group.contains(reader)) ok = false;
+                    if (!ok) break;
+                    auto km  = btensor::MapRedPost::of_btensor(reader->callee()->as<App>());
+                    auto kr  = *km.ranks();
+                    auto ins = reader->arg(4, 2)->projs(kr.nis);
+                    for (nat_t i = 0; i != kr.nis && ok; ++i)
+                        if (ins[i] == res) ok = reads_at_row(w, km, i, rm, ext);
+                    for (auto in : reader->arg(4, 3)->projs(kr.nps))
+                        ok &= in != res;
+                }
+                auto nis = Lit::as<nat_t>(rm.nis);
+                bool map = rm.Ro == rm.Rn;
+                for (auto in : red->as<App>()->arg(4, 2)->projs(nis)) {
+                    auto ex    = in->isa<Extract>();
+                    bool inner = ex && Lit::isa(ex->index()) == 1 && group.contains(ex->tuple());
+                    ok &= inner || (!map && bufs.contains(in));
+                }
+                if (!ok) group.erase(red), changed = true;
+            }
+        }
+        if (group.empty()) continue;
+
+        auto reds = fe::Vector<const App*>();
+        for (auto red : group)
+            reds.emplace_back(red->as<App>());
+        std::ranges::sort(reds, [&](const App* a, const App* b) { return position(a).depth < position(b).depth; });
+        for (auto red : reds)
+            folded_.emplace(red);
+        rows_[cells] = std::move(reds);
+    }
 }
 
 bool LowerMapReduce::resident(const Def* buf) const {
@@ -2155,6 +2499,11 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
 }
 
 const Def* LowerMapReduce::rewrite_imm_App(const App* app) {
+    if (folded_.contains(app)) {
+        auto& w = new_world();
+        return w.tuple({rewrite(app->arg(4, 0)), w.bot(rewrite(app->type())->proj(2, 1))});
+    }
+    if (rows_.contains(app)) return lower_rows(app);
     if (Axm::isa<btensor::map_reduce_post>(app) || Axm::isa<btensor::pad>(app) || Axm::isa<btensor::concat>(app)) {
         if (kernels_.contains(app))
             return Axm::isa<btensor::pad>(app)    ? lower_pad(app)
@@ -2746,6 +3095,81 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto after = build_teardown(w, w.tuple({mr.Ro, mr.So, mr.Tp}), free_dptrs, out_dptr, site.download, host_buf, cont);
     fun->set(true, w.app(launch_kernel(w, kernel, kernel_args, grid.n_groups, grid.n_items),
                          Defs{w.tuple({h_mem, out_global, h_const}), after}));
+    return call;
+}
+
+const Def* LowerMapReduce::lower_rows(const App* app) {
+    auto& w    = new_world();
+    auto& reds = rows_[app];
+
+    auto bufs   = DefVec();
+    auto slots  = DefMap<size_t>();
+    auto values = DefMap<size_t>();
+    for (size_t j = 0; j != reds.size(); ++j)
+        values[reds[j]->proj(2, 1)] = j;
+    auto slot = [&](const Def* buf) {
+        auto [i, ins] = slots.emplace(buf, bufs.size());
+        if (ins) bufs.emplace_back(buf);
+        return i->second;
+    };
+    auto stage = [&](const App* op, bool red) {
+        auto mr  = btensor::MapRedPost::of_btensor(rewrite(op->callee())->as<App>());
+        auto rk  = *mr.ranks();
+        auto st  = RowStage{mr, {}, {}, nullptr, nullptr, nullptr};
+        st.comb  = rebuild_lam_global_mem(mr.comb->as_mut<Lam>(), mr.To, w.sym("combGlobal"));
+        st.post  = rebuild_lam_global_mem(mr.post->as_mut<Lam>(), mr.Tp, w.sym("postGlobal"));
+        st.merge = red && rk.ro != rk.nloops() ? extract_merge_fn(w, st.comb, mr.To, mr.init) : nullptr;
+        for (auto in : op->arg(4, 2)->projs(rk.nis))
+            if (auto j = values.find(in); j != values.end())
+                st.srcs.emplace_back(RowSrc{true, j->second});
+            else
+                st.srcs.emplace_back(RowSrc{false, slot(in)});
+        for (auto in : op->arg(4, 3)->projs(rk.nps))
+            st.post_srcs.emplace_back(slot(in));
+        return st;
+    };
+    auto stages = Vector<RowStage>();
+    for (auto red : reds)
+        stages.emplace_back(stage(red, true));
+    auto cells = stage(app, false);
+    auto& mr   = cells.mr;
+
+    auto site                       = enter(app, rewrite(app->arg(4, 0)), bufs, w.arr(mr.So, mr.Tp));
+    auto arg                        = w.tuple({site.mem, rewrite(app->arg(4, 1)), w.tuple(site.dptrs)});
+    auto [fun, call]                = btensor::ds_splice(arg, rewrite(app->type()), "mapReduceRowsGpu");
+    auto [fun_mem, host_buf, ptrs]  = fun->var(2, 0)->projs<3>();
+    auto dptrs                      = ptrs->projs(bufs.size() + 1);
+    auto [h_mem, h_global, h_const] = w.app(w.annex<gpu::auto_init>(), fun_mem)->projs<3>();
+    DefVec free_dptrs;
+    for (size_t i = 0, e = dptrs.size(); i != e; ++i)
+        if (site.owns[i]) free_dptrs.emplace_back(dptrs[i]);
+
+    auto ro       = Lit::as<nat_t>(mr.Ro);
+    auto row_dims = Vector<nat_t>(ro - 1, [&](size_t d) { return Lit::as<nat_t>(mr.Sr->proj(ro, d)); });
+    auto Cols     = Lit::as<nat_t>(mr.Sr->proj(ro, ro - 1));
+    nat_t Rows    = 1;
+    for (auto d : row_dims)
+        Rows *= d;
+    // A warp per row unless a few rows are too long for one, then a work-group per row.
+    bool warp = Cols <= 1024 || Rows >= w.driver().arg_nat("gpu", "reduce-cells").value_or(8192);
+    nat_t NT  = 32;
+    while (!warp && NT * 2 <= 256 && NT * 2 <= Cols)
+        NT *= 2;
+    nat_t RPG = warp ? w.driver().arg_nat("gpu", "row-warps").value_or(4) : 1;
+    auto grid = Grid{(Rows + RPG - 1) / RPG, NT * RPG, Rows};
+    auto maps = std::ranges::count_if(stages, [](const RowStage& st) { return !st.merge; });
+    log().i("compute the {} rows of {} cells of {} with {} row reductions and {} row maps on GPU with gpu.simt_rows "
+            "(NT={}, RPG={})",
+            Rows, Cols, mr.Sr, reds.size() - maps, maps, NT, RPG);
+
+    auto arg_tys = DefVec(dptrs.size(), [&](size_t i) { return dptrs[i]->type(); });
+    auto kernel  = build_row_kernel(w, stages, cells, row_dims, Cols, NT, RPG, arg_tys, grid);
+    if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
+
+    auto after = build_teardown(w, w.tuple({mr.Ro, mr.So, mr.Tp}), free_dptrs, dptrs.back(), site.download, host_buf,
+                                fun->var(2, 1));
+    fun->set(true, w.app(launch_kernel(w, kernel, dptrs, grid.n_groups, grid.n_items),
+                         Defs{w.tuple({h_mem, h_global, h_const}), after}));
     return call;
 }
 

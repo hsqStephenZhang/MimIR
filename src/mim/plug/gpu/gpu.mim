@@ -685,6 +685,88 @@ anx lam simt_reduce_kernel {To: *} (OutN RedK NT: Nat)
         write_out (m1, group_id, total));
     (m1, m3);
 
+/// `simt_k_loop`, unrolled up to 32 steps so that the loads of a row are all in flight.
+lam simt_row_steps {Acc: *} (n: Nat)
+    (m1: GlobalM, m3: SharedM, acc0: Acc)
+    (step: [Nat, GlobalM, SharedM, Acc] → [GlobalM, SharedM, Acc])
+    : [GlobalM, SharedM, Acc] =
+    let S = [GlobalM, SharedM, Acc];
+    let unrolled = λ (s: S): S = simt_unroll @S n s (λ (i: Idx n, (m1: GlobalM, m3: SharedM, acc: Acc)): S =
+        step (core.idx2nat i, m1, m3, acc));
+    let looped = λ (s: S): S = simt_k_loop @Acc n s step;
+    (looped, unrolled)#(n <= 32) (m1, m3, acc0);
+
+/// Runs `row (m1, m3, row, lane)` for `RPG` rows of `Rows` per work-group, `NT` work-items per row.
+/// Several rows per work-group take a warp each.
+anx lam simt_rows (Rows NT RPG: Nat)
+    (row: [GlobalM, SharedM, Nat, Nat] → [GlobalM, SharedM])
+    (m1: GlobalM, m3: SharedM, group_id item_id: Nat)
+    : [GlobalM, SharedM] =
+    let NT = refly.check (core.select (RPG == 1, core.nat.rem (NT, 32) == 0, NT == 32), NT,
+        "gpu.simt_rows: NT must be a multiple of 32, and 32 for several rows per work-group");
+    let r    = core.nat.add (core.nat.mul (group_id, RPG), core.nat.div (item_id, NT));
+    let lane = core.nat.rem (item_id, NT);
+    let all  = core.nat.rem (Rows, RPG) == 0;
+    simt_when @[GlobalM, SharedM] (core.select (all, tt, core.ncmp.l (r, Rows)), (m1, m3),
+        λ (m1: GlobalM, m3: SharedM): [GlobalM, SharedM] = row (m1, m3, r, lane));
+
+/// Reduces the `RedK` elements of a row across its `NT` work-items with `step (m1, k, s, acc)` for element `k` in step
+/// `s`, every work-item getting the result.
+anx lam simt_row_reduce {Acc: *} (RedK NT: Nat)
+    (init: Acc, merge: Fn [GlobalM, Acc, Acc] → [GlobalM, Acc])
+    (step: [GlobalM, Nat, Nat, Acc] → [GlobalM, Acc])
+    (m1: GlobalM, m3: SharedM, lane: Nat)
+    : [GlobalM, SharedM, Acc] =
+    let full = core.nat.div (RedK, NT);
+    let tail = core.nat.rem (RedK, NT);
+    let (m1, m3, acc) = simt_row_steps @Acc full (m1, m3, init)
+        (λ (s: Nat, m1: GlobalM, m3: SharedM, acc: Acc): [GlobalM, SharedM, Acc] =
+            let (m1, acc) = step (m1, core.nat.add (lane, core.nat.mul (s, NT)), s, acc);
+            (m1, m3, acc));
+    let do_tail = λ (acc: Acc): [GlobalM, Acc] =
+        simt_when @[GlobalM, Acc] (core.ncmp.l (lane, tail), (m1, acc), λ (m1: GlobalM, acc: Acc): [GlobalM, Acc] =
+            step (m1, core.nat.add (lane, core.nat.mul (full, NT)), full, acc));
+    let (m1, acc) = (λ (acc: Acc): [GlobalM, Acc] = (m1, acc), do_tail)#(core.ncmp.ne (tail, 0)) acc;
+    let warp = λ (acc: Acc): [GlobalM, SharedM, Acc] =
+        let (m1, v) = simt_warp_reduce @Acc 32 merge (m1, acc);
+        (m1, m3, v);
+    let group = λ (acc: Acc): [GlobalM, SharedM, Acc] =
+        let (m1, m3, v) = simt_group_reduce @Acc NT (init, merge) (m1, m3, lane, acc);
+        fun body (m1: GlobalM, m3: SharedM)@tt: [GlobalM, SharedM, Acc] =
+            ret (m3, slot) = mem.slot («2; Acc», addr_space_shared) $ m3;
+            // A literal index would let `mem.seo` promote the slot to a register of each work-item.
+            let p  = mem.lea (slot, core.conv.u 2 (core.bitcast I64 (core.nat.div (lane, NT))));
+            let m3 = simt_when @SharedM (core.ncmp.e (lane, 0), m3, λ (m3: SharedM): SharedM = mem.store (m3, p, v));
+            let (m1, m3) = sync_work_items (m1, m3);
+            let (m3, v)  = mem.load (m3, p);
+            return (m1, m3, v);
+        cps.cps2ds body (m1, m3);
+    (warp, group)#(32 < NT) acc;
+
+/// Visits the `Cols` cells of a row across its `NT` work-items with `cell (m1, k, s)` for cell `k` in step `s`.
+anx lam simt_row_cells (Cols NT: Nat)
+    (cell: [GlobalM, Nat, Nat] → GlobalM)
+    (m1: GlobalM, m3: SharedM, lane: Nat)
+    : [GlobalM, SharedM] =
+    let full = core.nat.div (Cols, NT);
+    let tail = core.nat.rem (Cols, NT);
+    let (m1, m3, _) = simt_row_steps @[] full (m1, m3, ())
+        (λ (s: Nat, m1: GlobalM, m3: SharedM, _: []): [GlobalM, SharedM, []] =
+            (cell (m1, core.nat.add (lane, core.nat.mul (s, NT)), s), m3, ()));
+    let do_tail = λ (m1: GlobalM): GlobalM =
+        simt_when @GlobalM (core.ncmp.l (lane, tail), m1, λ (m1: GlobalM): GlobalM =
+            cell (m1, core.nat.add (lane, core.nat.mul (full, NT)), full));
+    ((λ (m1: GlobalM): GlobalM = m1, do_tail)#(core.ncmp.ne (tail, 0)) m1, m3);
+
+/// The `n` elements `load (m1, k)` of a row that a work-item reads, `NT` apart from `lane`.
+anx lam simt_row_load {T: *} (n NT: Nat)
+    (load: [GlobalM, Nat] → [GlobalM, T])
+    (m1: GlobalM, lane: Nat)
+    : [GlobalM, «n; T»] =
+    simt_unroll @[GlobalM, «n; T»] n (m1, ‹n; ⊥:T›) (λ (s: Idx n, (m1: GlobalM, buf: «n; T»)): [GlobalM, «n; T»] =
+        let (m1, v) = load (m1, core.nat.add (lane, core.nat.mul (core.idx2nat s, NT)));
+        (m1, buf#s ← v));
+
 /// ## Vectorized (`v4`) + Double-Buffered SIMT Contraction Combinators
 ///
 /// Extends the SIMT PE library with 128-bit vector loads/stores (`vload4`/`vstore4`), transposed

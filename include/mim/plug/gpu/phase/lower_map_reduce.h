@@ -48,12 +48,14 @@ private:
     const Def* rewrite_imm_App(const App*) final;
 
     const Def* lower_map_reduce_post(const App*);
+    const Def* lower_rows(const App*);
     const Def* lower_pad(const App*);
     const Def* lower_concat(const App*);
 
     /// Why the old @p app stays on the host; empty if it becomes a kernel.
     static std::string_view keeps_on_host(const App* app);
     void escape(const Def*);
+    void fold_rows();
     Pos position(const App*);
     /// Puts the operands @p bufs of the old @p app and an output of type @p out_ty on the device.
     Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty);
@@ -67,6 +69,9 @@ private:
     DefSet download_;
     DefSet unallocated_; ///< `buffer.alloc`s whose buffer the host never touches.
     DefMap<const Def*> mirrors_;
+    /// Elementwise kernel ↦ the row reductions and maps, in order, that it computes itself.
+    DefMap<fe::Vector<const App*>> rows_;
+    DefSet folded_;                    ///< The members of `rows_`, which launch nothing.
     fe::Vector<std::string> resident_; ///< Name prefixes of the parameters that `-X gpu:resident` keeps on the device.
     bool resident(const Def* buf) const;
 };
