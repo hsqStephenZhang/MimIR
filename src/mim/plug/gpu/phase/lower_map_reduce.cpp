@@ -407,7 +407,7 @@ const Def* k_part(World& w, const Def* e, const DefVec& vars, nat_t k, const Def
 struct TcPlan {
     nat_t B, M, N, K;
     nat_t BM, BN, BK, WY, WX, Stages, Split;
-    bool is_bf16, is_tf32, b_k_major, b_gather;
+    bool is_bf16, is_tf32, b_k_major, b_gather, b_split;
     Vector<nat_t> batch_dims;
 
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
@@ -586,17 +586,19 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     // `cp.async` copies 32-bit elements one at a time, as from a convolution's input along its window.
     bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(0);
     if (!b_n_contig && !b_k_contig && !b_gather) return reject("b_not_contig8");
+    bool b_split = false;
     if (b_gather) {
         auto r = Lit::isa<nat_t>(mr.Ris->proj(2, 1));
         if (!r) return reject("gather_rank");
         auto coords = w.app(maps[1], probe->var());
         nat_t total = 1;
-        for (nat_t d = 0; d != *r; ++d) {
-            auto s = Lit::isa<nat_t>(mr.Sis->proj(2, 1)->proj(*r, d));
-            if (!s || !k_deps(coords->proj(*r, d), vars, ro)) return reject("gather_not_separable");
-            total *= *s;
+        b_split     = true;
+        for (nat_t d = 0; d != *r && b_split; ++d) {
+            auto s  = Lit::isa<nat_t>(mr.Sis->proj(2, 1)->proj(*r, d));
+            b_split = s && k_deps(coords->proj(*r, d), vars, ro);
+            if (s) total *= *s;
         }
-        if (total >= nat_t(1) << 31) return reject("gather_size");
+        b_split = b_split && total < nat_t(1) << 31;
     }
 
     nat_t bm = w.driver().arg_nat("gpu", "bm").value_or(0);
@@ -674,14 +676,23 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     if (split == 0 || !post_id || K % (bk * split) != 0) split = 1;
 
     // A gathered B lands K-major, so that `ldmatrix` reads it.
-    return TcPlan{B,        M,
-                  N,        K,
-                  bm,       bn,
-                  bk,       wy,
-                  wx,       st,
-                  split,    is_bf16,
-                  is_tf32,  b_k_contig || b_gather,
-                  b_gather, std::move(batch_dims)};
+    return TcPlan{B,
+                  M,
+                  N,
+                  K,
+                  bm,
+                  bn,
+                  bk,
+                  wy,
+                  wx,
+                  st,
+                  split,
+                  is_bf16,
+                  is_tf32,
+                  b_k_contig || b_gather,
+                  b_gather,
+                  b_split,
+                  std::move(batch_dims)};
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -770,19 +781,13 @@ Lam* build_tc_kernel(World& w,
     auto ptr_a = make_ptr(0, true, "ptrA");
     auto ptr_b = make_ptr(1, false, "ptrB");
 
-    // A gathered B offset splits into a part of (batch, n) per thread and a part of k per element.
+    // A thread gathers B along one column n: `off_bn` is what it computes once of it, `ptr_g` the pointer at k.
+    // When the input's offset splits into a part of (batch, n) and one of k, the first is hoisted.
     auto off_bn = w.mut_lam(Defs{global_ty, nat_ty, nat_ty}, w.sigma({global_ty, nat_ty}))->set("offBn");
-    auto off_bk = w.mut_lam(Defs{global_ty, nat_ty}, w.sigma({global_ty, nat_ty}))->set("offBk");
-    auto ptr_g  = w.mut_lam(Defs{global_ty, nat_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrBg");
-    if (plan.b_gather) {
+    auto ptr_g  = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrBg");
+    if (plan.b_split) {
         auto r     = Lit::as<nat_t>(ins.rs[1]);
         auto shape = Vector<nat_t>(r, [&](size_t d) { return Lit::as<nat_t>(ins.ss[1]->proj(r, d)); });
-        auto flat  = [&](const DefVec& cs) {
-            const Def* f = w.lit_nat_0();
-            for (nat_t d = 0; d != r; ++d)
-                f = w.call(core::nat::add, Defs{w.call(core::nat::mul, Defs{f, w.lit_nat(shape[d])}), cs[d]});
-            return f;
-        };
 
         auto [nm, nbatch, nn]  = off_bn->vars<3>();
         auto [bm_mem, bcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, nbatch), plan.batch_dims, nm);
@@ -792,37 +797,36 @@ Lam* build_tc_kernel(World& w,
         iters_v.push_back(w.lit_idx(plan.K, 0));
         auto [mc_mem, coords]
             = btensor::op_affine_map(ins.maps[1], ins.rs[1], n, Sr, ins.ss[1], w.tuple(iters_v), bm_mem)->projs<2>();
-        off_bn->set(
-            true,
-            w.tuple({mc_mem, flat(DefVec(r, [&](size_t d) { return w.call<core::idx2nat>(coords->proj(r, d)); }))}));
+        const Def* on = w.lit_nat_0();
+        for (nat_t d = 0; d != r; ++d)
+            on = w.call(core::nat::add, Defs{w.call(core::nat::mul, Defs{on, w.lit_nat(shape[d])}),
+                                             w.call<core::idx2nat>(coords->proj(r, d))});
+        off_bn->set(true, w.tuple({mc_mem, on}));
 
         auto domain = w.arr(n, w.annex<affine::Index>());
         auto probe  = w.mut_lam(domain, domain);
         auto vars   = probe->var()->projs(nloops_nat);
         probe->set(true, probe->var());
-        auto sym       = w.app(ins.maps[1], probe->var());
-        auto [km, kv]  = off_bk->vars<2>();
-        const Def* mem = km;
-        auto i32       = w.type_i32();
-        auto k32       = to_idx(w.lit_nat(nat_t(1) << 32), kv);
-        const Def* off = w.lit(i32, 0);
+        auto sym             = w.app(ins.maps[1], probe->var());
+        auto [pm, _, pc, pk] = ptr_g->vars<4>();
+        const Def* mem       = pm;
+        auto i32             = w.type_i32();
+        auto k32             = to_idx(w.lit_nat(nat_t(1) << 32), pk);
+        const Def* off       = w.lit(i32, 0);
         for (nat_t d = 0; d != r; ++d) {
             auto part = k_part(w, sym->proj(r, d), vars, nloops_nat - 1, k32, mem);
             off       = w.call(core::wrap::add, core::Mode::none,
                                Defs{w.call(core::wrap::mul, core::Mode::none, Defs{off, w.lit(i32, shape[d])}), part});
         }
-        off_bk->set(true, w.tuple({mem, w.call<core::idx2nat>(off)}));
+        off = w.call(core::wrap::add, core::Mode::none, Defs{off, to_idx(w.lit_nat(nat_t(1) << 32), pc)});
 
         // An `Idx 2^32` offset truncates, whereas one of the input's own size would wrap with a remainder.
-        auto span      = w.lit_nat(nat_t(1) << 32);
-        auto [pm, po]  = ptr_g->vars<2>();
-        auto flat_ty   = w.call<mem::Ptr>(Defs{w.arr(span, Ta), global_as});
+        auto flat_ty   = w.call<mem::Ptr>(Defs{w.arr(w.lit_nat(nat_t(1) << 32), Ta), global_as});
         auto flat_dptr = w.call<core::bitcast>(flat_ty, k_dptrs[1]);
-        ptr_g->set(true, w.tuple({pm, mem::op_lea(flat_dptr, to_idx(span, po))}));
+        ptr_g->set(true, w.tuple({mem, mem::op_lea(flat_dptr, off)}));
     } else {
-        off_bn->set(true, w.tuple({off_bn->var(3, 0), w.lit_nat_0()}));
-        off_bk->set(true, off_bk->var());
-        ptr_g->set(true, w.app(ptr_b, Defs{ptr_g->var(2, 0), w.lit_nat_0(), w.lit_nat_0(), w.lit_nat_0()}));
+        off_bn->set(true, w.tuple({off_bn->var(3, 0), off_bn->var(3, 2)}));
+        ptr_g->set(true, w.app(ptr_b, ptr_g->var()));
     }
 
     bool post_is_id = false;
@@ -903,7 +907,7 @@ Lam* build_tc_kernel(World& w,
     tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
     tc = w.app(tc, mma_op);
     tc = w.app(tc, {ptr_a, ptr_b, write_c2});
-    tc = w.app(tc, {off_bn, off_bk, ptr_g});
+    tc = w.app(tc, {off_bn, ptr_g});
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -2819,7 +2823,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                 "b_k_major={}){}{}",
                 tc_plan->dtype(), Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN,
                 tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0,
-                tc_plan->b_gather ? ", gathering B" : "",
+                !tc_plan->b_gather ? ""
+                : tc_plan->b_split ? ", gathering B"
+                                   : ", gathering B by element",
                 tc_plan->Split > 1 ? std::format(", split={}", tc_plan->Split) : std::string());
         if (tc_plan->Split > 1)
             out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});

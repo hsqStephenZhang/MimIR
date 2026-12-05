@@ -2105,13 +2105,12 @@ anx lam cu_copy_tile_cp_async {T: *} (Rows Cols NT: Nat) (r_div c_div: Bool)
                     (m1, cp_async_zero_16 @«E; T» (m3, sptr))));
 
 /// Cooperative 4-byte `cp.async.ca.4` gather of a `Rows × Cols` tile of 32-bit `T` into the transposed layout of `cu_copy_tile_cp_async`.
-/// Work item `tid` keeps column `tid % Cols`, whose offset `off_c` it computed once, and adds `off_r` of each of its rows; out-of-bounds elements are zero.
+/// Work item `tid` keeps column `tid % Cols`, of which it computed `off_c` once, and asks `ptr_g` for each of its rows; out-of-bounds elements are zero.
 /// `Cols` divides `NT`, and `NT / Cols` divides `Rows`.
 anx lam cu_gather_tile_cp_async {T: *} (Rows Cols NT: Nat) (r_div: Bool)
     (m1: GlobalM, m3: SharedM, smem: SharedPtr «Cols; «core.nat.div (Rows, core.nat.div (16, core.trait.size T)); «core.nat.div (16, core.trait.size T); T»»», tid: Nat,
      base_r lim_r: Nat, ok_c: Bool, off_c: Nat,
-     off_r: [GlobalM, Nat] → [GlobalM, Nat],
-     ptr_g: [GlobalM, Nat] → [GlobalM, GlobalPtr T])
+     ptr_g: [GlobalM, Nat, Nat] → [GlobalM, GlobalPtr T])
     : [GlobalM, SharedM] =
     let E     = core.nat.div (16, core.trait.size T);
     let Rows8 = core.nat.div (Rows, E);
@@ -2127,8 +2126,7 @@ anx lam cu_gather_tile_cp_async {T: *} (Rows Cols NT: Nat) (r_div: Bool)
             let sptr = mem.lea (cu_smem_chunk_ptr @T (Cols, Rows8) (smem, c, core.nat.div (r, E)), core.idx 0 E (core.nat.rem (r, E)));
             simt_if_else @[GlobalM, SharedM] (ok, (m1, m3),
                 λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
-                    let (m1, o)    = off_r (m1, gr);
-                    let (m1, gptr) = ptr_g (m1, core.nat.add (off_c, o));
+                    let (m1, gptr) = ptr_g (m1, off_c, gr);
                     cp_async_ca_4 @(T, T) (m1, m3, sptr, gptr),
                 λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
                     (m1, cp_async_zero_4 @T (m3, sptr))));
@@ -2260,8 +2258,7 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
      ptr_b:    [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T],
      write_c2: [GlobalM, Nat, Nat, Nat, «2; math.F32»] → GlobalM)
     (off_bn: [GlobalM, Nat, Nat] → [GlobalM, Nat],
-     off_bk: [GlobalM, Nat] → [GlobalM, Nat],
-     ptr_bg: [GlobalM, Nat] → [GlobalM, GlobalPtr T])
+     ptr_bg: [GlobalM, Nat, Nat, Nat] → [GlobalM, GlobalPtr T])
     (m1: GlobalM, m3: SharedM, group_id item_id: Nat)
     : [GlobalM, SharedM] =
     let WY     = refly.check (core.bit2.and 2 (0 < WY, core.nat.rem (BM, core.nat.mul (WY, 16)) == 0), WY,
@@ -2319,6 +2316,7 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
     let pa      = λ (m1: GlobalM, r c: Nat): [GlobalM, GlobalPtr T] = ptr_a (m1, batch, r, c);
     let pb      = λ (m1: GlobalM, r c: Nat): [GlobalM, GlobalPtr T] = ptr_b (m1, batch, r, c);
     let wc2     = λ (m1: GlobalM, r c: Nat, v: «2; math.F32»): GlobalM = write_c2 (m1, batch, r, c, v);
+    let pbg     = λ (m1: GlobalM, c r: Nat): [GlobalM, GlobalPtr T] = ptr_bg (m1, batch, c, r);
     let g_c     = core.nat.add (block_n, core.nat.rem (item_id, BN));
     let ok_gc   = core.select (n_div, tt, core.ncmp.l (g_c, N));
     let (m1, off_gc) = off_bn (m1, batch, core.select (ok_gc, g_c, 0));
@@ -2341,7 +2339,7 @@ anx lam tc_tiled_kernel_m16n8k16 {T: *}
                             let copy_b   = (λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
                                                cu_copy_tile_cp_async @T (Brows, Bcols, NT) (b_r_div, b_c_div) (m1, m3, sb, item_id, b_br, b_lr, b_bc, b_lc, pb),
                                            λ ((m1: GlobalM, m3: SharedM)): [GlobalM, SharedM] =
-                                               cu_gather_tile_cp_async @T (Bcols, Brows, NT) k_div (m1, m3, sb, item_id, kb, K, ok_gc, off_gc, off_bk, ptr_bg))#b_gather;
+                                               cu_gather_tile_cp_async @T (Bcols, Brows, NT) k_div (m1, m3, sb, item_id, kb, K, ok_gc, off_gc, pbg))#b_gather;
                             copy_b (m1, m3);
                         return (copy (m1, m3));
                     fun step ((m1: GlobalM, m3: SharedM), acc: Acc, _: Nat, (sa: SaPtr, sb: SbPtr))@tt: [KMem, Acc] =

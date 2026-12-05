@@ -5,11 +5,12 @@
 // RUN: %if system-linux && cuda %{ %t %}
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s --check-prefix=NOGATHER
 
-// CHECK-DAG: tile the tf32 contraction over (2, 32, 210, 72) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B
+// CHECK-DAG: tile the tf32 contraction over (2, 32, 210, 72) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B{{$}}
 // CHECK-DAG: tile the tf32 contraction over (1, 24, 81, 144) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B, split=2
-// CHECK-DAG: tile the tf32 contraction over (2, 48, 90, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B
+// CHECK-DAG: tile the tf32 contraction over (2, 48, 90, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B{{$}}
 // A window of 27 elements is no whole number of 16-byte chunks.
 // CHECK-DAG: tile the contraction over (1, 16, 400, 27) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the tf32 contraction over (64, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B by element
 // NOGATHER-NOT: gathering B
 
 // DEV-DAG: call void @llvm.nvvm.cp.async.ca.shared.global.4
@@ -35,3 +36,14 @@ extern fun conv_1x1 (x: tensor.Tensor 4 (2, 32, 9, 10) F32, w: tensor.Tensor 4 (
 
 extern fun conv_rgb (x: tensor.Tensor 4 (1, 3, 20, 20) F32, w: tensor.Tensor 4 (16, 3, 3, 3) F32): tensor.Tensor 4 (1, 16, 20, 20) F32 =
     return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
+
+fun mac (acc: F32, (a b: F32))@tt: F32 =
+    return (math.arith.add 0 (acc, math.arith.mul 0 (a, b)));
+
+// B's offset `(n·40 + k) mod 2880` splits only given the ranges of n and k, so each element is addressed as a whole.
+let d      = tensor.affd @(3, 2);
+let map_bf = tensor.aff_map @(3, 1, 2) ((40, 2880), tensor.affr (tensor.affa (tensor.affm (d 1, 0), d 2), 1));
+
+extern fun gemm_flat (a: tensor.Tensor 2 (64, 40) F32, b: tensor.Tensor 1 2880 F32): tensor.Tensor 2 (64, 72) F32 =
+    return (tensor.map_reduce ((64, 72), (64, 72, 40)) @((F32, F32), (2, 1), ((64, 40), 2880)) (mac, 0:F32)
+            (tensor.proj_map @(3, 2) (0, 1)) (tensor.proj_map @(3, 2) (0, 2), map_bf) (a, b));

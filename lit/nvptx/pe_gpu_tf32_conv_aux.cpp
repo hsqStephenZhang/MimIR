@@ -11,6 +11,7 @@ float* conv_pad(float*, float*);
 float* conv_s2(float*, float*);
 float* conv_1x1(float*, float*);
 float* conv_rgb(float*, float*);
+float* gemm_flat(float*, float*);
 }
 
 // `cvt.rna.tf32.f32`: round to 10 mantissa bits, ties away from zero.
@@ -75,5 +76,20 @@ int main() {
     bad += check("s2", conv_s2, 1, 16, 17, 18, 24, 3, 3, 2, 1, true);
     bad += check("1x1", conv_1x1, 2, 32, 9, 10, 48, 1, 1, 1, 0, true);
     bad += check("rgb", conv_rgb, 1, 3, 20, 20, 16, 3, 3, 1, 1, false);
+    {
+        auto a = fill(64 * 40, 7, 11), b = fill(72 * 40, 5, 13);
+        float* got     = gemm_flat(a.data(), b.data());
+        double max_err = 0;
+        for (int m = 0; m != 64; ++m)
+            for (int n = 0; n != 72; ++n) {
+                double want = 0;
+                for (int k = 0; k != 40; ++k)
+                    want += to_tf32(a[m * 40 + k]) * to_tf32(b[n * 40 + k]);
+                max_err = std::fmax(max_err, std::fabs(got[m * 72 + n] - want));
+            }
+        std::free(got);
+        std::printf("%s flat max_err=%.2e\n", max_err > 1e-4 ? "FAIL" : "PASS", max_err);
+        bad += max_err > 1e-4;
+    }
     return bad;
 }
