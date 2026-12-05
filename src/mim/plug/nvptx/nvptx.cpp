@@ -1,5 +1,7 @@
 #include "mim/plug/nvptx/phase/nvptx.h"
 
+#include <fstream>
+
 #include <fe/sys.h>
 
 #include <mim/driver.h>
@@ -34,7 +36,8 @@ constexpr auto Default_Compute_Cap = "75";
 /// What `opt` runs on a module that links libdevice, whose functions it has to inline.
 constexpr auto Opt_Libdevice = R"(-passes="default<O2>,nvvm-reflect")";
 /// What `opt` runs on any other module.
-/// Measured on H200: `default<O2>` slows the contraction kernels of a convolution by a sixth, these passes speed every kernel up.
+/// Measured on H200: `default<O2>` slows the contraction kernels of a convolution by a sixth, these passes speed every
+/// kernel up.
 constexpr auto Opt_Kernels
     = R"(-passes="function(sroa,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-unroll,jump-threading,correlated-propagation,dse,adce,simplifycfg,instcombine<no-verify-fixpoint>),nvvm-reflect")";
 
@@ -122,13 +125,54 @@ void link_libdevice(const NvptxCompileArgs& c) {
                                      c.dev_bc_raw_name));
 }
 
+/// The kernels that compute one output cell per work-item, which `Opt_Libdevice` compiles faster than `Opt_Kernels`.
+constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel)_";
+
+struct KernelKinds {
+    bool cells = false, others = false, helpers = false;
+};
+
+/// Which kinds of functions the device module @p ll defines.
+KernelKinds kernel_kinds(const std::string& ll) {
+    std::ifstream in(ll);
+    std::string line;
+    KernelKinds k;
+    while (std::getline(in, line)) {
+        if (!line.starts_with("define ")) continue;
+        auto at = line.find('@');
+        if (!line.starts_with("define ptx_kernel ") || at == std::string::npos)
+            k.helpers = true;
+        else if (auto name = std::string_view(line).substr(at + 1);
+                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_"))
+            k.cells = true;
+        else
+            k.others = true;
+    }
+    return k;
+}
+
 void optimize_bytecode(const NvptxCompileArgs& c, bool uses_libdevice) {
     auto opt_input = uses_libdevice ? c.dev_bc_raw_name : c.dev_ll_name;
     auto opt       = fe::sys::require_cmd("opt");
-    fe::sys::require_run(
-        std::format("{} -mtriple=nvptx64-nvidia-cuda {} {} -o {}", opt,
-                    !c.opt_args.empty() ? c.opt_args : uses_libdevice ? Opt_Libdevice : Opt_Kernels, opt_input,
-                    c.dev_bc_opt_name));
+    auto run_opt   = [&](std::string_view args, const std::string& in, const std::string& out) {
+        fe::sys::require_run(std::format("{} -mtriple=nvptx64-nvidia-cuda {} {} -o {}", opt, args, in, out));
+    };
+    if (!c.opt_args.empty()) return run_opt(c.opt_args, opt_input, c.dev_bc_opt_name);
+    if (uses_libdevice) return run_opt(Opt_Libdevice, opt_input, c.dev_bc_opt_name);
+
+    // Measured on H200: `Opt_Kernels` makes a kernel of one cell per work-item a third slower than `Opt_Libdevice`.
+    auto k = kernel_kinds(opt_input);
+    if (!k.cells || k.helpers) return run_opt(Opt_Kernels, opt_input, c.dev_bc_opt_name);
+    if (!k.others) return run_opt(Opt_Libdevice, opt_input, c.dev_bc_opt_name);
+
+    auto extract = fe::sys::require_cmd("llvm-extract");
+    auto link    = fe::sys::require_cmd("llvm-link");
+    auto cells = c.dev_bc_opt_name + ".cells.bc", rest = c.dev_bc_opt_name + ".rest.bc";
+    fe::sys::require_run(std::format("{} --rfunc='{}' {} -o {}", extract, Cell_Kernels, opt_input, cells));
+    fe::sys::require_run(std::format("{} --delete --rfunc='{}' {} -o {}", extract, Cell_Kernels, opt_input, rest));
+    run_opt(Opt_Libdevice, cells, cells);
+    run_opt(Opt_Kernels, rest, rest);
+    fe::sys::require_run(std::format("{} {} {} -o {}", link, cells, rest, c.dev_bc_opt_name));
 }
 
 void compile2ptx(const NvptxCompileArgs& c, bool use_opt_bc) {
