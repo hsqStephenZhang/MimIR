@@ -3,6 +3,8 @@
 #include <cmath>
 
 #include <algorithm>
+#include <map>
+#include <numeric>
 
 #include <fe/log.h>
 #include <fe/vector.h>
@@ -269,78 +271,218 @@ Lam* build_kernel(World& w,
     return kernel;
 }
 
-/// The value of the `affine.Index` @p i, if it is closed.
-std::optional<s64> eval_index(const Def* i) {
-    if (auto l = Axm::isa<affine::lit>(i)) return Lit::isa<s64>(l->arg());
-    if (auto o = Axm::isa<affine::op>(i)) {
-        if (o.id() == affine::op::neg) {
-            if (auto a = eval_index(o->arg())) return -*a;
+/// `affine.Index` terms over loops `i ∈ [0, ext#i)` as `c + Σ k · atom`, where an atom is a loop or `⌊num / div⌋`.
+/// Every rewrite holds at each point of the loops, so a property of a sum holds for the whole loop nest.
+class AffLin {
+public:
+    struct Sum {
+        s64 c = 0;
+        std::map<size_t, s64> terms;
+
+        void add(size_t a, s64 k) {
+            if (k != 0 && (terms[a] += k) == 0) terms.erase(a);
+        }
+        s64 coef(size_t a) const {
+            auto it = terms.find(a);
+            return it == terms.end() ? 0 : it->second;
+        }
+    };
+    struct Atom {
+        Sum num;
+        s64 div; ///< 0 for a loop.
+        s64 lo, hi;
+    };
+
+    AffLin(const DefVec& vars, const Vector<nat_t>& exts)
+        : vars_(vars) {
+        for (auto e : exts)
+            atoms_.emplace_back(Atom{{}, 0, 0, s64(e) - 1});
+    }
+
+    const Atom& atom(size_t a) const { return atoms_[a]; }
+
+    /// The sum of @p e and the bounds of its value, which the operations' semantics may narrow below the sum's range.
+    struct Val {
+        Sum s;
+        s64 lo, hi;
+    };
+
+    std::optional<Val> val(const Def* e) {
+        auto v = term(e);
+        if (!v) return {};
+        auto [lo, hi] = range(v->s);
+        v->lo         = std::max(v->lo, lo);
+        v->hi         = std::min(v->hi, hi);
+        return v;
+    }
+
+    std::pair<s64, s64> range(const Sum& s) const {
+        s64 lo = s.c, hi = s.c;
+        for (auto [a, k] : s.terms) {
+            lo += k * (k > 0 ? atoms_[a].lo : atoms_[a].hi);
+            hi += k * (k > 0 ? atoms_[a].hi : atoms_[a].lo);
+        }
+        return {lo, hi};
+    }
+
+    /// Whether atom @p a is or reads loop @p v.
+    bool mentions(size_t a, size_t v) const {
+        if (a == v) return true;
+        return atoms_[a].div != 0
+            && std::ranges::any_of(atoms_[a].num.terms, [&](auto t) { return mentions(t.first, v); });
+    }
+
+    /// The row-major offset of @p coords in @p shape, if every coordinate stays in it.
+    std::optional<Sum> flat(const Def* coords, nat_t r, const Def* shape) {
+        Sum off;
+        for (nat_t d = 0; d != r; ++d) {
+            auto v = val(coords->proj(r, d));
+            auto s = Lit::isa<s64>(shape->proj(r, d));
+            if (!v || !s || v->lo < 0 || v->hi >= *s) return {};
+            off = plus(scale(off, *s), v->s);
+        }
+        return off;
+    }
+
+private:
+    std::optional<Val> term(const Def* e) {
+        for (size_t i = 0; i != vars_.size(); ++i)
+            if (e == vars_[i]) return Val{Sum{0, {{i, 1}}}, 0, atoms_[i].hi};
+        if (auto l = Axm::isa<affine::lit>(e)) {
+            if (auto v = Lit::isa<s64>(l->arg())) return Val{Sum{*v, {}}, *v, *v};
             return {};
         }
-        auto [x, y] = o->args<2>();
-        auto a = eval_index(x), b = eval_index(y);
-        if (!a || !b) return {};
-        if (o.id() == affine::op::add) return *a + *b;
-        if (o.id() == affine::op::sub) return *a - *b;
+        if (auto o = Axm::isa<affine::op>(e)) {
+            if (o.id() == affine::op::neg) {
+                if (auto a = val(o->arg())) return Val{scale(a->s, -1), -a->hi, -a->lo};
+                return {};
+            }
+            auto [x, y] = o->args<2>();
+            auto a = val(x), b = val(y);
+            if (!a || !b) return {};
+            if (o.id() == affine::op::sub) return Val{plus(a->s, scale(b->s, -1)), a->lo - b->hi, a->hi - b->lo};
+            return Val{plus(a->s, b->s), a->lo + b->lo, a->hi + b->hi};
+        }
+        if (auto o = Axm::isa<affine::semiop>(e)) {
+            auto [x, c] = o->args<2>();
+            auto a      = val(x);
+            auto b      = Lit::isa<s64>(c);
+            if (!a || !b || *b <= 0) return {};
+            switch (o.id()) {
+                case affine::semiop::mul: return Val{scale(a->s, *b), a->lo * *b, a->hi * *b};
+                case affine::semiop::floordiv: return Val{floor(a->s, *b), fdiv(a->lo, *b), fdiv(a->hi, *b)};
+                case affine::semiop::ceildiv:
+                    return Val{floor(plus(a->s, Sum{*b - 1, {}}), *b), fdiv(a->lo + *b - 1, *b),
+                               fdiv(a->hi + *b - 1, *b)};
+                case affine::semiop::rem: {
+                    bool one = fdiv(a->lo, *b) == fdiv(a->hi, *b);
+                    return Val{plus(a->s, scale(floor(a->s, *b), -*b)), one ? fmod(a->lo, *b) : 0,
+                               one ? fmod(a->hi, *b) : *b - 1};
+                }
+            }
+        }
         return {};
     }
-    if (auto o = Axm::isa<affine::semiop>(i)) {
-        auto [x, c] = o->args<2>();
-        auto a      = eval_index(x);
-        auto b      = Lit::isa<s64>(c);
-        if (!a || !b || *b <= 0) return {};
-        switch (o.id()) {
-            case affine::semiop::mul: return *a * *b;
-            case affine::semiop::floordiv: return *a >= 0 ? *a / *b : -((-*a + *b - 1) / *b);
-            case affine::semiop::ceildiv: return *a >= 0 ? (*a + *b - 1) / *b : -(-*a / *b);
-            case affine::semiop::rem: return (*a % *b + *b) % *b;
-        }
-    }
-    return {};
-}
 
-/// The offset of the element that input @p k of @p mr reads at the literal loop indices @p pt, if the map decides it.
-std::optional<nat_t> flat_offset(World& w, const btensor::MapRedPost& mr, nat_t nis, nat_t k, const Vector<nat_t>& pt) {
-    auto r = Lit::isa(mr.Ris->proj(nis, k));
-    if (!r) return {};
-    DefVec args(pt.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
-    auto coords = w.app(mr.maps->proj(nis, k), w.tuple(args));
-    nat_t flat  = 0;
-    for (nat_t d = 0; d != *r; ++d) {
-        auto v = eval_index(coords->proj(*r, d));
-        auto s = Lit::isa(mr.Sis->proj(nis, k)->proj(*r, d));
-        if (!v || !s || *v < 0) return {};
-        flat = flat * *s + nat_t(*v);
+    static s64 fdiv(s64 a, s64 b) { return a / b - (a % b < 0); }
+    static s64 fmod(s64 a, s64 b) { return a - fdiv(a, b) * b; }
+
+    static Sum scale(Sum s, s64 k) {
+        if (k == 0) return {};
+        s.c *= k;
+        for (auto& [_, v] : s.terms)
+            v *= k;
+        return s;
     }
-    return flat;
+    static Sum scale_down(Sum s, s64 g) {
+        s.c /= g;
+        for (auto& [_, v] : s.terms)
+            v /= g;
+        return s;
+    }
+    static Sum plus(Sum a, const Sum& b) {
+        a.c += b.c;
+        for (auto [t, k] : b.terms)
+            a.add(t, k);
+        return a;
+    }
+
+    Sum floor(const Sum& s, s64 c) {
+        Sum q, r;
+        q.c = fdiv(s.c, c), r.c = fmod(s.c, c);
+        for (auto [a, k] : s.terms)
+            q.add(a, fdiv(k, c)), r.add(a, fmod(k, c));
+        auto [lo, hi] = range(r);
+        if (fdiv(lo, c) == fdiv(hi, c)) {
+            q.c += fdiv(lo, c);
+            return q;
+        }
+        // ⌊(⌊n / d⌋ + rest) / c⌋ = ⌊(n + d · rest) / (d · c)⌋
+        for (auto [a, k] : r.terms) {
+            if (auto at = atoms_[a]; k == 1 && at.div != 0 && at.div <= (s64(1) << 31) / c) {
+                auto rest = r;
+                rest.terms.erase(a);
+                return plus(q, floor(plus(at.num, scale(rest, at.div)), at.div * c));
+            }
+        }
+        auto g = std::gcd(c, r.c);
+        for (auto [_, k] : r.terms)
+            g = std::gcd(g, k);
+        q.add(atom(scale_down(r, g), c / g), 1);
+        return q;
+    }
+
+    size_t atom(const Sum& num, s64 div) {
+        for (size_t a = vars_.size(); a != atoms_.size(); ++a)
+            if (atoms_[a].div == div && atoms_[a].num.c == num.c && atoms_[a].num.terms == num.terms) return a;
+        auto [lo, hi] = range(num);
+        atoms_.emplace_back(Atom{num, div, fdiv(lo, div), fdiv(hi, div)});
+        return atoms_.size() - 1;
+    }
+
+    const DefVec& vars_;
+    Vector<Atom> atoms_;
+};
+
+/// Whether atom @p a of @p lin keeps its value while loop @p ax runs through an aligned run of 4.
+bool quad_const(const AffLin& lin, size_t a, size_t ax) {
+    auto& at = lin.atom(a);
+    if (at.div == 0) return a != ax;
+    auto alpha = at.num.coef(ax);
+    for (auto [b, k] : at.num.terms)
+        if (b != ax && (!quad_const(lin, b, ax) || (alpha != 0 && k % (4 * alpha) != 0))) return false;
+    return alpha == 0 || (alpha > 0 && at.div % (4 * alpha) == 0 && at.num.c % (4 * alpha) == 0);
 }
 
 /// Whether input @p slot of @p mr reads aligned runs of 4 consecutive elements along loop @p ax, as a reshape keeps a
-/// convolution's weights, sampled at the loops' corners.
+/// convolution's weights, at every point of the loops.
 bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax, nat_t ext) {
     auto rn = Lit::as<nat_t>(mr.Rn);
-    if (ext % 4 != 0) return false;
+    auto r  = Lit::isa(mr.Ris->proj(2, slot));
+    if (ext % 4 != 0 || !r) return false;
     Vector<nat_t> ext_d(rn);
     for (nat_t d = 0; d != rn; ++d)
         if (auto e = Lit::isa<nat_t>(mr.Sr->proj(rn, d)); e && *e != 0)
             ext_d[d] = *e;
         else
             return false;
-    for (int base = 0; base != 3; ++base) {
-        for (nat_t at : {nat_t(0), nat_t(4), ext - 4}) {
-            Vector<nat_t> pt(rn, [&](size_t d) {
-                return base == 0 ? 0 : base == 1 ? std::min<nat_t>(1, ext_d[d] - 1) : ext_d[d] - 1;
-            });
-            pt[ax]  = at;
-            auto o0 = flat_offset(w, mr, 2, slot, pt);
-            if (!o0 || *o0 % 4 != 0) return false;
-            for (nat_t j = 1; j != 4; ++j) {
-                pt[ax] = at + j;
-                if (flat_offset(w, mr, 2, slot, pt) != *o0 + j) return false;
-            }
-        }
+    auto domain = w.arr(mr.Rn, w.annex<affine::Index>());
+    auto vars   = w.mut_lam(domain, domain)->var()->projs(rn);
+    auto lin    = AffLin(vars, ext_d);
+    auto args   = DefVec(rn, [&](size_t d) { return ext_d[d] > 1 ? vars[d] : w.call<affine::lit>(w.lit_nat_0()); });
+    auto off    = lin.flat(w.app(mr.maps->proj(2, slot), w.tuple(args)), *r, mr.Sis->proj(2, slot));
+    if (!off || off->coef(ax) != 1) return false;
+    s64 fixed = off->c;
+    for (auto [a, k] : off->terms) {
+        if (a == ax) continue;
+        auto& at = lin.atom(a);
+        if (!quad_const(lin, a, ax)) return false;
+        if (at.lo == at.hi)
+            fixed += k * at.lo;
+        else if (k % 4 != 0)
+            return false;
     }
-    return true;
+    return fixed % 4 == 0;
 }
 
 /// What the affine index @p e depends on: bit 0 a loop other than @p k, bit 1 loop @p k, bit 2 a nonzero constant.
@@ -1897,7 +2039,6 @@ struct SimtReducePlan {
 };
 
 /// Whether every input that depends on the last reduction loop reads the next element when it steps, and one does.
-/// The maps of reshaped inputs divide and take remainders, so this evaluates them at two literal points.
 bool reads_rows(World& w, const btensor::MapRedPost& mr, nat_t rn) {
     auto nis = Lit::isa(mr.nis);
     if (!nis || *nis == 0) return false;
@@ -1907,24 +2048,22 @@ bool reads_rows(World& w, const btensor::MapRedPost& mr, nat_t rn) {
         if (!e || *e == 0 || (d + 1 == rn && *e < 2)) return false;
         ext[d] = *e;
     }
-    auto offset = [&](nat_t k, nat_t, const Vector<nat_t>& pt) { return flat_offset(w, mr, *nis, k, pt); };
+    auto domain = w.arr(w.lit_nat(rn), w.annex<affine::Index>());
+    auto vars   = w.mut_lam(domain, domain)->var()->projs(rn);
+    auto lin    = AffLin(vars, ext);
+    auto args   = DefVec(rn, [&](size_t d) { return ext[d] > 1 ? vars[d] : w.call<affine::lit>(w.lit_nat_0()); });
+    auto last   = rn - 1;
     bool any    = false;
     for (nat_t k = 0; k != *nis; ++k) {
         auto r = Lit::isa(mr.Ris->proj(*nis, k));
         if (!r || *r == 0) return false;
-        bool reads = false;
-        for (bool hi : {false, true}) {
-            Vector<nat_t> pt(rn, [&](size_t d) { return hi ? ext[d] - 1 : 0; });
-            pt.back() = hi ? ext.back() - 2 : 0;
-            auto at   = offset(k, *r, pt);
-            ++pt.back();
-            auto next = offset(k, *r, pt);
-            if (!at || !next) return false;
-            if (*next == *at) continue;
-            if (*next != *at + 1) return false;
-            reads = true;
-        }
-        any |= reads;
+        auto off = lin.flat(w.app(mr.maps->proj(*nis, k), w.tuple(args)), *r, mr.Sis->proj(*nis, k));
+        if (!off) return false;
+        for (auto [a, _] : off->terms)
+            if (a != last && lin.mentions(a, last)) return false;
+        auto step = off->coef(last);
+        if (step != 0 && step != 1) return false;
+        any |= step == 1;
     }
     return any;
 }
@@ -2092,23 +2231,8 @@ Lam* build_simt_reduce_kernel(World& w,
     return kernel;
 }
 
-/// The offset of the cell that @p map picks in a buffer of rank @p r and shape @p shape at the literal loop indices
-/// @p pt, if the map decides it.
-std::optional<nat_t> offset_at(World& w, const Def* map, nat_t r, const Def* shape, const Vector<nat_t>& pt) {
-    DefVec args(pt.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
-    auto coords = w.app(map, w.tuple(args));
-    nat_t flat  = 0;
-    for (nat_t d = 0; d != r; ++d) {
-        auto v = eval_index(coords->proj(r, d));
-        auto s = Lit::isa(shape->proj(r, d));
-        if (!v || !s || *v < 0) return {};
-        flat = flat * *s + nat_t(*v);
-    }
-    return flat;
-}
-
-/// Whether input @p i of @p reader reads, at each point of its loops, the cell that @p row writes for that point's row,
-/// sampled at corners and inner points of the loops @p ext.
+/// Whether input @p i of @p reader reads, at each point of its loops @p ext, the cell that @p row writes for that
+/// point's row.
 /// The first loops of both are the row's, and @p row may lack the last loop or reduce it.
 bool reads_at_row(World& w,
                   const btensor::MapRedPost& reader,
@@ -2119,18 +2243,15 @@ bool reads_at_row(World& w,
     auto r   = Lit::isa(reader.Ris->proj(nis, i));
     auto n   = Lit::as<nat_t>(reader.Rn);
     auto np  = Lit::as<nat_t>(row.Rn);
-    if (!r) return false;
-    for (nat_t sample = 0; sample != 8; ++sample) {
-        Vector<nat_t> pt(n, [&](size_t d) {
-            nat_t e = ext[d];
-            return sample == 0 ? 0 : sample == 1 ? e - 1 : sample == 2 ? e / 2 : (sample * 7919 + d * 104729) % e;
-        });
-        auto at   = offset_at(w, reader.maps->proj(nis, i), *r, reader.Sis->proj(nis, i), pt);
-        auto cell = offset_at(w, row.map_out, Lit::as<nat_t>(row.Ro), row.So,
-                              Vector<nat_t>(np, [&](size_t d) { return d < n ? pt[d] : 0; }));
-        if (!at || !cell || *at != *cell) return false;
-    }
-    return true;
+    if (!r || std::ranges::contains(ext, nat_t(0))) return false;
+    auto domain = w.arr(w.lit_nat(n), w.annex<affine::Index>());
+    auto vars   = w.mut_lam(domain, domain)->var()->projs(n);
+    auto lin    = AffLin(vars, ext);
+    auto zero   = w.call<affine::lit>(w.lit_nat_0());
+    auto arg    = [&](size_t d) { return d < n && ext[d] > 1 ? vars[d] : zero; };
+    auto at     = lin.flat(w.app(reader.maps->proj(nis, i), w.tuple(DefVec(n, arg))), *r, reader.Sis->proj(nis, i));
+    auto cell   = lin.flat(w.app(row.map_out, w.tuple(DefVec(np, arg))), Lit::as<nat_t>(row.Ro), row.So);
+    return at && cell && at->c == cell->c && at->terms == cell->terms;
 }
 
 /// Where an input of a row kernel's map-reduce comes from: a kernel argument or the value of an earlier reduction.
@@ -2334,41 +2455,32 @@ Lam* build_row_kernel(World& w,
 }
 
 /// Whether @p map of rank @p r over the loops @p ext gives the loops @p tail as its last coordinates and its other
-/// coordinates independently of the loops @p free, sampled at corners and inner points.
+/// coordinates independently of the loops @p free.
 bool map_shape(World& w,
                const Def* map,
                nat_t r,
                const Vector<nat_t>& ext,
                const Vector<nat_t>& tail,
                const Vector<nat_t>& free) {
-    auto n      = ext.size();
+    auto n = ext.size();
+    if (tail.size() > r || std::ranges::contains(ext, nat_t(0))) return false;
     auto lead   = r - tail.size();
-    auto coords = [&](const Vector<nat_t>& pt) -> std::optional<Vector<s64>> {
-        DefVec args(n, [&](size_t d) { return w.call<affine::lit>(w.lit_nat(pt[d])); });
-        auto c = w.app(map, w.tuple(args));
-        Vector<s64> res(r);
-        for (nat_t d = 0; d != r; ++d)
-            if (auto v = eval_index(c->proj(r, d)))
-                res[d] = *v;
-            else
-                return {};
-        return res;
-    };
-    if (tail.size() > r) return false;
-    for (nat_t sample = 0; sample != 8; ++sample) {
-        Vector<nat_t> pt(n, [&](size_t d) {
-            nat_t e = ext[d];
-            return sample == 0 ? 0 : sample == 1 ? e - 1 : sample == 2 ? e / 2 : (sample * 7919 + d * 104729) % e;
-        });
-        auto moved = pt;
-        for (auto f : free)
-            moved[f] = (pt[f] * 31 + 17 + sample) % ext[f];
-        auto c = coords(pt), m = coords(moved);
-        if (!c || !m) return false;
-        for (nat_t k = 0; k != tail.size(); ++k)
-            if ((*c)[lead + k] != s64(pt[tail[k]]) || (*m)[lead + k] != s64(moved[tail[k]])) return false;
-        for (nat_t d = 0; d != lead; ++d)
-            if ((*c)[d] != (*m)[d]) return false;
+    auto domain = w.arr(w.lit_nat(n), w.annex<affine::Index>());
+    auto vars   = w.mut_lam(domain, domain)->var()->projs(n);
+    auto lin    = AffLin(vars, ext);
+    auto args   = DefVec(n, [&](size_t d) { return ext[d] > 1 ? vars[d] : w.call<affine::lit>(w.lit_nat_0()); });
+    auto c      = w.app(map, w.tuple(args));
+    for (nat_t d = 0; d != r; ++d) {
+        auto v = lin.val(c->proj(r, d));
+        if (!v) return false;
+        if (d >= lead) {
+            auto want = lin.val(args[tail[d - lead]]);
+            if (v->s.c != want->s.c || v->s.terms != want->s.terms) return false;
+        } else {
+            for (auto [a, _] : v->s.terms)
+                for (auto f : free)
+                    if (lin.mentions(a, f)) return false;
+        }
     }
     return true;
 }
@@ -2580,66 +2692,38 @@ struct AttnMaps {
 
     nat_t extent(int loop) const { return loop == 0 ? Lq : loop == 1 ? Dv : loop == 2 ? Lk : D; }
 
-    /// The flat offset of @p o at the literal `(batch, x, y)`.
-    std::optional<s64> offset(World& w, AttnOpnd o, const Vector<s64>& batch, s64 x, s64 y) const {
-        auto c     = chain(o);
-        s64 lp[4]  = {0, 0, 0, 0};
-        lp[c.x]    = x;
-        lp[c.y]    = y;
-        auto coord = batch;
+    /// The strides of @p o along x and y, if its offset is `base (batch) + x · sx + y · sy` and below `2^31`.
+    std::optional<std::pair<s64, s64>> strides(World& w, AttnOpnd o) const {
+        auto c   = chain(o);
+        auto nb  = batch_dims.size();
+        nat_t ex = extent(c.x), ey = extent(c.y);
+        auto exts = batch_dims;
+        exts.insert(exts.end(), {ex, ey});
+        auto domain      = w.arr(w.lit_nat(nb + 2), w.annex<affine::Index>());
+        auto vars        = w.mut_lam(domain, domain)->var()->projs(nb + 2);
+        auto lin         = AffLin(vars, exts);
+        auto zero        = w.call<affine::lit>(w.lit_nat_0());
+        auto arg         = [&](size_t i) { return exts[i] > 1 ? vars[i] : zero; };
+        const Def* lp[4] = {zero, zero, zero, zero};
+        lp[c.x]          = arg(nb);
+        lp[c.y]          = arg(nb + 1);
+        auto coord       = DefVec(nb, arg);
         coord.insert(coord.end(), {lp[0], lp[1]});
         if (o.kind != AttnOpnd::Out && o.kind != AttnOpnd::PvPost) coord.emplace_back(lp[2]);
         for (size_t m = 0; m != c.maps.size(); ++m) {
             // `Q · Kᵀ` reads its inputs at the scores' coordinates and `d`.
             if (m == 2 && (o.kind == AttnOpnd::Q || o.kind == AttnOpnd::K)) coord.emplace_back(lp[3]);
-            auto r = Lit::as<nat_t>(c.maps[m].r);
-            DefVec args(coord.size(), [&](size_t d) { return w.call<affine::lit>(w.lit_nat(coord[d])); });
-            auto at = w.app(c.maps[m].map, w.tuple(args));
-            coord.resize(r);
-            for (nat_t d = 0; d != r; ++d)
-                if (auto v = eval_index(at->proj(r, d)); v && *v >= 0)
-                    coord[d] = *v;
-                else
-                    return {};
+            auto r  = Lit::as<nat_t>(c.maps[m].r);
+            auto at = w.app(c.maps[m].map, w.tuple(coord));
+            coord   = DefVec(r, [&](size_t d) { return at->proj(r, d); });
         }
         auto [r, shape] = this->shape(o);
-        s64 flat        = 0;
-        for (nat_t d = 0; d != r; ++d) {
-            auto e = Lit::isa<nat_t>(shape->proj(r, d));
-            if (!e || coord[d] >= s64(*e)) return {};
-            flat = flat * s64(*e) + coord[d];
-        }
-        return flat;
-    }
-
-    /// The strides of @p o along x and y, if its offset is `base (batch) + x · sx + y · sy` at the sample points and
-    /// below `2^31`.
-    std::optional<std::pair<s64, s64>> strides(World& w, AttnOpnd o) const {
-        auto c   = chain(o);
-        nat_t ex = extent(c.x), ey = extent(c.y);
-        auto zero = Vector<s64>(batch_dims.size(), 0);
-        auto o0   = offset(w, o, zero, 0, 0);
-        auto ox   = ex > 1 ? offset(w, o, zero, 1, 0) : o0;
-        auto oy   = ey > 1 ? offset(w, o, zero, 0, 1) : o0;
-        if (!o0 || !ox || !oy) return {};
-        s64 sx = *ox - *o0, sy = *oy - *o0;
-        if (sx < 0 || sy < 0) return {};
-        for (nat_t sample = 0; sample != 8; ++sample) {
-            auto pick = [&](nat_t e, nat_t salt) {
-                return s64(sample == 0   ? 0
-                           : sample == 1 ? e - 1
-                           : sample == 2 ? e / 2
-                                         : (sample * 7919 + salt * 104729) % e);
-            };
-            Vector<s64> b(batch_dims.size(), [&](size_t d) { return pick(batch_dims[d], d); });
-            auto base = offset(w, o, b, 0, 0);
-            if (!base || *base + s64(ex - 1) * sx + s64(ey - 1) * sy >= (s64(1) << 31)) return {};
-            for (auto [x, y] :
-                 {std::pair{pick(ex, 11), pick(ey, 13)}, {pick(ex, 17), s64(0)}, {s64(0), pick(ey, 19)}}) {
-                auto at = offset(w, o, b, x, y);
-                if (!at || *at != *base + x * sx + y * sy) return {};
-            }
-        }
+        auto off        = lin.flat(w.tuple(coord), r, shape);
+        if (!off) return {};
+        for (auto [a, _] : off->terms)
+            if (a >= nb + 2 && (lin.mentions(a, nb) || lin.mentions(a, nb + 1))) return {};
+        s64 sx = ex > 1 ? off->coef(nb) : 0, sy = ey > 1 ? off->coef(nb + 1) : 0;
+        if (sx < 0 || sy < 0 || lin.range(*off).second >= (s64(1) << 31)) return {};
         return std::pair{sx, sy};
     }
 
