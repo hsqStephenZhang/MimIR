@@ -4013,3 +4013,14 @@ anx lam aam_scan_tree (BM BK stages: Nat): Aam (3, 5) =
     let t = T#Split (1, 16, tensor.SplitMode#Threads, T#Hold (0₃, T#Map (0₃, t)));
     let t = T#Alloc (1₃, T#Alloc (2₃, t));
     T#Split (0, 1, tensor.SplitMode#Grid, T#Split (1, BM, tensor.SplitMode#Grid, t));
+
+/// The SIMT tree of a work-item per cell over the loops `(out… | red…)`: output loop `d` is cut into work-group tiles of `tiles#d` cells, and a `Leaf` runs the reduction loops whole.
+/// With `NT > 1` a work-group takes one cell, whose `NT` work-items split the last reduction loop.
+anx lam simt_cell_tree {N: Nat} (Rn Ro: Nat) (tiles: «Rn; Nat», NT: Nat): tensor.SchedTree (N, Rn) =
+    let T   = tensor.SchedTree (N, Rn);
+    let sp  = λ (d: Idx Rn, ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(N, Rn) (core.idx2nat d, ts, mode, b);
+    let out = λ (d: Idx Rn): Bool = core.idx2nat d < Ro;
+    let t   = tensor.sched_leaf @(N, Rn) Rn;
+    let t   = (t, tensor.sched_reduce @(N, Rn) (core.nat.sub (Rn, 1), NT, t))#(1 < NT);
+    let t   = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (d, 1, tensor.SplitMode#Threads, t))#(core.select (out d, 1 < tiles#d, ff))) (‹d: Rn; d›, t);
+    vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (d, tiles#d, tensor.SplitMode#Grid, t))#(out d)) (‹d: Rn; d›, t);
