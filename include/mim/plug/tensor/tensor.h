@@ -88,6 +88,9 @@ std::optional<u64> aff_last_dim(const Def* aff, const Def* n, const Def* m);
 /// @p aff over @p n loops of the sizes @p extents, with every division and remainder that these sizes decide as an
 /// affine expression.
 const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* extents);
+/// The `tensor.StageLay` that merges the trailing coordinates of `aff` which are the digits of one linear form in the
+/// row-major `shape`.
+const Def* stage_layout(const Def* aff, const Def* n, const Def* m, const Def* shape, const Def* extents);
 
 /// The meta of a `tensor.map_reduce_post` with its access maps as functions, so that they can be applied and inspected.
 /// The maps stay `tensor.Aff` where the number of inputs is not a literal.
@@ -174,9 +177,12 @@ struct PeCpu {
     const Def* a;      ///< `Idx 2`: the input that reads the `M` loop.
     const Def* dep;    ///< `«2; «Rn; Bool»»`: whether each input reads each loop.
     const Def* unit_b; ///< `Bool`: whether the other input reads the `N` loop at unit stride.
-    const Def* step_b; ///< `Nat`: the stride of the other input's last coordinate along the `N` loop, `0` if an earlier
-    const Def* per_b; ///< `Nat`: the rows the other input reads the `N` loop in when it reads it flattened, else `1` or
-                      ///< `0`. one moves with it.
+    /// `Nat`: the stride of the other input's last coordinate along the `N` loop, `0` if an earlier one moves with it.
+    const Def* step_b;
+    /// `Nat`: the rows the other input reads the `N` loop in when it reads it flattened, else `1` or `0`.
+    const Def* per_b;
+    /// `tensor.StageLay Rn`: the shape and map in which input `a` is read without the digits of a reshape, if any.
+    const Def* lay_a;
     const Def* maps; ///< `«i: 2; tensor.Aff (Rn, Ris#i)»`: each input's access map as data.
 };
 

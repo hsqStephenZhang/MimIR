@@ -20,6 +20,9 @@
   Do not use that fill for narrow panels: its scattered writes cost 1×1 convolutions 20–70 %.
   Do not widen the panel of a `B` that steps a whole row per step of `N` (a linear layer's transposed weights): its fill walks the columns of the weights, which cost an MLP a factor of 4.
   Filling such a whole-axis panel with `N` outermost (`ord` with the lane first) does not rescue it: `lin512` 0.32 → 1.27 ms.
+- A `Stage` with a layout (`StageLay`: a shape and a map) re-views a slot's own buffer through `buffer.alias` without copying; `exec_stage` accepts it only when the slot's map equals the reshape composed with the layout's map (`aff_same` over `aff_digits_in`).
+  `cpu_tree` wraps its tree in one for `A` when the classifier (`stage_layout`) found trailing div/mod digit rows of one linear form, as a reshape of convolution weights leaves them: the pack of `A` then reads one flat axis and vectorizes without gathers (`res7` 2.67 → 1.2 ms).
+  The classifier proposes a layout only when that same check already normalizes to `tt`, so maps it cannot compare structurally (a grouped convolution's `g + co` rows) keep the box.
 
 ## `reassoc`
 

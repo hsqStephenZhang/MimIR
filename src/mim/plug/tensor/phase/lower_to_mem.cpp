@@ -627,8 +627,9 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     if (contraction) {
         std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
         maps                                  = plan.maps;
-        tree_of = w.app(w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
-                        {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, fuse, cheap});
+        tree_of                               = w.app(
+            w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
+            {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, fuse, cheap});
     } else if (pe_generic_plan(c, &gen)) {
         std::tie(xs, sis, prods, fuse, cheap) = generic_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, gen.maps);
         maps                                  = gen.maps;
@@ -902,9 +903,9 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto dyn                           = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_bool(!extent(d)); }));
     auto [levels, nlevels]             = cpu_levels(rn);
     auto [xs, sis, prods, fuse, cheap] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
-    auto tree                          = w.app(
-        w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
-        {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, sizes, dyn, fuse, cheap});
+    auto tree = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
+                      {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, sizes,
+                       dyn, fuse, cheap});
     if (levels) {
         auto n = w.lit_nat(nlevels);
         tree   = w.app(w.app(w.annex<tensor::sched_levels>(), {w.lit_nat(2), mr.Rn, n}),

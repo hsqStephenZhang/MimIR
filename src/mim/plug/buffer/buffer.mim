@@ -75,6 +75,12 @@ axm set: [r: Nat, s: «r; Nat», T: *] as rsT → [mem.M 0, Buf rsT, T] → mem.
 ///
 axm view: [r: Nat, s: «r; Nat», T: *] as rsT → [n: Nat, store: Buf (1, n, T)] → Buf rsT;
 ///
+/// ### alias
+///
+/// The buffer `store` laid out as a buffer of shape `s`, which must hold as many elements.
+///
+axm alias: [r: Nat, s: «r; Nat», T: *] as rsT → [r0: Nat, s0: «r0; Nat», store: Buf (r0, s0, T)] → Buf rsT;
+///
 /// ### shape
 ///
 /// Yields the size of the buffer along dimension `i` (resolved from the type).

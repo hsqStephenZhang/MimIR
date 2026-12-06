@@ -59,6 +59,8 @@ const Def* LowerPtr::rewrite_imm_App(const App* app) {
         return w.call<mem::store>(Defs{mem, buf, w.pack(rewrite(s), val)});
     } else if (auto view_ax = Axm::isa<buffer::view>(app)) {
         return w.call<core::bitcast>(rewrite(app->type()), rewrite(view_ax->arg(2, 1)));
+    } else if (auto alias_ax = Axm::isa<buffer::alias>(app)) {
+        return w.call<core::bitcast>(rewrite(app->type()), rewrite(alias_ax->arg(3, 2)));
     } else if (auto copy_ax = Axm::isa<buffer::copy>(app)) {
         auto [mem, dst, src] = copy_ax->args<3>();
         mem                  = rewrite(mem);

@@ -13,6 +13,7 @@ float* conv_s2(float*, float*);
 float* conv_few(float*, float*);
 float* conv_wide_s2(float*, float*);
 float* conv_direct(float*, float*);
+float* conv_rect(float*, float*);
 float* conv_g2(float*, float*);
 float* conv_g4(float*, float*);
 float* conv_dw(float*, float*);
@@ -74,6 +75,7 @@ int main() {
     bad += check("few", conv_few, 2, 1, 12, 32, 6, 5, 5, 1, 1, 0);
     bad += check("wide_s2", conv_wide_s2, 2, 3, 9, 70, 5, 3, 3, 2, 1, 1);
     bad += check("direct", conv_direct, 1, 3, 9, 70, 9, 3, 3, 1, 1, 1);
+    bad += check("rect", conv_rect, 3, 4, 11, 13, 9, 3, 5, 1, 1, 0);
     bad += check("g2", conv_g2, 2, 8, 9, 10, 12, 3, 3, 1, 1, 1, 2);
     bad += check("g4", conv_g4, 1, 16, 11, 12, 8, 3, 3, 2, 1, 1, 4);
     bad += check("dw", conv_dw, 1, 5, 13, 70, 5, 3, 3, 1, 1, 1, 5);

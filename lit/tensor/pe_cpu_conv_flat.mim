@@ -1,6 +1,8 @@
 // RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
 
 // A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts; it is filled in rows of 14.
+// Its weights are read through a view of their buffer with one row per output channel, which leaves no division in their map.
+// CHECK: Stage 0, view (8, 36)
 // CHECK: Pack 2, 196, 1, (tt, ff, tt, tt), (14,
 // CHECK: Split 2, 32, Fixed
 

@@ -529,7 +529,12 @@ const Def* pe_cpu_plan(const App* callee, PeCpu* plan, bool final) {
     auto cpu = sel.as(PeRule_ctor::Cpu);
     if (!cpu) return w.lit_ff();
     auto [a, dep, unit_b, step_b, per_b] = cpu->projs<5>();
-    if (plan) *plan = {sel.bytes, a, dep, unit_b, step_b, per_b, sel.maps};
+    if (plan) {
+        auto mr  = btensor::MapRedPost::of(callee);
+        auto ai  = Lit::as(a);
+        auto lay = stage_layout(sel.maps->proj(2, ai), mr.Rn, mr.Ris->proj(2, ai), mr.Sis->proj(2, ai), mr.Sr);
+        *plan    = {sel.bytes, a, dep, unit_b, step_b, per_b, lay, sel.maps};
+    }
     return w.lit_tt();
 }
 
@@ -638,6 +643,44 @@ public:
             case E::CDiv: return ctor<tensor::aff_cdiv>({x, y});
             default: return ctor<tensor::aff_mod>({x, y});
         }
+    }
+
+    /// The first of the trailing `rows` that are the digits of one linear form in the row-major `shape`, with that form
+    /// less the multiples of their size.
+    std::optional<std::pair<size_t, const Def*>> merged(const Def* rows, std::span<const u64> shape) {
+        auto m = shape.size();
+        if (m < 2) return {};
+        auto digit = [&](size_t i, u64 stride) -> std::optional<Lin> {
+            auto mod = decode(rows->proj(m, i));
+            if (!mod || mod->index() != E::Mod || num(mod->value()->proj(2, 1)) != shape[i]) return {};
+            auto x = mod->value()->proj(2, 0);
+            if (stride != 1) {
+                auto div = decode(x);
+                if (!div || div->index() != E::FDiv || num(div->value()->proj(2, 1)) != stride) return {};
+                x = div->value()->proj(2, 0);
+            }
+            return lin(x);
+        };
+        auto form = digit(m - 1, 1);
+        if (!form) return {};
+        auto size = shape[m - 1];
+        auto j    = m - 1;
+        for (; j != 0; --j) {
+            auto l = digit(j - 1, size);
+            if (!l || l->coefs != form->coefs || l->offset != form->offset) break;
+            size *= shape[j - 1];
+        }
+        if (j == m - 1 || size == 0) return {};
+        auto rest = Lin{std::vector<u64>(extents_.size(), 0), form->offset % size};
+        auto hi   = rest.offset;
+        for (size_t i = 0; i != extents_.size(); ++i) {
+            if (form->coefs[i] % size == 0) continue;
+            if (!extents_[i] || *extents_[i] == 0) return {};
+            rest.coefs[i] = form->coefs[i];
+            hi += form->coefs[i] * (*extents_[i] - 1);
+        }
+        if (hi >= size) return {};
+        return std::pair{j, emit(rest)};
     }
 
 private:
@@ -765,6 +808,63 @@ const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* ext
     return w.app(w.app(w.annex<tensor::aff_map>(), {n, m, s}), {vals, w.tuple(new_rows)});
 }
 
+const Def* normalize_aff_digits_in(const Def*, const Def* c, const Def* arg) {
+    auto [n, m]   = c->as<App>()->args<2>();
+    auto [ext, f] = arg->projs<2>();
+    auto rn       = Lit::isa(n);
+    if (!rn || !Lit::isa(m) || !aff_canon(f, n, m)) return nullptr;
+    for (size_t i = 0; i != *rn; ++i)
+        if (!Lit::isa(ext->proj(*rn, i))) return nullptr;
+    return aff_digits(f, n, m, ext);
+}
+
+const Def* normalize_aff_same(const Def*, const Def* c, const Def* arg) {
+    auto& w     = arg->world();
+    auto [n, m] = c->as<App>()->args<2>();
+    auto [f, g] = arg->projs<2>();
+    auto x = aff_canon(f, n, m), y = aff_canon(g, n, m);
+    if (!x || !y || !x->is_closed() || !y->is_closed()) return nullptr;
+    return w.lit_bool(x == y);
+}
+
+const Def* stage_layout(const Def* aff, const Def* n, const Def* m, const Def* shape, const Def* extents) {
+    auto& w   = n->world();
+    auto none = w.app(w.annex<tensor::stage_box>(), n);
+    auto rn = Lit::isa(n), r = Lit::isa(m);
+    auto data = rn && r ? aff_canon(aff, n, m) : nullptr;
+    auto name = data ? data->isa<Name>() : nullptr;
+    if (!name || name->op()->num_projs() != 3) return none;
+    auto [s, vals, rows] = name->op()->projs<3>();
+    if (Lit::isa(s) != 0) return none;
+    auto dims = std::vector<u64>(*r);
+    for (size_t i = 0; i != *r; ++i) {
+        auto d = Lit::isa(shape->proj(*r, i));
+        if (!d) return none;
+        dims[i] = *d;
+    }
+    auto ext = std::vector<std::optional<u64>>(*rn);
+    for (size_t i = 0; i != *rn; ++i)
+        ext[i] = Lit::isa(extents->proj(*rn, i));
+    auto digits = AffDigits(w, n, s, std::move(ext));
+    auto merged = digits.merged(rows, dims);
+    if (!merged) return none;
+    auto [keep, row] = *merged;
+    auto size        = u64(1);
+    for (size_t i = keep; i != *r; ++i)
+        size *= dims[i];
+    auto r2    = w.lit_nat(keep + 1);
+    auto s2    = w.tuple(DefVec(keep + 1, [&](size_t i) { return w.lit_nat(i == keep ? size : dims[i]); }));
+    auto rows2 = w.tuple(DefVec(keep + 1, [&](size_t i) { return i == keep ? row : rows->proj(*r, i); }));
+    auto use   = w.app(w.app(w.annex<tensor::aff_map>(), {n, r2, s}), {vals, rows2});
+    // Only a layout that the interpreter's own test accepts is proposed.
+    auto shown = w.app(w.app(w.annex<tensor::reshape_aff>(), {m, r2}), {shape, s2});
+    auto back  = w.app(w.app(w.annex<tensor::aff_compose>(), {n, r2, m}), {shown, use});
+    auto same  = w.app(w.app(w.annex<tensor::aff_same>(), {n, m}),
+                       {data, w.app(w.app(w.annex<tensor::aff_digits_in>(), {n, m}), {extents, back})});
+    if (same != w.lit_tt()) return none;
+    return w.app(w.app(w.annex<tensor::stage_lay>(), n), {r2, s2, use});
+}
+
 const Def* aff_lam(const Def* f, const Def* n, const Def* m) {
     auto& w = f->world();
     // `aff_eval` unfolds only static rows.
@@ -863,6 +963,13 @@ void show_tree(std::string& out, const Def* tree, size_t depth) {
         out += std::format("{}{}\n", indent, tree);
     } else if (inj->index() == SchedTree_ctor::Leaf) {
         out += std::format("{}Leaf {}\n", indent, inj->value());
+    } else if (inj->index() == SchedTree_ctor::Stage) {
+        auto [slot, lay, body] = inj->value()->projs<3>();
+        auto name              = lay->isa<Name>();
+        auto r                 = name && name->op()->num_projs() == 3 ? Lit::isa(name->op()->proj(3, 0)) : std::nullopt;
+        auto view = r && *r != 0 ? std::format(", view {}", show_elems(name->op()->proj(3, 1), *r)) : std::string();
+        out += std::format("{}Stage {}{}\n", indent, Lit::isa(slot).value_or(0), view);
+        show_tree(out, body, depth + 1);
     } else {
         auto arg  = inj->value();
         auto n    = arg->num_projs();

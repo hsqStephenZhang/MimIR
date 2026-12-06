@@ -14,6 +14,8 @@
 // CHECK-DAG: tile the contraction over (2, 5, 5, 35, 27) with tensor.run_levels
 // A window sliding by one along a wide row runs as a direct convolution, whose register tile is two vectors wide.
 // CHECK-DAG: tile the map-reduce over (1, 9, 9, 70, 3, 3, 3) with tensor.run_levels
+// The weights are read through a view of their buffer as one row per output channel, also for a window that is not square.
+// CHECK-DAG: Stage 0, view (9, 60)
 // A grouped convolution is one implicit im2col per group, (n, g, oh, co, ow | ci·kh·kw).
 // CHECK-DAG: tile the contraction over (2, 2, 9, 6, 10, 36) with tensor.run_levels
 // CHECK-DAG: tile the contraction over (1, 4, 6, 2, 6, 36) with tensor.run_levels
@@ -47,6 +49,9 @@ extern fun conv_few (x: tensor.Tensor 4 (2, 1, 12, 32) F32, w: tensor.Tensor 4 (
 
 extern fun conv_wide_s2 (x: tensor.Tensor 4 (2, 3, 9, 70) F32, w: tensor.Tensor 4 (5, 3, 3, 3) F32): tensor.Tensor 4 (2, 5, 5, 35) F32 =
     return (tensor.conv R ((2, 2), (1, 1), (1, 1)) (x, w));
+
+extern fun conv_rect (x: tensor.Tensor 4 (3, 4, 11, 13) F32, w: tensor.Tensor 4 (9, 4, 3, 5) F32): tensor.Tensor 4 (3, 9, 9, 9) F32 =
+    return (tensor.conv R ((1, 1), (1, 1), (0, 0)) (x, w));
 
 extern fun conv_direct (x: tensor.Tensor 4 (1, 3, 9, 70) F32, w: tensor.Tensor 4 (9, 3, 3, 3) F32): tensor.Tensor 4 (1, 9, 9, 70) F32 =
     return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));

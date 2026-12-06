@@ -184,6 +184,10 @@ anx lam aff_mk   {n m s: Nat} (vals: «s; Nat», rows: «m; AffE (n, s)»): Aff 
 /// Once its rows decode it is data in canonical form: literal values inline into the rows, the others become symbols, and no-ops drop.
 /// Specializing a value later rebuilds the data without canonicalizing it again, which `aff_canonical` does.
 axm aff_map: {n m s: Nat} → [vals: «s; Nat», rows: «m; AffE (n, s)»] → Aff (n, m), normalize_aff_map;
+/// `f` with the divisions and remainders rewritten that the extents `ext` of its loops decide.
+axm aff_digits_in: {n m: Nat} → [ext: «n; Nat», f: Aff (n, m)] → Aff (n, m), normalize_aff_digits_in;
+/// Whether `f` and `g` are the same map as canonical data.
+axm aff_same: {n m: Nat} → [f: Aff (n, m), g: Aff (n, m)] → Bool, normalize_aff_same;
 /// `f` in canonical form again, once it is data: specializing its values rebuilds it without canonicalizing it.
 axm aff_canonical: {n m: Nat} → Aff (n, m) → Aff (n, m), normalize_aff_canonical;
 /// The projection onto the loop coordinates `dims`.
@@ -2288,6 +2292,11 @@ anx nom SplitMode =
     | Chunked: []
     | Piped:   [];
 
+/// Another row-major shape `s` for a slot's own buffer and the map `map` that reads it there; none with `r = 0`.
+anx nom StageLay (Rn: Nat) = [r: Nat, s: «r; Nat», map: Aff (Rn, r)];
+anx lam stage_lay {Rn: Nat} (r: Nat, s: «r; Nat», map: Aff (Rn, r)): StageLay Rn = (r, s, map) inj StageLay Rn;
+anx lam stage_box (Rn: Nat): StageLay Rn = stage_lay @Rn (0, (), aff_map @(Rn, 0, 0) ((), ()));
+
 /// The order in which a `Pack` fills its storage, as `(per, perm)`: fill loop `j`, outermost first, runs the storage coordinate `perm#j` (the loops with the packed one counting panels, then the lane).
 /// With `1 < per` the packed loop is walked in rows of `per` positions instead, the row in place of the panel and the position in the row in place of the lane.
 anx lam PackOrd (Rn: Nat): * = [Nat, «core.nat.add (Rn, 1); Nat»];
@@ -2301,7 +2310,7 @@ anx nom SchedTree (N Rn: Nat) =
     | Split:  [d ts: Nat, mode: SplitMode, body: SchedTree (N, Rn)]
     | Reduce: [d w: Nat, body: SchedTree (N, Rn)]
     | Pack:   [d w: Nat, slot: Idx N, dep: «Rn; Bool», ord: PackOrd Rn, body: SchedTree (N, Rn)]
-    | Stage:  [slot: Idx N, body: SchedTree (N, Rn)]
+    | Stage:  [slot: Idx N, lay: StageLay Rn, body: SchedTree (N, Rn)]
     | Alloc:  [slot: Idx N, body: SchedTree (N, Rn)]
     | Switch: [d c: Nat, small big: SchedTree (N, Rn)];
 
@@ -2332,8 +2341,10 @@ anx lam sched_seq {N Rn: Nat} (d ts: Nat, body: SchedTree (N, Rn)): SchedTree (N
 anx lam sched_peel {N Rn: Nat} (d ts: Nat, body: SchedTree (N, Rn)): SchedTree (N, Rn) =
     sched_split @(N, Rn) (d, ts, SplitMode#Peel, body);
 
+anx lam sched_stage_lay {N Rn: Nat} (slot: Idx N, lay: StageLay Rn, body: SchedTree (N, Rn)): SchedTree (N, Rn) =
+    (SchedTree (N, Rn))#Stage (slot, lay, body);
 anx lam sched_stage {N Rn: Nat} (slot: Idx N, body: SchedTree (N, Rn)): SchedTree (N, Rn) =
-    (SchedTree (N, Rn))#Stage (slot, body);
+    sched_stage_lay @(N, Rn) (slot, stage_box Rn, body);
 anx lam sched_alloc {N Rn: Nat} (slot: Idx N, body: SchedTree (N, Rn)): SchedTree (N, Rn) =
     (SchedTree (N, Rn))#Alloc (slot, body);
 /// Runs `small` where loop `d` has fewer than `c` iterations, `big` elsewhere, branching at run time only for a run-time extent.
@@ -2350,7 +2361,7 @@ anx lam sched_levels {N Rn L: Nat} (levels: «L; «Rn; Nat»», vdim: Nat): Sche
 /// One function per kind of `SchedTree` node in constructor order (`Leaf`, `Split`, `Reduce`, `Pack`, `Stage`, `Alloc`, `Switch`),
 /// each given its fields with the subtrees already folded into `R`.
 anx lam SchedAlg (N Rn: Nat, R: *): * =
-    [Nat → R, [Nat, Nat, SplitMode, R] → R, [Nat, Nat, R] → R, [Nat, Nat, Idx N, «Rn; Bool», PackOrd Rn, R] → R, [Idx N, R] → R, [Idx N, R] → R, [Nat, Nat, R, R] → R];
+    [Nat → R, [Nat, Nat, SplitMode, R] → R, [Nat, Nat, R] → R, [Nat, Nat, Idx N, «Rn; Bool», PackOrd Rn, R] → R, [Idx N, StageLay Rn, R] → R, [Idx N, R] → R, [Nat, Nat, R, R] → R];
 
 /// Folds `t` bottom-up with `alg`.
 anx lam sched_fold {N Rn: Nat, R: *} (alg: SchedAlg (N, Rn, R)) (t: SchedTree (N, Rn))@(core.pe.is_closed t): R =
@@ -2361,7 +2372,7 @@ anx lam sched_fold {N Rn: Nat, R: *} (alg: SchedAlg (N, Rn, R)) (t: SchedTree (N
         | Split n  => split (n#d, n#ts, n#mode, go (n#body))
         | Reduce n => reduce (n#d, n#w, go (n#body))
         | Pack n   => pack (n#d, n#w, n#slot, n#dep, n#ord, go (n#body))
-        | Stage n  => stage (n#slot, go (n#body))
+        | Stage n  => stage (n#slot, n#lay, go (n#body))
         | Alloc n  => alloc (n#slot, go (n#body))
         | Switch n => switch (n#d, n#c, go (n#small), go (n#big));
 
@@ -2372,7 +2383,7 @@ anx lam sched_rebuild {N Rn: Nat} (_: []): SchedAlg (N, Rn, SchedTree (N, Rn)) =
      λ (d ts: Nat, mode: SplitMode, b: T): T = T#Split (d, ts, mode, b),
      λ (d w: Nat, b: T): T = T#Reduce (d, w, b),
      λ (d w: Nat, slot: Idx N, dep: «Rn; Bool», ord: PackOrd Rn, b: T): T = T#Pack (d, w, slot, dep, ord, b),
-     λ (slot: Idx N, b: T): T = T#Stage (slot, b),
+     λ (slot: Idx N, lay: StageLay Rn, b: T): T = T#Stage (slot, lay, b),
      λ (slot: Idx N, b: T): T = T#Alloc (slot, b),
      λ (d c: Nat, small big: T): T = T#Switch (d, c, small, big));
 
@@ -2404,7 +2415,7 @@ anx lam sched_size {N Rn: Nat} (t: SchedTree (N, Rn)): Nat =
     let one = λ (n: Nat): Nat = core.nat.add (n, 1);
     sched_fold @(N, Rn, Nat)
         (λ (_: Nat): Nat = 1, λ (_: Nat, _: Nat, _: SplitMode, b: Nat): Nat = one b, λ (_: Nat, _: Nat, b: Nat): Nat = one b,
-         λ (_: Nat, _: Nat, _: Idx N, _: «Rn; Bool», _: PackOrd Rn, b: Nat): Nat = one b, λ (_: Idx N, b: Nat): Nat = one b, λ (_: Idx N, b: Nat): Nat = one b,
+         λ (_: Nat, _: Nat, _: Idx N, _: «Rn; Bool», _: PackOrd Rn, b: Nat): Nat = one b, λ (_: Idx N, _: StageLay Rn, b: Nat): Nat = one b, λ (_: Idx N, b: Nat): Nat = one b,
          λ (_: Nat, _: Nat, a: Nat, b: Nat): Nat = one (core.nat.add (a, b))) t;
 
 /// `post` with its epilogue inputs as a map over a tile of the result: the cells `cells` gives for the coordinates below `ext`.
@@ -2742,7 +2753,7 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                 let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
                 ((buffer.free (Rp, sp, Ts#slot) (m, p), m)#(0 < v#sn), dst)›, λ (_: []): [mem.M 0, D] = k st);
 
-    let exec_stage = λ (slot: Idx N, k: Body): Body =
+    let exec_stage = λ (slot: Idx N, lay: StageLay Rn, k: Body): Body =
         λ (st: State): [mem.M 0, D] =
             levels_slot @N @[mem.M 0, D] (slot, ‹slot: N; λ (_: []): [mem.M 0, D] =
                 let (axes, vs, m, dst) = st;
@@ -2750,7 +2761,21 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                 let v = vs#slot;
                 // Both arms are built, so each takes `k` and PE unfolds the body only in the chosen one.
                 let arm = match v#prod with
-                    | Plain _ => λ (k: Body): [mem.M 0, D] = k st
+                    | Plain _ =>
+                        // The slot's own buffer seen in another row-major shape holds every element at its address, so it is read there without a copy once the slot's map is the layout's behind the reshape.
+                        λ (k: Body): [mem.M 0, D] =
+                            let r2    = lay#r;
+                            let s2    = lay#s;
+                            let to    = lay#map;
+                            let cells = vec.fold.r @(Nat, Idx (v#r)) @(v#r) (λ (i: Idx (v#r), acc: Nat): Nat = core.nat.mul (acc, (v#s)#i)) (‹i: v#r; i›, 1);
+                            let held  = vec.fold.r @(Nat, Idx r2) @r2 (λ (i: Idx r2, acc: Nat): Nat = core.nat.mul (acc, s2#i)) (‹i: r2; i›, 1);
+                            let same  = aff_same @(Rn, v#r) (aff_canonical (v#aff),
+                                aff_digits_in @(Rn, v#r) (Sr, aff_compose @(Rn, r2, v#r) (reshape_aff @(v#r, r2) (v#s, s2), to)));
+                            let ok    = core.select (0 < r2, refly.check (core.select (v#own, core.select (cells == held, same, ff), ff), tt,
+                                "SchedTree: a Stage's layout must read the slot's own buffer where its map does"), ff);
+                            let v2    = (r2, s2, ‹Rn; 1›, v#q, levels_plain @Rn (r2, to), buffer.alias (r2, s2, Ts#slot) (v#r, v#s, v#data), to,
+                                         (Prod (r2, Ts#slot))#Plain, aff_reads @(Rn, r2) to, aff_linear @(Rn, r2) to, v#sn, v#store, tt) inj LevelsView (Rn, Ts#slot);
+                            ((λ (_: []): [mem.M 0, D] = k st, λ (_: []): [mem.M 0, D] = k (st#views#slot ← v2))#(ok)) ()
                     | Fill make =>
                         λ (k: Body): [mem.M 0, D] =
                             let at   = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
@@ -2822,7 +2847,7 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             | Split n   => exec_split (n#d, n#ts, n#mode, eval (n#body))
             | Reduce n  => exec_reduce (n#d, n#w, eval (n#body))
             | Pack n    => exec_pack (n#d, n#w, n#slot, n#dep, n#ord, eval (n#body))
-            | Stage n   => exec_stage (n#slot, eval (n#body))
+            | Stage n   => exec_stage (n#slot, n#lay, eval (n#body))
             | Alloc n   => exec_alloc (n#slot, n#body, eval (n#body))
             | Switch n  => exec_switch (n#d, n#c, eval (n#small), eval (n#big));
 
@@ -3030,7 +3055,7 @@ anx lam pe_select {nis rn ro: Nat}
 /// `M` and `N` are the last two parallel loops and `K` the reduction loop; slot `a` reads `M` and the other slot `N` (at unit stride iff `unit_b`), and the loops before `M` run one at a time.
 /// `fuse#i` stages slot `i`'s producer, at most one of them: `1` one without a contraction, `2` a contraction; per band only if `cheap` allows it, else once at the root.
 /// `dyn_k = 1` gives the `K` loop a run-time tail, which halves the code of a shape whose `K` leaves one at 1–3% speed (251×257×263, 1021×1031×1033).
-anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool»): SchedTree (2, Rn) =
+anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, lay_a: StageLay Rn, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool»): SchedTree (2, Rn) =
     let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _, pack_a_o) = cpu_knobs ();
     let m_ax  = Ro - 2;
     let n_ax  = Ro - 1;
@@ -3113,7 +3138,9 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
     // Panels keep their own allocation: hoisting it measured no faster, and at 512³ clang then spills in the micro-kernel (Zen 5).
     let tree = (build keep_b, sched_switch @(2, Rn) (m_ax, 16 * mr + 1, build tt, build ff))#(m_dyn);
     let held = λ (i: Idx 2, t: SchedTree (2, Rn)): SchedTree (2, Rn) = (t, sched_alloc @(2, Rn) (i, t))#(fuse#i != 0);
-    held (0₂, held (1₂, tree));
+    let tree = held (0₂, held (1₂, tree));
+    // The rows operand read behind a reshape (a convolution's weights) is seen in the shape that makes its map affine again.
+    (tree, sched_stage_lay @(2, Rn) (a, lay_a, tree))#(core.select (fuse#(a) == 0, 0 < lay_a#r, ff));
 
 /// The tree for a map-reduce over `Rn` loops, `Ro` of them parallel, that is not a contraction; `red_unit` and `out_unit` tell whether every input reads the innermost and the last output loop at unit stride, and the output is contiguous along loop `wdim` while an input is along `rdim`.
 /// A leaf accumulates a row along the last output loop when only that one is contiguous or the reduction is a short window, and otherwise splits a contiguous reduction loop into `lanes` partial accumulators when its combiner has a merge (`lanes > 1`).
@@ -3176,8 +3203,8 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
     (base, held)#(any)
 
 /// `cpu_tree` for a box of the given sizes, `dyn` those known only at run time.
-anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
-    cpu_tree (Rn, Ro) (bytes, a, dep, unit_b, step_b, per_b, sizes, dyn, fuse, cheap);
+anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, lay_a: StageLay Rn, fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
+    cpu_tree (Rn, Ro) (bytes, a, dep, unit_b, step_b, per_b, lay_a, sizes, dyn, fuse, cheap);
 
 /// A map-reduce whose output loops come first as the producer of a slot: it computes the box `(lo, ext)`
 /// of its output with `run_levels` over the loops starting at `lo`, tiled by `tree_of` the static bounds of the box and its run-time extents.
