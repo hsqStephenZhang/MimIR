@@ -6,8 +6,8 @@
 
 // A concat is a kernel, so what it joins stays on the device.
 // CHECK: 3 kernels: 1 copy their result to the host
-// HOST-COUNT-1: call i32 @cuMemcpyDtoH_v2
-// HOST-NOT: call i32 @cuMemcpyDtoH_v2
+// HOST-COUNT-1: call i32 @mim_cu_copy_to_host
+// HOST-NOT: call i32 @mim_cu_copy_to_host
 plugin tensor;
 plugin core;
 plugin math;

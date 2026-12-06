@@ -224,7 +224,6 @@ constexpr auto Cu_Mem_Free            = "cuMemFree_v2";
 constexpr auto Cu_Mem_Free_Async      = "cuMemFreeAsync_ptsz";
 constexpr auto Cu_Memcpy_Htod         = "cuMemcpyHtoD_v2";
 constexpr auto Cu_Memcpy_Htod_Async   = "cuMemcpyHtoDAsync_v2_ptsz";
-constexpr auto Cu_Memcpy_Dtoh         = "cuMemcpyDtoH_v2";
 constexpr auto Cu_Memcpy_Dtoh_Async   = "cuMemcpyDtoHAsync_v2_ptsz";
 constexpr auto Cu_Memset_D8           = "cuMemsetD8_v2";
 constexpr auto Cu_Module_Load_Fatbin  = "cuModuleLoadFatBinary";
@@ -665,7 +664,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         if (is_async)
             declare("i32 @{}(ptr, i64, i64, ptr)", Cu_Memcpy_Dtoh_Async);
         else
-            declare("i32 @{}(ptr, i64, i64)", Cu_Memcpy_Dtoh);
+            declare_rt("i32 @mim_cu_copy_to_host(ptr, i64, i64)");
 
         auto type      = copy_to_host->decurry()->arg();
         World& w       = type->world();
@@ -683,7 +682,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
             copy_res    = bb.assign(name + "res", "call i32 @{}(ptr {}, i64 {}, i64 {}, ptr {})", Cu_Memcpy_Dtoh_Async,
                                     host_ptr, dev_ptr, size, stream);
         } else
-            copy_res = bb.assign(name + "res", "call i32 @{}(ptr {}, i64 {}, i64 {})", Cu_Memcpy_Dtoh, host_ptr,
+            copy_res = bb.assign(name + "res", "call i32 @mim_cu_copy_to_host(ptr {}, i64 {}, i64 {})", host_ptr,
                                  dev_ptr, size);
 
         emit_cu_error_handling(bb, copy_res);
@@ -1111,7 +1110,8 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
             value    = bb.assign(dst, "insertvalue [4 x float] {}, float {}, {}", value, f, i);
         }
         return value;
-    } else if (Axm::isa<gpu::mma_m16n8k8_tf32>(def)) {
+    } else if (Axm::isa<gpu::mma_m16n8k8_tf32>(def) || Axm::isa<gpu::mma_m16n8k8_tf32_raw>(def)) {
+        bool raw               = Axm::isa<gpu::mma_m16n8k8_tf32_raw>(def);
         auto [m1_def, a, b, c] = def->as<App>()->args<4>();
         emit_unsafe(m1_def);
         auto v_a = emit(a), v_b = emit(b), v_c = emit(c);
@@ -1120,9 +1120,10 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto round = [&](const std::string& v, u64 n, std::string_view tag) {
             for (u64 i = 0; i != n; ++i) {
                 auto x = bb.assign(std::format("{}.{}{}", name, tag, i), "extractvalue [{} x float] {}, {}", n, v, i);
-                operands.push_back(
-                    "i32 "
-                    + bb.assign(std::format("{}.{}{}t", name, tag, i), "call i32 @llvm.nvvm.f2tf32.rna(float {})", x));
+                auto t = std::format("{}.{}{}t", name, tag, i);
+                operands.push_back("i32 "
+                                   + (raw ? bb.assign(t, "bitcast float {} to i32", x)
+                                          : bb.assign(t, "call i32 @llvm.nvvm.f2tf32.rna(float {})", x)));
             }
         };
         round(v_a, 4, "a");
@@ -1359,6 +1360,28 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto type = convert(er->type());
         auto func = er.id() == math::er::f ? "__nv_erf"s : "__nv_erfc"s;
         func += ll::detail::math_suffix(er->type());
+        declare("{} @{}({})", type, func, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
+    } else if (auto pow = Axm::isa<math::pow>(def)) {
+        auto [a, b] = pow->args<2>([this](auto def) { return emit(def); });
+        auto type   = convert(pow->type());
+        auto func   = "__nv_pow"s + ll::detail::math_suffix(pow->type());
+        declare("{} @{}({}, {})", type, func, type, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {}, {} {})", type, func, type, a, type, b);
+    } else if (auto rt = Axm::isa<math::rt>(def); rt && rt.id() == math::rt::cb) {
+        auto arg  = emit(rt->arg());
+        auto type = convert(rt->type());
+        auto func = "__nv_cbrt"s + ll::detail::math_suffix(rt->type());
+        declare("{} @{}({})", type, func, type);
+        uses_libdevice = true;
+        return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);
+    } else if (auto gamma = Axm::isa<math::gamma>(def)) {
+        auto arg  = emit(gamma->arg());
+        auto type = convert(gamma->type());
+        auto func
+            = (gamma.id() == math::gamma::t ? "__nv_tgamma"s : "__nv_lgamma"s) + ll::detail::math_suffix(gamma->type());
         declare("{} @{}({})", type, func, type);
         uses_libdevice = true;
         return bb.assign(name, "call {} @{}({} {})", type, func, type, arg);

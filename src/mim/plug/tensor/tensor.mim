@@ -766,6 +766,27 @@ axm cpu_knobs: [] → «12; Nat», normalize_cpu_knobs;
 /// `reassoc` charges its costs in units of the same width, so schedules and cost model agree on the target.
 axm vec_width: [d: Nat] → Nat, normalize_vec_width;
 ///
+/// ## Scan
+///
+/// ### scan
+///
+/// Applies `step` from left to right over the leading axis, carrying `S` from one position to the next and writing each yielded slice at the current position.
+/// This is the tensor-level primitive behind the recurrent operators; `lower_to_mem` turns it into one loop whose output buffer and state are loop-carried.
+///
+/// ```python
+/// output = empty(n)
+/// state = initial_state
+/// for i in range(n):
+///     output[i], state = step(input[i], state)
+/// return output, state
+/// ```
+///
+axm scan: {T S: *, n rx ry: Nat}
+        → [sx: «rx; Nat», sy: «ry; Nat»]
+        → [step: Cn [Tensor rx sx T, S, Cn [Tensor ry sy T, S]]]
+        → [input: Tensor (core.nat.add (1, rx)) (vec.cat ((n,), sx)) T, initial_state: S]
+        → [Tensor (core.nat.add (1, ry)) (vec.cat ((n,), sy)) T, S];
+///
 /// ## Tiling
 ///
 /// Tiling, strip-mining and schedule selection are implemented entirely in the frontend IR, with

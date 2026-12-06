@@ -49,6 +49,7 @@ private:
 
     const Def* lower_map_reduce_post(const App*);
     const Def* lower_rows(const App*);
+    const Def* lower_attn(const App*);
     const Def* lower_pad(const App*);
     const Def* lower_concat(const App*);
 
@@ -56,6 +57,7 @@ private:
     static std::string_view keeps_on_host(const App* app);
     void escape(const Def*);
     void fold_rows();
+    void fold_attn();
     Pos position(const App*);
     /// Puts the operands @p bufs of the old @p app and an output of type @p out_ty on the device.
     Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty);
@@ -71,7 +73,15 @@ private:
     DefMap<const Def*> mirrors_;
     /// Elementwise kernel ↦ the row reductions and maps, in order, that it computes itself.
     DefMap<fe::Vector<const App*>> rows_;
-    DefSet folded_;                    ///< The members of `rows_`, which launch nothing.
+    DefSet folded_; ///< The members of `rows_` and `attn_`, which launch nothing.
+    /// The operations of a softmax attention that the kernel of its second contraction computes itself.
+    struct Attn {
+        const App* qk;
+        const App* max;
+        const App* sum;
+        const App* cells;
+    };
+    DefMap<Attn> attn_;
     fe::Vector<std::string> resident_; ///< Name prefixes of the parameters that `-X gpu:resident` keeps on the device.
     bool resident(const Def* buf) const;
 };
