@@ -685,7 +685,7 @@ public:
         for (; j != 0; --j) {
             auto l = digit(j - 1, size);
             if (!l || l->coefs != form->coefs || l->offset != form->offset) break;
-            size *= shape[j - 1];
+            if (!mul_to(size, shape[j - 1])) return {};
         }
         if (j == m - 1 || size == 0) return {};
         auto rest = Lin{std::vector<u64>(extents_.size(), 0), form->offset % size};
@@ -694,13 +694,21 @@ public:
             if (form->coefs[i] % size == 0) continue;
             if (!extents_[i] || *extents_[i] == 0) return {};
             rest.coefs[i] = form->coefs[i];
-            hi += form->coefs[i] * (*extents_[i] - 1);
+            if (!add_span(hi, form->coefs[i], *extents_[i])) return {};
         }
         if (hi >= size) return {};
         return std::pair{j, emit(rest)};
     }
 
 private:
+    // An overflow leaves the form unproven, so that callers keep the row or copy.
+    static bool add_to(u64& x, u64 y) { return !__builtin_add_overflow(x, y, &x); }
+    static bool mul_to(u64& x, u64 y) { return !__builtin_mul_overflow(x, y, &x); }
+    static bool add_span(u64& hi, u64 coef, u64 extent) {
+        auto span = coef;
+        return mul_to(span, extent - 1) && add_to(hi, span);
+    }
+
     static const Inj* decode(const Def* e) {
         auto name = e->isa<Name>();
         return name ? name->op()->isa<Inj>() : nullptr;
@@ -741,8 +749,8 @@ private:
                 auto x = lin(v->proj(2, 0)), y = lin(v->proj(2, 1));
                 if (!x || !y) return {};
                 for (size_t i = 0; i != extents_.size(); ++i)
-                    res.coefs[i] = x->coefs[i] + y->coefs[i];
-                res.offset = x->offset + y->offset;
+                    if (!add_to(res.coefs[i] = x->coefs[i], y->coefs[i])) return {};
+                if (!add_to(res.offset = x->offset, y->offset)) return {};
                 return res;
             }
             case E::Mul:
@@ -753,8 +761,8 @@ private:
                 if (!x || !c) return {};
                 if (inj->index() == E::Mul) {
                     for (auto& coef : x->coefs)
-                        coef *= *c;
-                    x->offset *= *c;
+                        if (!mul_to(coef, *c)) return {};
+                    if (!mul_to(x->offset, *c)) return {};
                     return x;
                 }
                 if (*c == 0) return {};
@@ -768,7 +776,7 @@ private:
                     } else {
                         if (!extents_[i] || *extents_[i] == 0) return {};
                         rem.coefs[i] = x->coefs[i];
-                        hi += x->coefs[i] * (*extents_[i] - 1);
+                        if (!add_span(hi, x->coefs[i], *extents_[i])) return {};
                     }
                 }
                 if (hi >= *c) return {};
