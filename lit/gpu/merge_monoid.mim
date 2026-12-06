@@ -1,0 +1,16 @@
+// RUN: %mim -VVV -p opt -p gpu %s 2>&1 | %FileCheck %s
+
+// A reduction merges partial results only where `tensor.monoid_of` permits, so a maximum from 0 keeps one thread per row.
+// CHECK-DAG: run (9000, 512) on GPU with gpu.simt_run (a work-item per cell, {{[0-9]+}} a work-group, NT=32)
+// CHECK-DAG: run (9001, 512) on GPU with gpu.simt_run (a work-item per cell, {{[0-9]+}} a work-group, NT=1)
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+
+extern fun from_inf (x: tensor.Tensor 2 (9000, 512) F32): tensor.Tensor 1 9000 F32 =
+    return (tensor.reduce (math.extrema.fmax 0, math.neg_inf (23, 8)) 1₂ x);
+
+extern fun from_zero (x: tensor.Tensor 2 (9001, 512) F32): tensor.Tensor 1 9001 F32 =
+    return (tensor.reduce (math.extrema.fmax 0, 0:F32) 1₂ x);

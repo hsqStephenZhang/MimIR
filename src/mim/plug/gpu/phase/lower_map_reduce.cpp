@@ -1856,43 +1856,13 @@ const App* comb_op(Lam* global_comb) {
 }
 
 /// Whether @p op_app may reassociate with `init` a valid neutral/idempotent seed, as `tensor.monoid_of` permits.
+/// `tensor.monoid_of` does not know `core.extrema` and `core.bit2`, so they keep their own rules here.
 bool merge_op(World& w, const App* op_app, const Def* To, const Def* init) {
-    auto init_bits = Lit::isa<u64>(init);
-    auto bytes_lit = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), To));
-    if (!bytes_lit) return false;
-    auto bytes = *bytes_lit;
-
-    auto is_float_zero = [&]() {
-        if (!init_bits) return false;
-        if (*init_bits == 0) return true;
-        if (bytes == 4) return *init_bits == 0x80000000ULL;
-        if (bytes == 8) return *init_bits == 0x8000000000000000ULL;
-        return false;
-    };
-    auto is_float_one = [&]() {
-        if (!init_bits) return false;
-        if (bytes == 4) return *init_bits == 0x3f800000ULL;
-        if (bytes == 8) return *init_bits == 0x3ff0000000000000ULL;
-        return false;
-    };
-
-    bool ok = false;
-    if (auto ma = Axm::isa<math::arith>(op_app)) {
-        auto mode = op_mode(op_app);
-        ok        = mode && fe::has_flag(math::Mode(*mode), math::Mode::reassoc)
-                 && ((ma.id() == math::arith::add && is_float_zero()) || (ma.id() == math::arith::mul && is_float_one()));
-    } else if (Axm::isa<math::extrema>(op_app)) {
-        ok = true; // min/max are associative, commutative and idempotent for any init.
-    } else if (auto cw = Axm::isa<core::wrap>(op_app)) {
-        ok = op_mode(op_app) == 0
-          && ((cw.id() == core::wrap::add && init_bits == 0) || (cw.id() == core::wrap::mul && init_bits == 1));
-    } else if (Axm::isa<core::extrema>(op_app)) {
-        ok = true;
-    } else if (auto b2 = Axm::isa<core::bit2>(op_app)) {
-        ok = b2.id() == core::bit2::and_ || b2.id() == core::bit2::or_
-          || (b2.id() == core::bit2::xor_ && init_bits == 0);
-    }
-    return ok;
+    if (Axm::isa<core::extrema>(op_app)) return true;
+    if (auto b2 = Axm::isa<core::bit2>(op_app))
+        return b2.id() == core::bit2::and_ || b2.id() == core::bit2::or_
+            || (b2.id() == core::bit2::xor_ && Lit::isa(init) == 0);
+    return w.app(w.app(w.annex<tensor::monoid_of>(), To), {op_app->callee(), init}) == w.lit_tt();
 }
 
 /// What a reduction by @p global_comb permits: 0 its own fold order, 1 a fixed reassociation, 2 also arrival order.
