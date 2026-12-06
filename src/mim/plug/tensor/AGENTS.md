@@ -15,9 +15,10 @@
 - `cpu_tree` packs `A` once at the root when loops before `M` are read by `B` alone (a convolution's weights against its batch and output rows), else per cache block; `-X tensor:cpu-pack-a` forces either.
   Neither operand is packed for a single row (`m_ext == 1`, a depthwise convolution); a dense convolution with fewer rows than `mr` still packs.
 - A direct convolution's register tile in `generic_tree` is two vectors wide and `mr` rows high, and the narrower pieces of a row jam `2 * mr` rows: fewer than sixteen independent accumulators leave the FMA ports idle (Zen 5).
-- A `B` that needs packing only for its stride along `N` (a convolution's window over a flattened output) is packed as one panel as wide as `N` (`wide_b`); the view then reads it like the slot itself, so later splits cut it anywhere.
+- A `B` that reads `N` as a flattened loop (`flat_b` from `aff_flat_raw`: a convolution's window over a flattened output) is packed as one panel as wide as `N` (`wide_b`); the view then reads it like the slot itself, so later splits cut it anywhere.
   Its fill walks the flattened loop row by row (`aff_period`), which keeps the reads contiguous.
   Do not use that fill for narrow panels: its scattered writes cost 1×1 convolutions 20–70 %.
+  Do not widen the panel of a `B` that is merely strided along `N` (a linear layer's transposed weights): its fill walks the columns of the weights, which cost an MLP a factor of 4.
 
 ## `reassoc`
 

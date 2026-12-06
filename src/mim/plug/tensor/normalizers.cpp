@@ -487,12 +487,14 @@ Selection pick_rule(const App* callee, bool final, bool bounded, bool kernel = f
     }
     auto lit_ext  = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)).has_value()); });
     auto zero_ext = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)) == 0); });
-    auto reads = DefVec(nis), units = DefVec(nis);
+    auto reads = DefVec(nis), units = DefVec(nis), flats = DefVec(nis);
     for (size_t i = 0; i != nis; ++i) {
         auto R    = mr.Ris->proj(nis, i);
         reads[i]  = w.app(w.app(w.annex<tensor::aff_reads_raw>(), {mr.Rn, R}), affs[i]);
         auto unit = w.app(w.annex<tensor::aff_unit_raw>(), {mr.Rn, R});
         units[i]  = w.tuple(DefVec(rn, [&](size_t d) { return w.app(unit, {affs[i], w.lit_idx(rn, d)}); }));
+        auto flat = w.app(w.annex<tensor::aff_flat_raw>(), {mr.Rn, R});
+        flats[i]  = w.tuple(DefVec(rn, [&](size_t d) { return w.app(flat, {affs[i], w.lit_idx(rn, d)}); }));
     }
     // Only `Generic` asks for a monoid, and it is selected under `final` alone.
     auto merge = reduce_monoid(mr.comb, mr.init);
@@ -504,7 +506,7 @@ Selection pick_rule(const App* callee, bool final, bool bounded, bool kernel = f
                            w.lit_bool(merge != nullptr), w.lit_bool(bounded)});
     sel      = w.app(w.app(sel, w.tuple(lit_ext)), w.tuple(zero_ext));
     sel      = w.app(sel, {w.lit_bool(loops.has_value()), w.tuple(lv), w.tuple(eq)});
-    auto rule = w.app(w.app(sel, w.tuple(reads)), w.tuple(units));
+    auto rule = w.app(w.app(w.app(sel, w.tuple(reads)), w.tuple(units)), w.tuple(flats));
     // Facts that are no literals leave the rule open; a lowering takes them as failed.
     if (!rule->isa<Name>()) {
         if (final) w.log().w("pe_select stays stuck on literal facts of the map-reduce over {}", mr.Sr);
@@ -523,8 +525,8 @@ const Def* pe_cpu_plan(const App* callee, PeCpu* plan, bool final) {
     if (!sel.decided) return final ? w.lit_ff() : nullptr;
     auto cpu = sel.as(PeRule_ctor::Cpu);
     if (!cpu) return w.lit_ff();
-    auto [a, dep, unit_b] = cpu->projs<3>();
-    if (plan) *plan = {sel.bytes, a, dep, unit_b, sel.maps};
+    auto [a, dep, unit_b, flat_b] = cpu->projs<4>();
+    if (plan) *plan = {sel.bytes, a, dep, unit_b, flat_b, sel.maps};
     return w.lit_tt();
 }
 

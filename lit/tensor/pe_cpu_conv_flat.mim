@@ -3,6 +3,9 @@
 // A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts.
 // CHECK: Pack 2, 196, 1,
 // CHECK: Split 2, 32, Fixed
+
+// Transposed weights are strided but not flattened along the output, so they keep their narrow panels.
+// CHECK: Pack 1, 32, 1,
 plugin tensor;
 plugin core;
 plugin math;
@@ -12,3 +15,6 @@ let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.
 
 extern fun flat (x: tensor.Tensor 4 (1, 4, 14, 14) F32, w: tensor.Tensor 4 (8, 4, 3, 3) F32): tensor.Tensor 4 (1, 8, 14, 14) F32 =
     return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
+
+extern fun linear (x: tensor.Tensor 2 (16, 48) F32, w: tensor.Tensor 2 (40, 48) F32): tensor.Tensor 2 (16, 40) F32 =
+    return (tensor.product_2d R (x, tensor.transpose_2d w));

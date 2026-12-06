@@ -174,6 +174,7 @@ struct PeCpu {
     const Def* a;      ///< `Idx 2`: the input that reads the `M` loop.
     const Def* dep;    ///< `«2; «Rn; Bool»»`: whether each input reads each loop.
     const Def* unit_b; ///< `Bool`: whether the other input reads the `N` loop at unit stride.
+    const Def* flat_b; ///< `Bool`: whether the other input reads the `N` loop as a flattened loop.
     const Def* maps;   ///< `«i: 2; tensor.Aff (Rn, Ris#i)»`: each input's access map as data.
 };
 
