@@ -175,8 +175,9 @@ struct PeCpu {
     const Def* dep;    ///< `«2; «Rn; Bool»»`: whether each input reads each loop.
     const Def* unit_b; ///< `Bool`: whether the other input reads the `N` loop at unit stride.
     const Def* step_b; ///< `Nat`: the stride of the other input's last coordinate along the `N` loop, `0` if an earlier
-                       ///< one moves with it.
-    const Def* maps;   ///< `«i: 2; tensor.Aff (Rn, Ris#i)»`: each input's access map as data.
+    const Def* per_b; ///< `Nat`: the rows the other input reads the `N` loop in when it reads it flattened, else `1` or
+                      ///< `0`. one moves with it.
+    const Def* maps; ///< `«i: 2; tensor.Aff (Rn, Ris#i)»`: each input's access map as data.
 };
 
 /// The facts `tensor.run_levels` needs for a map-reduce that is not a contraction.

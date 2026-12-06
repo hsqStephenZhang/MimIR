@@ -1,14 +1,14 @@
 // RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
 
-// A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts.
-// CHECK: Pack 2, 196, 1,
+// A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts; it is filled in rows of 14.
+// CHECK: Pack 2, 196, 1, (tt, ff, tt, tt), (14,
 // CHECK: Split 2, 32, Fixed
 
 // Transposed weights step a whole row per output, so they keep their narrow panels.
-// CHECK: Pack 1, 32, 1,
+// CHECK: Pack 1, 32, 1, (ff, tt, tt), (1,
 
 // A strided window steps two cells per output column, so it gets one panel as wide as the row.
-// CHECK: Pack 3, 40, 1,
+// CHECK: Pack 3, 40, 1, (tt, tt, ff, tt, tt), (1,
 plugin tensor;
 plugin core;
 plugin math;

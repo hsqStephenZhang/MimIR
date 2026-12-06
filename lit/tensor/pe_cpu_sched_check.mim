@@ -94,6 +94,20 @@ lam probe_pack_dep (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2
         (tensor.sched_pack @(2, 3) (1, 8, 1₂, (tt, tt, tt), tensor.sched_leaf @(2, 3) 0), (4, 16, 4), (ff, ff, ff))
         (m, (a, b));
 
+// CHECK: SchedTree: a Pack's fill order must permute its fill loops
+lam probe_pack_perm (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2, (4, 16), F32)): [mem.M 0, buffer.Buf (2, (4, 16), F32)] =
+    tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((4, 4), (4, 16)))
+        ((4, 16), (4, 16, 4)) (mac, 0:F32) (λ (o: «3; affine.Index»): «2; affine.Index» = (o#0₃, o#1₃)) (ik, kj)
+        (tensor.sched_pack_ord @(2, 3) (1, 8, 1₂, (ff, tt, tt), (1, (0, 0, 2, 3)), tensor.sched_leaf @(2, 3) 0), (4, 16, 4), (ff, ff, ff))
+        (m, (a, b));
+
+// CHECK: SchedTree: a Pack fills by rows only a whole axis with a static extent that they divide
+lam probe_pack_rows (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2, (4, 16), F32)): [mem.M 0, buffer.Buf (2, (4, 16), F32)] =
+    tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((4, 4), (4, 16)))
+        ((4, 16), (4, 16, 4)) (mac, 0:F32) (λ (o: «3; affine.Index»): «2; affine.Index» = (o#0₃, o#1₃)) (ik, kj)
+        (tensor.sched_pack_ord @(2, 3) (1, 16, 1₂, (ff, tt, tt), tensor.pack_rows 3 5, tensor.sched_leaf @(2, 3) 0), (4, 16, 4), (ff, ff, ff))
+        (m, (a, b));
+
 // CHECK: SchedTree: a Leaf vectorizes a loop below Rn, or none with Rn
 lam probe_leaf_vdim (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2, (4, 16), F32)): [mem.M 0, buffer.Buf (2, (4, 16), F32)] =
     tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((4, 4), (4, 16)))

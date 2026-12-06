@@ -16,9 +16,10 @@
   Neither operand is packed for a single row (`m_ext == 1`, a depthwise convolution); a dense convolution with fewer rows than `mr` still packs.
 - A direct convolution's register tile in `generic_tree` is two vectors wide and `mr` rows high, and the narrower pieces of a row jam `2 * mr` rows: fewer than sixteen independent accumulators leave the FMA ports idle (Zen 5).
 - A `B` whose fill walks it within a cache line per step of `N` (`step_b` from `aff_step_raw`: a convolution's window, strided or over a flattened output) is packed as one panel as wide as `N` (`wide_b`); the view then reads it like the slot itself, so later splits cut it anywhere.
-  Over a flattened loop its fill walks row by row (`aff_period`), which keeps the reads contiguous.
+  Over a flattened loop `cpu_tree` asks for a fill row by row (`Pack`'s `ord`, rows of `per_b` from `aff_per_raw`), which keeps the reads contiguous; the interpreter only checks that the rows cover a whole static axis.
   Do not use that fill for narrow panels: its scattered writes cost 1×1 convolutions 20–70 %.
   Do not widen the panel of a `B` that steps a whole row per step of `N` (a linear layer's transposed weights): its fill walks the columns of the weights, which cost an MLP a factor of 4.
+  Filling such a whole-axis panel with `N` outermost (`ord` with the lane first) does not rescue it: `lin512` 0.32 → 1.27 ms.
 
 ## `reassoc`
 
