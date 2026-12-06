@@ -1,0 +1,14 @@
+// RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
+
+// A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts.
+// CHECK: Pack 2, 196, 1,
+// CHECK: Split 2, 32, Fixed
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun flat (x: tensor.Tensor 4 (1, 4, 14, 14) F32, w: tensor.Tensor 4 (8, 4, 3, 3) F32): tensor.Tensor 4 (1, 8, 14, 14) F32 =
+    return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
