@@ -1942,7 +1942,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 let (str, total) = simt_box @Rn (v#dep, bext, pad, fast);
                 let str  = refly.check (core.nat.mul (total, (1, 2)#(st#phase == 2)) <= v#sn, str, "SchedTree: a GPU Stage needs more than its Alloc holds");
                 // Runs of 4 along the loop the slot is contiguous along are one global load, and one shared store if that loop is also contiguous in the box.
-                // A run that may cross the extent loads its elements one by one, those past it not at all.
+                // A run that may cross the extent loads its elements one by one, those past it as copies of its last one, which no cell reads.
                 let w    = core.select (core.select (vw == 4, (v#dep)#inn, ff), core.nat.rem (bext#inn, 4) == 0, ff);
                 let edge = core.select ((blk#inn)#exact, ff, core.nat.rem (Sr#inn, 4) != 0);
                 let lane = (1, 4)#(w);
@@ -1965,10 +1965,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     let get = λ (_: []): [GlobalM, «4; T»] =
                         ((λ (_: []): [GlobalM, «4; T»] = (reads4#slot) (m1, x),
                           λ (_: []): [GlobalM, «4; T»] = simt_unroll @[GlobalM, «4; T»] 4 (m1, ‹4; ⊥:T›) (λ (l: Idx 4, (m1: GlobalM, r: «4; T»)): [GlobalM, «4; T»] =
-                              let xl = ‹e: Rn; core.select (core.icmp.e (e, inn), core.nat.add (x#e, core.idx2nat l), x#e)›;
-                              simt_when @[GlobalM, «4; T»] (xl#inn < Sr#inn, (m1, r), λ (m1: GlobalM, r: «4; T»): [GlobalM, «4; T»] =
-                                  let (m1, y) = (reads#slot) (m1, xl);
-                                  (m1, r#l ← y))))#(edge)) ();
+                              let xl = ‹e: Rn; core.select (core.icmp.e (e, inn), simt_min (core.nat.add (x#e, core.idx2nat l), core.nat.sub (Sr#e, 1)), x#e)›;
+                              let (m1, y) = (reads#slot) (m1, xl);
+                              (m1, r#l ← y)))#(edge)) ();
                     let one = λ (_: []): [GlobalM, «4; T»] = let (m1, x1) = (reads#slot) (m1, x); (m1, ‹4; x1›);
                     ((one, get)#(w)) ();
                 let store = λ (j: «Rn; Nat», off: Nat, m3: SharedM, v4: «4; T»): SharedM =
