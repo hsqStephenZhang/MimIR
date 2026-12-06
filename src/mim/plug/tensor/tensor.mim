@@ -3056,14 +3056,15 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
     let vl   = core.select (nat_or bytes 4 < vec_bytes, vec_bytes / nat_or bytes 4, 1);
     let mr   = nat_min 8 (core.nat.sub (regs, 4) / 2);
     let rows = core.nat.sub (Ro, 2);
-    // A row splits into power-of-two widths down from `vl`, so that every piece vectorizes.
-    let leaf = sched_leaf @(N, Rn) rows;
-    let lane = vec.fold.r @(SchedTree (N, Rn), Idx 5) @5
-        (λ (i: Idx 5, t: SchedTree (N, Rn)): SchedTree (N, Rn) =
-            let w = core.nat.div (vl, (1, 2, 4, 8, 16)#(i));
-            (t, sched_split @(N, Rn) (last, w, SplitMode#Fixed, sched_switch @(N, Rn) (last, w, t, leaf)))#(1 < w)) (‹i: 5; i›, leaf);
+    // A row splits into power-of-two widths down from two vectors, so that every piece vectorizes; a piece of one vector or less jams twice the rows, which keeps `2 * mr` independent accumulators.
+    let leaf  = sched_leaf @(N, Rn) rows;
+    let rowed = λ (w: Nat): SchedTree (N, Rn) = sched_split @(N, Rn) (rows, core.select (w < 2 * vl, 2 * mr, mr), SplitMode#Fixed, leaf);
+    let lane  = vec.fold.r @(SchedTree (N, Rn), Idx 6) @6
+        (λ (i: Idx 6, t: SchedTree (N, Rn)): SchedTree (N, Rn) =
+            let w = core.nat.div (2 * vl, (1, 2, 4, 8, 16, 32)#(i));
+            (t, sched_split @(N, Rn) (last, w, SplitMode#Fixed, sched_switch @(N, Rn) (last, w, t, rowed w)))#(1 < w)) (‹i: 6; i›, rowed 1);
     let tile = core.select (core.select (outer, core.ncmp.ne (trial, 2), ff), core.select (1 < Ro, core.select (dyn_at rows, ff, core.select (dyn_at last, ff, tt)), ff), ff);
-    let base = (base, sched_split @(N, Rn) (rows, mr, SplitMode#Fixed, lane))#(tile);
+    let base = (base, lane)#(tile);
     // Fused producers are staged per band of the first loop that fills half the cache, so their inputs stay in it, or once outside the bands where `cheap` forbids it.
     let row    = vec.fold.r @(Nat, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d == 0, acc, core.nat.mul (acc, sizes#d))) (‹d: Rn; d›, nat_or bytes 4);
