@@ -1,0 +1,38 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/split_ordered_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/split_ordered_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=AAM
+// RUN: %if system-linux && cuda %{ clang++ -O2 -DTF32 %S/split_ordered_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
+
+// A sum whose addition does not reassociate splits its reduction into parts that a second kernel adds in order, so that every run gives the same bits.
+// One that reassociates (`math.mode.fast`) adds its parts into the output in arrival order.
+// CHECK-COUNT-1: sum the 16 parts of the contraction over (49, 512, 4608) in order
+// CHECK-NOT: sum the
+// DEV-DAG: define ptx_kernel void @mapReducePartSumKernel
+// DEV-DAG: atomicrmw fadd
+// TREE-COUNT-2: on GPU with gpu.simt_run ({{.*}}split=16)
+// TREE-COUNT-1: sum the 16 parts
+// AAM-COUNT-2: on GPU with gpu.aam_run ({{.*}}split=
+// AAM-COUNT-1: sum the {{[0-9]+}} parts of the contraction over (49, 512, 4608) in order
+// EXEC: ordered: 4 runs identical
+// EXEC: all split sums passed
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let Q: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.fast, math.arith.mul math.mode.fast);
+
+extern fun gemm_ord (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_fast (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d Q (a, b));
