@@ -12,6 +12,10 @@
 - A tree stages a producer per band only where `tensor.stage_cheap` allows it, else once outside the bands: a broadcast slot would otherwise be computed again in every band.
 - In library code, never index a tuple whose element types differ (`is#i` for `is: «i: n; Buf (r, S#i, T)»`): once `n` is a literal the tuple type becomes a sigma and `is#i` no longer has type `Buf (r, S#i, T)`.
   Wrap the elements in a nominal record whose shape is a field (`tensor.Slab`, `LevelsView`) and fold over the records themselves, passed as a parameter; a `let` annotation does not let a field resolve.
+- `cpu_tree` packs `A` once at the root when loops before `M` are read by `B` alone (a convolution's weights against its batch and output rows), else per cache block; `-X tensor:cpu-pack-a` forces either.
+  Neither operand is packed for a single row (`m_ext == 1`, a depthwise convolution); a dense convolution with fewer rows than `mr` still packs.
+- A direct convolution's register tile in `generic_tree` is two vectors wide and `mr` rows high, and the narrower pieces of a row jam `2 * mr` rows: fewer than sixteen independent accumulators leave the FMA ports idle (Zen 5).
+- A pack fill that walks a flattened loop row by row was measured and dropped: LLVM already folds `(p / ow) * ow + p % ow` for an unpadded input, and the scattered writes cost 1×1 convolutions 20–70 %.
 
 ## `reassoc`
 
