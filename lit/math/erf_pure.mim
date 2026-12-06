@@ -1,0 +1,13 @@
+// RUN: %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim
+// RUN: %FileCheck %s --input-file=%t.ll
+
+// `erf` sets no `errno`, so its declaration is pure and a loop over it can go through a vector math library; `erfc` may underflow.
+// CHECK-DAG: declare float @erff(float) nounwind willreturn memory(none)
+// CHECK-DAG: declare float @erfcf(float){{$}}
+plugin math;
+
+let F32 = math.F32;
+
+extern fun erf_f32 (x: F32): F32 = return (math.er.f 0 x);
+
+extern fun erfc_f32 (x: F32): F32 = return (math.er.fc 0 x);

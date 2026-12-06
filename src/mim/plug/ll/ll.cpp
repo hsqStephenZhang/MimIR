@@ -1086,7 +1086,8 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         auto t = convert(er->type());
         auto f = er.id() == math::er::f ? std::string("erf") : std::string("erfc");
         f += detail::math_suffix(er->type());
-        declare("{} @{}({})", t, f, t);
+        // `erf` sets no `errno`; declared pure, a loop over it vectorizes through a vector math library.
+        declare("{} @{}({}){}", t, f, t, er.id() == math::er::f ? " nounwind willreturn memory(none)" : "");
         return bb.assign(name, "tail call {} @{}({} {})", t, f, t, a);
     } else if (auto gamma = Axm::isa<math::gamma>(def)) {
         auto a        = emit(gamma->arg());
