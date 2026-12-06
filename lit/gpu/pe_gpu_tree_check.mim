@@ -1,0 +1,41 @@
+// RUN: %mim %s -o - 2>&1 | %FileCheck %s
+// RUN: %mim -X refly:strict=1 %s -o %t.mim > %t.log 2>&1; test $? -ne 0
+// RUN: %FileCheck %s --check-prefix=STRICT --input-file=%t.log
+
+// GPU SchedTrees that the interpreters cannot run are rejected while PE unfolds them.
+// STRICT: error: SchedTree: a GPU tree takes more shared memory than a work-group has
+plugin gpu;
+plugin core;
+plugin math;
+plugin tensor;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let T   = tensor.SchedTree (2, 3);
+fun mac (m: gpu.GlobalM, acc: F32, (x y: F32))@tt: [gpu.GlobalM, F32] =
+    return (m, math.arith.add 0 (acc, math.arith.mul 0 (x, y)));
+lam rd (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, F32] = (m, 0:F32);
+lam rd4 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›);
+lam wr (m: gpu.GlobalM, _: «2; Nat», _: F32): gpu.GlobalM = m;
+lam wr4 (m: gpu.GlobalM, _: «2; Nat», _: «4; F32»): gpu.GlobalM = m;
+let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1) (mac, 0:F32, gpu.simt_take @F32)
+    ((rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
+
+lam ptr16 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, gpu.GlobalPtr F16] = (m, ⊥:(gpu.GlobalPtr F16));
+lam wr2 (m: gpu.GlobalM, _: «2; Nat», _: «2; F32»): gpu.GlobalM = m;
+let tc = gpu.tc_run @(2, F16, 2, 3) ((512, 512, 512), 0, 2, 0) (gpu.mma_m16n8k16_f16, gpu.wgmma_f16)
+    ((ptr16, ptr16), ⊥:«2; gpu.GlobalPtr «16; I64»», ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr2);
+
+// CHECK-NOT: SchedTree
+lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 1, 512, tt)) (m1, m3, g, i);
+lam probe_tc_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, tt)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a GPU tree takes more shared memory than a work-group has
+lam probe_simt_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (gpu.simt_gemm_tree 3 (256, 256, 128, 16, 16, 1, 512, ff)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a Tensor Core tree takes more shared memory than a work-group has
+lam probe_tc_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (gpu.tc_gemm_tree 3 (256, 256, 256, 2, 4, ff)) (m1, m3, g, i);

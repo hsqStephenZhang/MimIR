@@ -1536,6 +1536,9 @@ nom SimtView (Rn: Nat, T: *) = [
     boff:   Nat,
 ];
 
+/// The bytes of shared memory a work-group may take, the opt-in maximum of sm_90.
+let smem_max = 232448;
+
 /// The strides of a box over the loops `dep` with extents `ext`, and its size: loop `fast` (or the last of `dep` if it does not read `fast`) is contiguous
 /// with rows padded by `pad`, the others follow in loop order.
 lam simt_box {Rn: Nat} (dep: «Rn; Bool», ext: «Rn; Nat», pad fast: Nat): [«Rn; Nat», Nat] =
@@ -1675,9 +1678,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     // Below a `Piped` split of loop `pd` into tiles of `pts`, `phase` is 1 while staging its first tile and 2 while running one from buffer `buf`,
     // after which `next` says whether a next tile follows; it is 0 elsewhere.
     // `pend` holds the commits of the next tile the `Stage`s above have loaded, which the last of them runs, in the order of their loads.
-    // `again` says that an enclosing loop runs the tree below once more, so a `Stage` may fill its box again.
+    // `again` says that an enclosing loop runs the tree below once more, so a `Stage` may fill its box again, and `smem` are the bytes of shared memory the `Alloc`s above take.
     let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Regs, dirty synced part: Bool, phase buf: Nat, next: Bool, pd pts: Nat,
-                 pend: SharedM → SharedM, again: Bool];
+                 pend: SharedM → SharedM, again: Bool, smem: Nat];
     let Out   = [GlobalM, SharedM, Regs];
     let Body  = State → Out;
     let out_d = ‹e: Rn; core.idx2nat e < Ro›;
@@ -1716,7 +1719,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         nest (0, m1);
 
     let exec_leaf = λ (st: State): Out =
-        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _, _) = st;
+        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _, _, _) = st;
         let moved = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc))
             (‹i: N; vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
                 core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, ff)›, ff);
@@ -1924,12 +1927,14 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 let n = simt_need @(N, Rn) (Ro, slot, v#dep, v#inner, pad, vw)
                     (exts (st#blk), ‹e: Rn; (st#ax#e)#bound›, ‹e: Rn; 1 < (st#ax#e)#run›, ff, sub);
                 let T = Ts#slot;
+                let used = core.nat.add (st#smem, core.nat.mul (simt_up (core.nat.mul (n, core.trait.size T), 16), 16));
+                let used = refly.check (used <= smem_max, used, "SchedTree: a GPU tree takes more shared memory than a work-group has");
                 let held = λ (k: Body): Out =
                     fun body (m1: GlobalM, m3: SharedM, acc: Regs)@tt: Out =
                         ret (m3, sp) = mem.slot («n; T», addr_space_shared) $ m3;
                         let v2 = (v#dep, v#inner, n, sp, ff, v#blo, v#bstep, v#bext, v#bepoch, v#fast, 0) inj SimtView (Rn, T);
                         let vs = st#views;
-                        return (k (mems (st#views ← (vs#slot ← v2), m1, m3, acc)));
+                        return (k (mems ((st#views ← (vs#slot ← v2))#smem ← used, m1, m3, acc)));
                     cps.cps2ds body (st#gm, st#sm, st#acc);
                 ((held, λ (k: Body): Out = k st)#(n == 0)) k›, λ (_: []): Out = k st);
 
@@ -2053,7 +2058,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
-    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0, λ (h: SharedM): SharedM = h, ff);
+    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0, λ (h: SharedM): SharedM = h, ff, 0);
     let (m1, m3, _) = scope (sched, eval sched, st0);
     (m1, m3);
 
@@ -2929,6 +2934,31 @@ lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», piped: Bool, t: tensor.
         | Alloc n  => go (caps, piped, n#body)
         | Switch n => go (caps, piped, n#big);
 
+/// The bytes of shared memory the `Alloc`s of `t` take with slot `i`'s rows along loop `outer#i` and elements of `esz` bytes along `inner#i`, and the mbarriers of a TMA ring.
+lam tc_smem {N Rn: Nat} (tma: Bool, stages esz: Nat, outer inner: «N; Nat») (caps: «Rn; Nat», t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): Nat =
+    let go  = λ (caps: «Rn; Nat», b: tensor.SchedTree (N, Rn)): Nat = tc_smem @(N, Rn) (tma, stages, esz, outer, inner) (caps, b);
+    let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
+    let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
+    match t with
+        | Leaf _   => 0
+        | Split n  =>
+            let cut = at (n#d, simt_min (cap (n#d), n#ts));
+            let res = match n#mode with
+                | Grid _    => go (at (n#d, n#ts), n#body)
+                | Threads _ => go (caps, n#body)
+                | Piped _   => core.nat.add (go (cut, n#body), core.select (tma, core.nat.mul (stages, 16), 0))
+                | Fixed _   => go (cut, n#body) | Loop _ => go (cut, n#body) | Peel _ => go (cut, n#body)
+                | Strided _ => go (caps, n#body) | Chunked _ => go (caps, n#body);
+            res
+        | Reduce n => go (caps, n#body)
+        | Pack n   => go (caps, n#body)
+        | Stage n  => go (caps, n#body)
+        | Alloc n  =>
+            let (bx, piped) = tc_box @(N, Rn) (n#slot) (caps, ff, n#body);
+            let tile = core.nat.mul (core.nat.mul (bx#(core.idx 0 Rn (outer#(n#slot))), bx#(core.idx 0 Rn (inner#(n#slot)))), esz);
+            core.nat.add (core.nat.mul (core.select (piped, stages, 1), tile), go (caps, n#body))
+        | Switch n => go (caps, n#big);
+
 /// Runs `sched` as the work-item `item` of the work-group `group` of a Tensor Core kernel over the loops of extents `Sr`.
 /// With `kind` 0 a warp multiplies by `mma_op` (`mma.sync`) from tiles that `cp.async` fills through `ptrs`; with `kind` 1 a warpgroup multiplies by `wgmma_op` from tiles that TMA fills through `maps`, 64 columns a box.
 /// `deps#i` are the loops slot `i` reads, and `inner#i` the one it is contiguous along.
@@ -3205,6 +3235,8 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     let none  = ‹i: N; (0, 0, 0, ⊥:«0; SharedPtr «0; «0; «8; T»»»», 0, outer#i, inner#i) inj TcView T›;
     let st0   = refly.check (core.select (N == 2, Rn == Ro + 1, ff), (whole, whole, none, m1, m3, acc0, 0, 0, ‹stages; 0I32›),
         "gpu.tc_run: a Tensor Core tree multiplies two slots over one reduction loop");
+    let st0   = refly.check (tc_smem @(N, Rn) (wg, stages, core.trait.size T, outer, inner) (Sr, sched) <= smem_max, st0,
+        "SchedTree: a Tensor Core tree takes more shared memory than a work-group has");
     let (m1, m3, _) = scope (sched, eval sched, st0);
     (m1, m3);
 
@@ -3582,7 +3614,7 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
     let tma   = aam_any @N ‹i: N; engine#i == 1›;
     let bytes = ‹i: N; aam_bytes (engine#i, role#i, nr#i, nc#i, esz)›;
     let count = λ (r: Nat): Nat = aam_sum @N ‹i: N; core.select (role#i == r, 1, 0)›;
-    let r1    = aam_all @3 (smem == core.nat.mul (S, core.nat.add (aam_sum @N bytes, core.select (tma, 8, 0))), smem <= 232448,
+    let r1    = aam_all @3 (smem == core.nat.mul (S, core.nat.add (aam_sum @N bytes, core.select (tma, 8, 0))), smem <= smem_max,
                             aam_all @N ‹i: N; core.nat.rem (bytes#i, core.select (engine#i == 1, 128, 16)) == 0›);
     let r2    = aam_all @3 (tx == aam_sum @N ‹i: N; core.select (engine#i == 1, bytes#i, 0)›, core.select (tma, core.select (0 < tx, tx < 1048576, ff), tt),
                             chunks == aam_sum @N ‹i: N; aam_chunks (engine#i, nr#i, nc#i, esz)›);
