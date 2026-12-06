@@ -3566,7 +3566,7 @@ anx lam aam_cert {N Rn: Nat} (Sr: «Rn; Nat», outer inner: «N; Nat», esz: Nat
 /// - 64: the work-groups are the tiles of the loops.
 /// - 128: a copy is a TMA box of 128-byte rows for a `wgmma`, or `cp.async` chunks that the work-items share evenly for an `mma.sync`.
 /// - 256: the loops are positive and countable in 32 bits, and the `Pipeline` steps along the reduction by what its leaf multiplies, with a tile for each fill it starts ahead.
-/// - 512: work-groups that split the reduction take whole runs of the `Pipeline`'s steps and merge, and a write merges only where the combiner permits arrival order.
+/// - 512: work-groups that split the reduction take whole runs of the `Pipeline`'s steps and merge, a write merges only where the combiner permits arrival order, and the combiner may reassociate, as a Tensor Core step does.
 /// - 1024: with a produced slot, one input and the produced slot are in registers, the producer's `Leaf` multiplies the input's whole 16-column steps by one tile of padded rows of as many columns,
 ///   the `Leaf` multiplies the produced slot by one tile of padded rows of whole 32-column groups, both tiles hold the `Pipeline`'s step of whole 8 rows, and a warp takes 16 rows;
 ///   without one, no slot is in registers or in padded rows, and no `Stage` fills shared memory.
@@ -3606,8 +3606,8 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
     let r9    = aam_all @4 (aam_all @Rn ‹e: Rn; core.select (0 < extent#e, extent#e < 2147483648, ff)›, axis == Ro,
                             core.select (wg, core.nat.mul (step, esz) == 128, core.select (0 < step, core.nat.rem (step, core.select (feed == 0, core.nat.mul (2, E), 8)) == 0, ff)),
                             core.select (ahead <= blocks, blocks == simt_up (grid#ki, step), ff));
-    let r10   = aam_all @2 (core.select (grid#ki < extent#ki, aam_all @3 (merge, core.nat.rem (extent#ki, grid#ki) == 0, core.nat.rem (grid#ki, step) == 0), tt),
-                            core.select (merge, order == 2, tt));
+    let r10   = aam_all @3 (core.select (grid#ki < extent#ki, aam_all @3 (merge, core.nat.rem (extent#ki, grid#ki) == 0, core.nat.rem (grid#ki, step) == 0), tt),
+                            core.select (merge, order == 2, tt), 0 < order);
     let fed   = aam_all @4 (aam_all @5 (count 1 == 1, count 2 == 1, count 3 == 1, count 4 == 1, count 5 == 0), core.select (unit == 32, core.select (esz == 4, leaf#mi == 16, ff), ff), feed != axis,
                             aam_all @N ‹i: N; core.select (role#i == 1, core.select (0 < nc#i, core.nat.rem (nc#i, 16) == 0, ff),
                                               core.select (role#i == 2, aam_all @3 (engine#i == 4, nr#i == step, nc#i == extent#(core.idx 0 Rn feed)),

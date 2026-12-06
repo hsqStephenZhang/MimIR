@@ -453,7 +453,22 @@ struct Parts {
     }
 };
 
-/// Whether `global_comb` is a canonical multiply-accumulate `return (m, acc + up(a) * up(b))` with zero `init`.
+/// The mode literal of an `op mode {…} (a, b)`.
+std::optional<nat_t> op_mode(const App* op_app) {
+    return Lit::isa(op_app->callee()->as<App>()->callee()->as<App>()->arg());
+}
+
+/// Whether a Tensor Core may run the multiply-add `add (acc, mul (…))`: it fuses them and reassociates within a step.
+bool tc_permits(const App* add, const App* mul) {
+    auto has = [](const App* op, math::Mode flag) {
+        auto mode = op_mode(op);
+        return mode && fe::has_flag(math::Mode(*mode), flag);
+    };
+    return has(add, math::Mode::contract) && has(add, math::Mode::reassoc) && has(mul, math::Mode::contract);
+}
+
+/// Whether `global_comb` is a canonical multiply-accumulate `return (m, acc + up(a) * up(b))` with zero `init` that a
+/// Tensor Core may run.
 bool is_canonical_f32_mac(Lam* global_comb, const Def* init) {
     auto init_bits = Lit::isa<u64>(init);
     if (!init_bits || (*init_bits != 0 && *init_bits != 0x80000000ULL)) return false;
@@ -476,7 +491,7 @@ bool is_canonical_f32_mac(Lam* global_comb, const Def* init) {
         return false;
 
     auto mul = Axm::isa<math::arith>(prod);
-    if (!mul || mul.id() != math::arith::mul) return false;
+    if (!mul || mul.id() != math::arith::mul || !tc_permits(res_val->as<App>(), prod->as<App>())) return false;
     auto peel = [](const Def* d) -> const Def* {
         if (auto cv = Axm::isa<math::conv>(d); cv && cv.id() == math::conv::f2f) return cv->arg();
         return d;
@@ -497,8 +512,8 @@ bool reads_other(const Def* def, const Def* var, DefSet& seen) {
     return false;
 }
 
-/// The `g` of a combiner `acc + f2f (g a) · f2f b` that reads its first input `a` only through `g`, if any, as a lam
-/// that maps `0` to `0`; `nullptr` for a plain multiply-add, and `std::nullopt` for anything else.
+/// The `g` of a combiner `acc + f2f (g a) · f2f b` that a Tensor Core may run and that reads its first input `a` only
+/// through `g`, if any, as a lam that maps `0` to `0`; `nullptr` for a plain multiply-add, and `std::nullopt` else.
 std::optional<const Def*> mac_prologue_a(World& w, Lam* global_comb, const Def* init, const Def* Ta) {
     if (is_canonical_f32_mac(global_comb, init)) return nullptr;
     auto init_bits = Lit::isa<u64>(init);
@@ -514,7 +529,7 @@ std::optional<const Def*> mac_prologue_a(World& w, Lam* global_comb, const Def* 
     auto prod     = a0 == acc_var ? a1 : a1 == acc_var ? a0 : nullptr;
     if (!prod) return std::nullopt;
     auto mul = Axm::isa<math::arith>(prod);
-    if (!mul || mul.id() != math::arith::mul) return std::nullopt;
+    if (!mul || mul.id() != math::arith::mul || !tc_permits(res_val->as<App>(), prod->as<App>())) return std::nullopt;
     auto peel = [](const Def* d) -> const Def* {
         if (auto cv = Axm::isa<math::conv>(d); cv && cv.id() == math::conv::f2f) return cv->arg();
         return d;
@@ -1038,6 +1053,7 @@ struct WgmmaPlan {
     nat_t ctas;       ///< The work-groups of a persistent kernel, or `0`.
     nat_t group;      ///< The tile rows the tiles are numbered down.
     bool tree;        ///< Run as an `Aam` tree where it has the nodes for the kernel.
+    nat_t order = 0;  ///< What the combiner permits, as `reduce_order` says.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -1321,11 +1337,12 @@ Lam* build_wgmma_kernel(World& w,
         auto tree  = w.app(w.annex<gpu::aam_wgmma_tree>(),
                            {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
         auto slots = aam_inputs(w, 2, 3, w.tuple({map_a, map_b}));
-        auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
-                                       {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff(), w.lit_nat_0()}),
-                                 slots),
-                           tree);
-        auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
+        auto cert
+            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
+                                {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff(), w.lit_nat(plan.order)}),
+                          slots),
+                    tree);
+        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr, *broken).bail();
@@ -1342,7 +1359,7 @@ Lam* build_wgmma_kernel(World& w,
         write_at->set(
             true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
         wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
-        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff(), w.lit_nat_0()});
+        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff(), w.lit_nat(plan.order)});
         wg = w.app(wg, {wgmma_op, mma_op});
         wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
                         pro, write_at});
@@ -1836,11 +1853,6 @@ const App* comb_op(Lam* global_comb) {
     const Def* other = lhs == acc_var ? rhs : rhs == acc_var ? lhs : nullptr;
     DefSet seen;
     return other && !mentions_def(other, acc_var, seen) ? op_app : nullptr;
-}
-
-/// The mode literal of an `op mode {…} (a, b)`.
-std::optional<nat_t> op_mode(const App* op_app) {
-    return Lit::isa(op_app->callee()->as<App>()->callee()->as<App>()->arg());
 }
 
 /// Whether @p op_app may reassociate with `init` a valid neutral/idempotent seed, as `tensor.monoid_of` permits.
@@ -2726,6 +2738,7 @@ AttnMaps attn_maps(const AttnParts& p) {
 
 /// Builds the kernel of a softmax attention over `tc_attn_kernel`, whose operand @p o is kernel argument `slot (o)` at
 /// the strides `strides (o)`, or the constant `value (o)` if not null; the last kernel argument is the output.
+/// @p order is what both contractions permit, as `reduce_order` says.
 Lam* build_attn_kernel(World& w,
                        const AttnMaps& am,
                        const std::function<size_t(AttnOpnd)>& slot,
@@ -2738,6 +2751,7 @@ Lam* build_attn_kernel(World& w,
                        nat_t BM,
                        nat_t BN,
                        nat_t Stages,
+                       nat_t order,
                        Defs arg_tys,
                        const Grid& grid) {
     auto global_ty = w.annex<gpu::GlobalM>();
@@ -2874,10 +2888,11 @@ Lam* build_attn_kernel(World& w,
         auto inner   = w.tuple({four, four, w.lit_nat(2), three});
         auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
         auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
-        auto cert = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
-                                      {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(), w.lit_nat_0()}),
-                                slots),
-                          tree);
+        auto cert
+            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
+                                {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(), w.lit_nat(order)}),
+                          slots),
+                    tree);
         auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
         w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
@@ -2889,7 +2904,7 @@ Lam* build_attn_kernel(World& w,
                      ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
                      : w.app(w.annex<gpu::aam_red_softmax>(), exl);
         tc       = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
-        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff(), w.lit_nat_0()});
+        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff(), w.lit_nat(order)});
         tc       = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
         tc       = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                               w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
@@ -4135,7 +4150,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     };
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
         // A tree runs one tile per work-group with every warpgroup computing.
-        bool wg_tree = tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32;
+        bool wg_tree   = tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32;
+        wg_plan->order = order;
         log().i(
             "tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, Stages={}, b_k_major={}{}{}{})",
             wg_plan->dtype(), Sr,
@@ -4638,8 +4654,10 @@ const Def* LowerMapReduce::lower_attn(const App* app) {
             w.driver().arg_nat("gpu", "aam").value_or(0) != 0 ? "aam_run" : "tc_attn_kernel", BM, BN, Stages);
 
     auto arg_tys = DefVec(dptrs.size(), [&](size_t i) { return dptrs[i]->type(); });
+    auto order   = std::min(reduce_order(w, comb(parts.qk), parts.qk.To, parts.qk.init),
+                            reduce_order(w, comb(mr2), mr2.To, mr2.init));
     auto kernel  = build_attn_kernel(w, am, slot, strides, value, post(parts.qk), post(mr2), score_fn, ex, BM, BN,
-                                     Stages, arg_tys, grid);
+                                     Stages, order, arg_tys, grid);
     if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
 
     auto after = build_teardown(w, w.tuple({mr2.Ro, mr2.So, mr2.Tp}), free_dptrs, dptrs.back(), site.download, host_buf,

@@ -1,0 +1,57 @@
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:pe-wgmma=0 -X gpu:aam=1 %s 2>&1 | %FileCheck %s --check-prefix=AAM
+
+// A Tensor Core fuses a multiply-add and reassociates within a step, so only a combiner with `math.mode.contract` and `math.mode.reassoc` gets one;
+// with `contract` alone or no mode, a contraction takes the strict path, TF32 or not.
+// CHECK-DAG: tile the tf32 contraction over ‹3; i8› on GPU with gpu.tc_tiled_kernel_m16n8k16
+// CHECK-DAG: tile the f16 contraction over (i8, i8, 128) on GPU with gpu.tc_wgmma_kernel
+// CHECK-DAG: tile the contraction over (i8, i8, 255) on GPU with gpu.simt
+// CHECK-DAG: tile the contraction over (i8, i8, 254) on GPU with gpu.simt
+// CHECK-DAG: tile the contraction over (i8, i8, 120) on GPU with gpu.simt
+// CHECK-DAG: tile the contraction over (i8, i8, 112) on GPU with gpu.simt
+// AAM-DAG:   tile the tf32 contraction over ‹3; i8› on GPU with gpu.aam_run
+// AAM-DAG:   tile the f16 contraction over (i8, i8, 128) on GPU with gpu.aam_run
+// AAM-DAG:   tile the contraction over (i8, i8, 255) on GPU with gpu.simt
+// AAM-DAG:   tile the contraction over (i8, i8, 254) on GPU with gpu.simt
+// AAM-DAG:   tile the contraction over (i8, i8, 120) on GPU with gpu.simt
+// AAM-DAG:   tile the contraction over (i8, i8, 112) on GPU with gpu.simt
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+let R: tensor.Ring = (F32, 0:F32, math.arith.add ra, math.arith.mul ra);
+let C: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let N: tensor.Ring = (F32, 0:F32, math.arith.add 0, math.arith.mul 0);
+
+extern fun mm_ra (a: tensor.Tensor 2 (256, 256) F32, b: tensor.Tensor 2 (256, 256) F32): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun mm_contract (a: tensor.Tensor 2 (256, 255) F32, b: tensor.Tensor 2 (255, 256) F32): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.product_2d C (a, b));
+
+extern fun mm_strict (a: tensor.Tensor 2 (256, 254) F32, b: tensor.Tensor 2 (254, 256) F32): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.product_2d N (a, b));
+
+let map_a = tensor.proj_map @(3, 2) (0, 2);
+let map_b = tensor.proj_map @(3, 2) (2, 1);
+let map_o = tensor.proj_map @(3, 2) (0, 1);
+
+fun mac_ra (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+fun mac_contract (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add math.mode.contract (acc, math.arith.mul math.mode.contract (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+fun mac_strict (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add 0 (acc, math.arith.mul 0 (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+
+extern fun mm16_ra (a: tensor.Tensor 2 (256, 128) F16, b: tensor.Tensor 2 (128, 256) F16): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.map_reduce ((256, 256), (256, 256, 128)) @((F16, F16), (2, 2), ((256, 128), (128, 256))) (mac_ra, 0:F32) map_o (map_a, map_b) (a, b));
+
+extern fun mm16_contract (a: tensor.Tensor 2 (256, 120) F16, b: tensor.Tensor 2 (120, 256) F16): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.map_reduce ((256, 256), (256, 256, 120)) @((F16, F16), (2, 2), ((256, 120), (120, 256))) (mac_contract, 0:F32) map_o (map_a, map_b) (a, b));
+
+extern fun mm16_strict (a: tensor.Tensor 2 (256, 112) F16, b: tensor.Tensor 2 (112, 256) F16): tensor.Tensor 2 (256, 256) F32 =
+    return (tensor.map_reduce ((256, 256), (256, 256, 112)) @((F16, F16), (2, 2), ((256, 112), (112, 256))) (mac_strict, 0:F32) map_o (map_a, map_b) (a, b));
