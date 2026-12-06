@@ -1575,6 +1575,15 @@ lam simt_binding (mode: tensor.SplitMode): [Bool, Bool] =
         | Fixed _ => (ff, ff) | Loop _ => (ff, ff) | Peel _ => (ff, ff)
         | Grid _ => (tt, ff) | Threads _ => (tt, tt) | Strided _ => (tt, tt) | Chunked _ => (tt, tt) | Piped _ => (ff, ff);
 
+/// `ff` once `x` is known, so that a check of it fails only where the interpreter meets it, not in a match arm built for any node.
+lam simt_never {X: *} (x: X)@(core.pe.is_closed x): Bool = ff;
+
+/// Whether `mode` is a mode of a static extent, as every GPU loop's is: neither `Loop` nor `Peel`.
+lam simt_static (mode: tensor.SplitMode): Bool =
+    match mode with
+        | Loop _ => ff | Peel _ => ff
+        | Fixed _ => tt | Grid _ => tt | Threads _ => tt | Strided _ => tt | Chunked _ => tt | Piped _ => tt;
+
 /// Whether `t` binds any tile to work-groups or work-items.
 lam simt_binds {N Rn: Nat} (t: tensor.SchedTree (N, Rn))@(core.pe.is_closed t): Bool =
     let go = λ (b: tensor.SchedTree (N, Rn)): Bool = simt_binds @(N, Rn) b;
@@ -1807,6 +1816,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: tensor.SchedTree (N, Rn), k: Body): Body =
         let d  = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Split needs an axis below Rn");
         let ts = refly.check (0 < ts, ts, "SchedTree: a Split needs a positive tile size");
+        let ts = refly.check (simt_static mode, ts, "SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
         λ (st: State): Out =
             let a    = st#ax#d;
             let c    = a#ext;
@@ -2047,11 +2057,10 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
 
     lam eval (node: tensor.SchedTree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
-            | Leaf _   => exec_leaf
+            | Leaf v   => refly.check (v == Rn, exec_leaf, "SchedTree: a GPU Leaf vectorizes no loop, so it names Rn")
             | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
             | Reduce n => exec_reduce (n#d, n#w, n#body, eval (n#body))
-            // A GPU tree reads through `Stage`s, so a `Pack` leaves its slot as it is.
-            | Pack n   => eval (n#body)
+            | Pack n   => refly.check (simt_never n, eval (n#body), "SchedTree: a GPU tree reads through Stages, so it has no Pack")
             | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
             | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
             | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big));
@@ -3104,6 +3113,7 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: tensor.SchedTree (N, Rn), k: Body): Body =
         let d  = refly.check (d < Rn, core.idx 0 Rn d, "SchedTree: a Split needs an axis below Rn");
         let ts = refly.check (0 < ts, ts, "SchedTree: a Split needs a positive tile size");
+        let ts = refly.check (simt_static mode, ts, "SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
         let ok = match mode with
             | Strided _ => ff | Chunked _ => ff | Grid _ => tt | Threads _ => tt | Piped _ => tt | Fixed _ => tt | Loop _ => tt | Peel _ => tt;
         λ (st: State): Out =
@@ -3220,11 +3230,10 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
 
     lam eval (node: tensor.SchedTree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
-            | Leaf _   => exec_leaf
+            | Leaf v   => refly.check (v == Rn, exec_leaf, "SchedTree: a GPU Leaf vectorizes no loop, so it names Rn")
             | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
             | Reduce n => refly.check (n#w == 0, exec_leaf, "SchedTree: a Tensor Core tree has no Reduce")
-            // A Tensor Core tree reads through `Stage`s, so a `Pack` leaves its slot as it is.
-            | Pack n   => eval (n#body)
+            | Pack n   => refly.check (simt_never n, eval (n#body), "SchedTree: a GPU tree reads through Stages, so it has no Pack")
             | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
             | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
             | Switch n => refly.check (n#c == 0, eval (n#big), "SchedTree: a Tensor Core tree has no Switch");

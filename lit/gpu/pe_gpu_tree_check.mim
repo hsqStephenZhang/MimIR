@@ -39,3 +39,35 @@ lam probe_simt_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, 
 // CHECK: SchedTree: a Tensor Core tree takes more shared memory than a work-group has
 lam probe_tc_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     tc (gpu.tc_gemm_tree 3 (256, 256, 256, 2, 4, ff)) (m1, m3, g, i);
+
+// The interpreters reject what they do not run: a Pack, a Leaf that names a loop to vectorize, and a Split of a run-time extent.
+// CHECK: SchedTree: a GPU tree reads through Stages, so it has no Pack
+lam probe_simt_pack (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (tensor.sched_pack @(2, 3) (1, 8, 1₂, (ff, tt, tt), gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a GPU Leaf vectorizes no loop, so it names Rn
+lam probe_simt_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (tensor.sched_split @(2, 3) (0, 1, tensor.SplitMode#Grid, tensor.sched_leaf @(2, 3) 0)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
+lam probe_simt_loop (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (tensor.sched_seq @(2, 3) (2, 64, gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
+
+let tc_tree = λ (inner: T): T =
+    let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(2, 3) (d, ts, mode, b);
+    let t  = sp (2, 32, tensor.SplitMode#Fixed, tensor.sched_stage @(2, 3) (0₂, tensor.sched_stage @(2, 3) (1₂, inner)));
+    let t  = sp (0, 64, tensor.SplitMode#Threads, sp (1, 32, tensor.SplitMode#Threads, t));
+    let t  = tensor.sched_alloc @(2, 3) (0₂, tensor.sched_alloc @(2, 3) (1₂, t));
+    sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, t));
+
+// CHECK: SchedTree: a GPU tree reads through Stages, so it has no Pack
+lam probe_tc_pack (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (tc_tree (tensor.sched_pack @(2, 3) (1, 8, 1₂, (ff, tt, tt), tensor.sched_leaf @(2, 3) 3))) (m1, m3, g, i);
+
+// CHECK: SchedTree: a GPU Leaf vectorizes no loop, so it names Rn
+lam probe_tc_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (tc_tree (tensor.sched_leaf @(2, 3) 1)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
+lam probe_tc_peel (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (tc_tree (tensor.sched_peel @(2, 3) (2, 16, tensor.sched_leaf @(2, 3) 3))) (m1, m3, g, i);
