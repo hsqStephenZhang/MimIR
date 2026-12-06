@@ -2971,8 +2971,8 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         (λ (d: Idx Rn, acc: Nat): Nat = core.select (core.idx2nat d < m_ax, core.select (dep#b#d, core.select (dep#a#d, acc, acc + 1), acc), acc)) (‹d: Rn; d›, 0);
     let window = core.select (1 < slides, 2 * nr < n_ext, ff);
     // A strided read along `N` (a strided convolution's input) packs, so the gather happens once per panel.
-    // Fewer rows than a register tile read each element of a panel once, so packing either operand only adds a copy (a depthwise convolution).
-    let thin   = core.select (known, core.select (pack_b_o == 0, m_ext < mr, ff), ff);
+    // A single row reads each element of a panel once, so packing either operand only adds a copy (a depthwise convolution).
+    let thin   = core.select (known, core.select (pack_b_o == 0, m_ext == 1, ff), ff);
     let keep_b = core.select (swap, ff, core.select (known, core.select (pack_b_o == 0, core.select (thin, tt, core.select (unit_b, core.select (window, ff, few), ff)), pack_b_o == 2), ff));
     // With only `M` unknown, a few rows of `A` branch to an unpacked `B` at run time.
     let m_dyn  = core.select (swap, ff, core.select (dyn#(core.idx 0 Rn n_ax), ff, core.select (dyn#(core.idx 0 Rn k_ax), ff,
