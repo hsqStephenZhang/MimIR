@@ -1,4 +1,4 @@
-// RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log
+// RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log %t3.ll %t3_dev.ll %t3
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
 // RUN: %FileCheck %s --input-file=%t.log
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
@@ -8,12 +8,17 @@
 // RUN: %FileCheck %s --input-file=%t2.log --check-prefix=SMALL
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %mim -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 -X gpu:aam-test-red=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 -DARGMAX %S/pe_gpu_attn_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 %}
 
-// The fused attention of `pe_gpu_attn_exec.mim` as an `Aam` tree: queries held in registers, keys and values staged as padded rows by `cp.async`,
-// a `Feed` and a `LeafReg` on `mma.sync` around a `Scan`.
+// The fused attention of `pe_gpu_attn_exec.mim` as an `Aam` tree: queries and scores in registers, keys and values staged as padded rows by `cp.async`,
+// the scores a `Stage` of their producer, and the softmax the kernel's reduction.
+// Under `gpu:aam-test-red` the same tree runs with `gpu.aam_red_argmax` in the softmax's place, which the reference of `-DARGMAX` computes.
 
 // CHECK: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=64, BN=64, Stages=2)
-// CHECK: gpu.aam certificate of the attention over (4, 100, 64, 100, 64): (8, 128, 4, (4, 100, 64, 100, 64), (1, 64, 64, 100, 64), 3, 64, 2, 2, 1, 0, 4, ‹3; 64›, ‹3; 64›, (ff, tt, tt), ‹3; tt›, 2048, 0, 75776, tt, (1, 16, 64, 64, 64), (0, 4, 4), 32, (1, 4, 1, 1, 1), (1, 64, 64, 100, 64), ff, (1, 2, 3), 4), rules broken: 0
+// CHECK: gpu.aam certificate of the attention over (4, 100, 64, 100, 64): (8, 128, 4, (4, 100, 64, 100, 64), (1, 64, 64, 100, 64), 3, 64, 2, 2, 1, 0, 4, ‹4; 64›, ‹4; 64›, (ff, tt, tt, ff), (tt, tt, tt, ff), 2048, 0, 75776, tt, (1, 16, 64, 64, 64), (0, 4, 4, 0), 32, (1, 4, 1, 1, 1), (1, 64, 64, 100, 64), ff, (1, 2, 3, 4), 4), rules broken: 0
 // SMALL: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=32, BN=32, Stages=3)
 // SMALL: rules broken: 0
 // DEV-DAG: call { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.tf32

@@ -697,12 +697,17 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                   w.driver().arg_nat("gpu", "aam").value_or(0) != 0};
 }
 
-/// The `score` and `ex` of `gpu.aam_run` for a tree over @p rn loops without a `Scan`.
-const Def* no_scan(World& w, nat_t rn) {
+/// The slots of a `gpu.aam_run` over @p n input slots and @p rn loops that produces none.
+const Def* aam_inputs(World& w, nat_t n, nat_t rn, const Def* mapped) {
+    return w.app(w.app(w.annex<gpu::aam_inputs>(), {w.lit_nat(n), w.lit_nat(rn)}), mapped);
+}
+
+/// The `slots`, `post` and `red` of a `gpu.aam_run` over @p rn loops that sums the products of its input @p slots.
+const Def* aam_sum(World& w, nat_t rn, const Def* slots) {
     auto global_ty = w.annex<gpu::GlobalM>();
     auto f32       = w.annex<math::F32>();
-    return w.tuple(
-        {w.bot(w.pi(Defs{global_ty, w.arr(rn, w.type_nat()), f32}, w.sigma({global_ty, f32}))), w.bot(w.pi(f32, f32))});
+    return w.tuple({slots, w.bot(w.pi(Defs{global_ty, w.arr(rn, w.type_nat()), f32}, w.sigma({global_ty, f32}))),
+                    w.app(w.annex<gpu::aam_red_sum>(), w.tuple())});
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -941,10 +946,12 @@ Lam* build_tc_kernel(World& w,
             = w.app(w.annex<gpu::aam_mma_tree>(),
                     {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
                      w.lit_nat(plan.Stages), w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
-        auto cert = w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
-                                {Sr4, outer, inner, core::op(core::trait::size, Ta), merge}),
-                          tree);
-        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
+        auto slots = aam_inputs(w, 2, 4, w.tuple({w.lit_ff(), w.lit_ff()}));
+        auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
+                                       {Sr4, outer, inner, core::op(core::trait::size, Ta), merge}),
+                                 slots),
+                           tree);
+        auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr4, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr4, *broken)
@@ -961,7 +968,7 @@ Lam* build_tc_kernel(World& w,
                         w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
                                  ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
                         w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at});
-        tc = w.app(tc, no_scan(w, 4));
+        tc = w.app(tc, aam_sum(w, 4, slots));
         tc = w.app(tc, tree);
     } else {
         tc = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
@@ -1271,12 +1278,14 @@ Lam* build_wgmma_kernel(World& w,
         auto Sr    = w.tuple({m_lit, n_lit, k_lit});
         auto outer = w.tuple({w.lit_nat_0(), w.lit_nat(plan.b_k_major ? 1 : 2)});
         auto inner = w.tuple({two, w.lit_nat(plan.b_k_major ? 2 : 1)});
-        auto tree = w.app(w.annex<gpu::aam_wgmma_tree>(), {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()),
-                                                           w.lit_nat(plan.Stages), map_a, map_b});
-        auto cert = w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
-                                {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff()}),
-                          tree);
-        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
+        auto tree  = w.app(w.annex<gpu::aam_wgmma_tree>(),
+                           {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
+        auto slots = aam_inputs(w, 2, 3, w.tuple({map_a, map_b}));
+        auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
+                                       {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff()}),
+                                 slots),
+                           tree);
+        auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr, *broken).bail();
@@ -1297,7 +1306,7 @@ Lam* build_wgmma_kernel(World& w,
         wg = w.app(wg, {wgmma_op, mma_op});
         wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
                         pro, write_at});
-        wg = w.app(wg, no_scan(w, 3));
+        wg = w.app(wg, aam_sum(w, 3, slots));
         wg = w.app(wg, tree);
     } else {
         wg = w.app(w.annex<gpu::tc_wgmma_kernel>(), Ta);
@@ -2772,7 +2781,9 @@ Lam* build_attn_kernel(World& w,
     if (w.driver().arg_nat("gpu", "aam").value_or(0) != 0) {
         // The loops are `(b, q, v | t, d)`: the batch as one loop, queries, value columns, keys and the query-key
         // dimension.
+        // Slot 3 is the scores, which the tree produces from the queries and keys.
         auto three  = w.lit_nat(3);
+        auto four   = w.lit_nat(4);
         auto five   = w.lit_nat(5);
         auto Sr5    = w.tuple({w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Dv), w.lit_nat(am.Lk), w.lit_nat(am.D)});
         auto at_ty  = w.arr(5, nat_ty);
@@ -2791,28 +2802,34 @@ Lam* build_attn_kernel(World& w,
                                           write_at->var(3, 2)}));
         auto pack_ty = w.sigma({w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty})),
                                 w.pi(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))});
-        auto outer   = w.tuple({w.lit_nat(1), three, three});
-        auto inner   = w.tuple({w.lit_nat(4), w.lit_nat(4), w.lit_nat(2)});
-        auto tree    = w.app(w.annex<gpu::aam_scan_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
-        auto cert    = w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {three, five}),
-                                   {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff()}),
+        auto ptr_ty  = w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}));
+        auto outer   = w.tuple({w.lit_nat(1), three, three, w.lit_nat(1)});
+        auto inner   = w.tuple({four, four, w.lit_nat(2), three});
+        auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
+        auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
+        auto cert    = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
+                                         {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff()}),
+                                   slots),
                              tree);
-        auto mask    = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {three, five}), three), cert);
+        auto mask    = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
         w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             cert->blame("gpu.aam_check rejects the certificate of the attention over {}: rules {}", Sr5, *broken)
                 .bail();
         auto round = w.mut_lam(f32, f32)->set("roundTf32");
         round->set(true, w.app(w.annex<gpu::round_tf32>(), round->var()));
-        tc = w.app(w.annex<gpu::aam_run>(), {three, f32, three, five});
-        tc = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff()});
-        tc = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
-        tc = w.app(
-            tc, {w.bot(w.arr(3, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
-                 w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"), ptr_at(ptr_v, 3, 2, "ptrVAt")}),
-                 w.bot(w.arr(3, pack_ty)), outer, inner, round, write_at});
-        tc = w.app(tc, {score_at, exl});
-        tc = w.app(tc, tree);
+        auto red = w.driver().arg_nat("gpu", "aam-test-red").value_or(0) != 0
+                     ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
+                     : w.app(w.annex<gpu::aam_red_softmax>(), exl);
+        tc       = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
+        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff()});
+        tc       = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
+        tc       = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
+                              w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
+                                       ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
+                              w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at});
+        tc       = w.app(tc, {slots, score_at, red});
+        tc       = w.app(tc, tree);
     } else {
         tc = w.annex<gpu::tc_attn_kernel>();
         tc = w.app(tc, {w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Lk), w.lit_nat(am.D), w.lit_nat(am.Dv),

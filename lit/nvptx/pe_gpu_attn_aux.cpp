@@ -43,8 +43,22 @@ int main() {
                     p[j] = mask[i * S + j] == 0.f ? -INFINITY : s * 0.125;
                     mx   = std::fmax(mx, p[j]);
                 }
+#ifdef ARGMAX
+                // The kernel sums in single precision, so any key within rounding of the maximum may be its largest.
+                int hit = -1;
+                for (int j = 0; j < S && hit < 0; ++j) {
+                    if (p[j] < mx - 1e-4) continue;
+                    hit = j;
+                    for (int d = 0; d < D; ++d)
+                        if (std::fabs(o[((b * H + h) * S + i) * D + d] - tf32(at(v, b, j, h, d))) > 2e-3) hit = -1;
+                }
+                if (hit < 0) hit = 0;
+                for (int j = 0; j < S; ++j)
+                    sum += p[j] = j == hit ? 1 : 0;
+#else
                 for (int j = 0; j < S; ++j)
                     sum += p[j] = std::exp(p[j] - mx);
+#endif
                 for (int d = 0; d < D; ++d) {
                     double ref = 0;
                     for (int j = 0; j < S; ++j)
