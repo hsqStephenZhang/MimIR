@@ -12,14 +12,14 @@
 // UNSUPPORTED: roundtrip
 
 // With -X gpu:aam=1 the wgmma contractions of two other tests run as `gpu.Aam` trees: a Pipeline of two TMA StageAsyncs and a LeafAsync.
-// Each kernel's certificate passes `gpu.aam_check`; its fields are those of `gpu.AamCert`.
+// Each kernel's certificate passes `gpu.aam_check`; its fields are those of `gpu.AamCert`, ending in the TMA engines, warpgroups of 128 work-items and the work-group's tile.
 // CHECK-COUNT-7: on GPU with gpu.aam_run (BM=64, BN=128, BK=64
 // CHECK-NOT: gpu.tc_wgmma_kernel
 // K-major B (NT) is one TMA box a fill, 2 copies for 24576 bytes; N-major B takes a box per 64 columns, 3 copies.
-// CERT-DAG: gpu.aam certificate of the contraction over ‹3; 128›: (2, 128, 1, ‹3; 128›, (64, 128, 64), 2, 64, 2, 2, 1, 1, 2, (64, 128), ‹2; 64›, ‹2; tt›, ‹2; ff›, 2, 24576, 49168, ff, (64, 128, 64)), rules broken: 0
-// CERT-DAG: gpu.aam certificate of the contraction over ‹3; 128›: (2, 128, 1, ‹3; 128›, (64, 128, 64), 2, 64, 2, 2, 1, 1, 2, ‹2; 64›, (64, 128), ‹2; tt›, ‹2; ff›, 3, 24576, 49168, ff, (64, 128, 64)), rules broken: 0
+// CERT-DAG: gpu.aam certificate of the contraction over ‹3; 128›: (2, 128, 1, ‹3; 128›, (64, 128, 64), 2, 64, 2, 2, 1, 1, 2, (64, 128), ‹2; 64›, ‹2; tt›, ‹2; ff›, 2, 24576, 49168, ff, (64, 128, 64), ‹2; 1›, 128, ‹3; 1›, (64, 128, 128), ff), rules broken: 0
+// CERT-DAG: gpu.aam certificate of the contraction over ‹3; 128›: (2, 128, 1, ‹3; 128›, (64, 128, 64), 2, 64, 2, 2, 1, 1, 2, ‹2; 64›, (64, 128), ‹2; tt›, ‹2; ff›, 3, 24576, 49168, ff, (64, 128, 64), ‹2; 1›, 128, ‹3; 1›, (64, 128, 128), ff), rules broken: 0
 // A Map on A makes the LeafAsync publish the tile first.
-// CERT-DAG: gpu.aam certificate of the contraction over (141, 152, 136): (6, 128, 1, (141, 152, 136), (64, 128, 64), 2, 64, 3, 3, 2, 1, 2, ‹2; 64›, (64, 128), ‹2; tt›, (tt, ff), 3, 24576, 73752, tt, (64, 128, 64)), rules broken: 0
+// CERT-DAG: gpu.aam certificate of the contraction over (141, 152, 136): (6, 128, 1, (141, 152, 136), (64, 128, 64), 2, 64, 3, 3, 2, 1, 2, ‹2; 64›, (64, 128), ‹2; tt›, (tt, ff), 3, 24576, 73752, tt, (64, 128, 64), ‹2; 1›, 128, ‹3; 1›, (64, 128, 136), ff), rules broken: 0
 
 // DEV-DAG: define ptx_kernel void @mapReduceWgmmaKernel
 // DEV-DAG: mbarrier.init.shared::cta.b64
@@ -35,7 +35,7 @@
 
 // A TF32 tree maps both tiles (the rounding wgmma lacks) in steps of 32 elements.
 // TF32: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, Stages=3, b_k_major=1)
-// TF32: (64, 128), ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 24576, 73752, tt, (64, 128, 32)), rules broken: 0
+// TF32: (64, 128), ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 24576, 73752, tt, (64, 128, 32), ‹2; 1›, 128, ‹3; 1›, (64, 128, 128), ff), rules broken: 0
 // DEV2-DAG: wgmma.mma_async.sync.aligned.m64n128k8.f32.tf32.tf32
 // DEV2-DAG: fence.proxy.async.shared::cta
 plugin core;

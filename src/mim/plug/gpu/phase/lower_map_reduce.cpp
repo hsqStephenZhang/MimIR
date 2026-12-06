@@ -409,6 +409,7 @@ struct TcPlan {
     nat_t BM, BN, BK, WY, WX, Stages, Split;
     bool is_bf16, is_tf32, b_k_major, b_gather, b_split;
     Vector<nat_t> batch_dims;
+    bool tree = false; ///< Run as an `Aam` tree.
 
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
 
@@ -692,7 +693,8 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                   b_k_contig || b_gather,
                   b_gather,
                   b_split,
-                  std::move(batch_dims)};
+                  std::move(batch_dims),
+                  w.driver().arg_nat("gpu", "aam").value_or(0) != 0};
 }
 
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
@@ -900,14 +902,69 @@ Lam* build_tc_kernel(World& w,
     const Def* mma_op = plan.is_tf32 ? w.annex<gpu::mma_m16n8k8_tf32>()
                       : plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>()
                                      : w.annex<gpu::mma_m16n8k16_f16>();
-    const Def* tc     = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
-    tc                = w.app(tc, Ta);
-    tc = w.app(tc, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
+    const Def* tc     = nullptr;
+    if (plan.tree) {
+        // The loops are `(b, m, n | k)` with the batch as one loop.
+        auto two    = w.lit_nat(2);
+        auto three  = w.lit_nat(3);
+        auto four   = w.lit_nat(4);
+        auto Sr4    = w.tuple({w.lit_nat(plan.B), m_lit, n_lit, k_lit});
+        auto at_ty  = w.arr(4, nat_ty);
+        auto ptr_at = [&](Lam* ptr, nat_t r, nat_t c, const char* name) {
+            auto lam = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
+            auto at  = lam->var(2, 1);
+            return lam->set(true, w.app(ptr, {lam->var(2, 0), at->proj(4, 0), at->proj(4, r), at->proj(4, c)}));
+        };
+        auto pre_at = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty}))->set("packPre");
+        pre_at->set(true,
+                    w.app(off_bn, {pre_at->var(2, 0), pre_at->var(2, 1)->proj(4, 0), pre_at->var(2, 1)->proj(4, 2)}));
+        auto elem_at = w.mut_lam(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set("packPtr");
+        elem_at->set(true, w.app(ptr_g, {elem_at->var(3, 0), elem_at->var(3, 2)->proj(4, 0), elem_at->var(3, 1),
+                                         elem_at->var(3, 2)->proj(4, 3)}));
+        auto write_at = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), arr2_o}, global_ty)->set("writeAt");
+        auto out_at   = write_at->var(3, 1);
+        write_at->set(true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(3, 0), out_at->proj(3, 1),
+                                             out_at->proj(3, 2), write_at->var(3, 2)}));
+        auto pack  = w.tuple({pre_at, elem_at});
+        auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
+        auto inner = w.tuple({three, w.lit_nat(plan.b_k_major ? 3 : 2)});
+        auto merge = w.lit_bool(plan.Split > 1);
+        auto tree
+            = w.app(w.annex<gpu::aam_mma_tree>(),
+                    {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
+                     w.lit_nat(plan.Stages), w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
+        auto cert = w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
+                                {Sr4, outer, inner, core::op(core::trait::size, Ta), merge}),
+                          tree);
+        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
+        w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr4, cert, mask);
+        if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
+            Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr4, *broken)
+                .bail();
+        const Def* wgmma_op = plan.is_tf32 ? w.annex<gpu::wgmma_tf32>()
+                            : plan.is_bf16 ? w.annex<gpu::wgmma_bf16>()
+                                           : w.annex<gpu::wgmma_f16>();
+        auto id             = w.mut_lam(Ta, Ta)->set("prologueId");
+        id->set(true, id->var());
+        tc = w.app(w.annex<gpu::aam_run>(), {two, Ta, three, four});
+        tc = w.app(tc, {Sr4, w.lit_nat(8), merge});
+        tc = w.app(tc, {wgmma_op, mma_op});
+        tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
+                        w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
+                                 ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
+                        w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at});
+        tc = w.app(tc, tree);
+    } else {
+        tc = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
+        tc = w.app(tc, Ta);
+        tc = w.app(tc,
+                   {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
                     w.lit_nat(plan.WY), w.lit_nat(plan.WX), w.lit_nat(plan.Stages), w.lit_nat(plan.Split)});
-    tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
-    tc = w.app(tc, mma_op);
-    tc = w.app(tc, {ptr_a, ptr_b, write_c2});
-    tc = w.app(tc, {off_bn, ptr_g});
+        tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
+        tc = w.app(tc, mma_op);
+        tc = w.app(tc, {ptr_a, ptr_b, write_c2});
+        tc = w.app(tc, {off_bn, ptr_g});
+    }
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -1207,17 +1264,30 @@ Lam* build_wgmma_kernel(World& w,
         auto inner = w.tuple({two, w.lit_nat(plan.b_k_major ? 2 : 1)});
         auto tree = w.app(w.annex<gpu::aam_wgmma_tree>(), {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()),
                                                            w.lit_nat(plan.Stages), map_a, map_b});
-        auto cert = w.app(
-            w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}), {Sr, outer, inner, core::op(core::trait::size, Ta)}),
-            tree);
+        auto cert = w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
+                                {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff()}),
+                          tree);
         auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr, *broken).bail();
+        const Def* mma_op = plan.is_tf32 ? w.annex<gpu::mma_m16n8k8_tf32>()
+                          : plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>()
+                                         : w.annex<gpu::mma_m16n8k16_f16>();
+        auto at_ty        = w.arr(3, nat_ty);
+        auto gptr_ty      = w.app(w.annex<gpu::GlobalPtr>(), Ta);
+        auto ptr_ty       = w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}));
+        auto pack_ty      = w.sigma({w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty})),
+                                     w.pi(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))});
+        auto write_at     = w.mut_lam(Defs{global_ty, w.arr(2, nat_ty), arr2_o}, global_ty)->set("writeAt");
+        auto out_at       = write_at->var(3, 1);
+        write_at->set(
+            true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
         wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
-        wg = w.app(wg, {Sr, w.lit_nat(plan.group)});
-        wg = w.app(wg, wgmma_op);
-        wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), outer, inner, pro, write_c2});
+        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff()});
+        wg = w.app(wg, {wgmma_op, mma_op});
+        wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
+                        pro, write_at});
         wg = w.app(wg, tree);
     } else {
         wg = w.app(w.annex<gpu::tc_wgmma_kernel>(), Ta);
@@ -3712,8 +3782,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         tree = tree && !tc_plan->is_tf32;
         log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
                 "b_k_major={}){}{}",
-                tc_plan->dtype(), Sr, tree ? "tc_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN,
-                tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0,
+                tc_plan->dtype(), Sr,
+                tree            ? "tc_run"
+                : tc_plan->tree ? "aam_run"
+                                : "tc_tiled_kernel_m16n8k16",
+                tc_plan->BM, tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages,
+                tc_plan->b_k_major ? 1 : 0,
                 !tc_plan->b_gather ? ""
                 : tc_plan->b_split ? ", gathering B"
                                    : ", gathering B by element",

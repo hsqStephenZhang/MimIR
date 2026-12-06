@@ -1,0 +1,51 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log %t3.ll %t3_dev.ll %t3 %t3.log
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:tf32-wgmma=0 -X gpu:aam=1 %S/pe_gpu_tf32_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %FileCheck %s --input-file=%t.log
+// RUN: %FileCheck %s --input-file=%t.log --check-prefix=CERT
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %S/pe_gpu_tf32_conv_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %FileCheck %s --input-file=%t2.log --check-prefix=CONV
+// RUN: %FileCheck %s --input-file=%t2.log --check-prefix=CCERT
+// RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefix=DEV2
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_conv_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:aam=1 %S/pe_gpu_tc_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll > %t3.log 2>&1
+// RUN: %FileCheck %s --input-file=%t3.log --check-prefix=F16
+// RUN: %FileCheck %s --input-file=%t3.log --check-prefix=FCERT
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=DEV3
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tc_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 %}
+// UNSUPPORTED: roundtrip
+
+// With -X gpu:aam=1 the mma.sync contractions of three other tests run as `gpu.Aam` trees:
+// a Pipeline of cp.async StageAsyncs (or a PackAsync for a gathered input) and a Leaf, under warps bound by Threads Splits.
+// CHECK-COUNT-6: on GPU with gpu.aam_run (BM=
+// CHECK-NOT: gpu.tc_tiled_kernel_m16n8k16
+// Work-groups that split the reduction take 4 of its 8 steps each and merge: 4 × 4 tiles × 2 runs.
+// CERT-DAG: gpu.aam certificate of the contraction over (1, 128, 128, 64): (32, 64, 2, (1, 128, 128, 64), (1, 32, 32, 8), 3, 8, 4, 4, 3, 0, 4, (32, 8), (8, 32), ‹2; tt›, ‹2; ff›, 128, 0, 8192, ff, (1, 32, 16, 8), ‹2; 2›, 32, (1, 1, 2, 1), (1, 32, 32, 32), tt), rules broken: 0
+// CERT-DAG: gpu.aam certificate of the contraction over (1, 53, 72, 40): (6, 64, 2, (1, 53, 72, 40), (1, 32, 32, 8), 3, 8, 5, 4, 3, 0, 4, (32, 8), (8, 32), ‹2; tt›, ‹2; ff›, 128, 0, 8192, ff, (1, 32, 16, 8), ‹2; 2›, 32, (1, 1, 2, 1), (1, 32, 32, 40), ff), rules broken: 0
+// DEV-DAG: define ptx_kernel void @mapReduceTcKernel
+// DEV-DAG: @llvm.nvvm.cp.async.cg.shared.global.16
+// DEV-DAG: @llvm.nvvm.cp.async.commit.group
+// DEV-DAG: @llvm.nvvm.cp.async.wait.group(i32 2)
+// DEV-DAG: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16
+// DEV-DAG: @llvm.nvvm.mma.m16n8k8.row.col.tf32
+// DEV-DAG: atomicrmw fadd
+
+// A gathered input is a PackAsync by 4-byte cp.async (engine 3), 256 or 1024 copies a fill next to the 16-byte chunks of the weights.
+// CONV-COUNT-4: on GPU with gpu.aam_run (BM=
+// CONV-NOT: gpu.tc_tiled_kernel_m16n8k16
+// CCERT-DAG: gpu.aam certificate of the contraction over (2, 48, 90, 32): (12, 64, 2, (2, 48, 90, 32), (1, 32, 32, 8), 3, 8, 4, 4, 3, 0, 4, ‹2; 32›, ‹2; 8›, ‹2; tt›, ‹2; ff›, 320, 0, 8192, ff, (1, 32, 16, 8), (2, 3), 32, (1, 1, 2, 1), (1, 32, 32, 32), ff), rules broken: 0
+// CCERT-DAG: gathering B, split=2
+// CCERT-DAG: gathering B by element
+// DEV2-DAG: @llvm.nvvm.cp.async.ca.shared.global.4
+// DEV2-DAG: @llvm.nvvm.mma.m16n8k8.row.col.tf32
+
+// F16-COUNT-6: on GPU with gpu.aam_run (BM=
+// F16-NOT: gpu.tc_tiled_kernel_m16n8k16
+// FCERT-DAG: gpu.aam certificate of the contraction over (1, 128, 128, 96): (2, i8, 8, (1, 128, 128, 96), (1, 64, 128, 32), 3, 32, 3, 3, 2, 0, 2
+// DEV3-DAG: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+// DEV3-DAG: @llvm.nvvm.mma.m16n8k16.row.col.bf16
+plugin core;
