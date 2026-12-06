@@ -1,0 +1,38 @@
+// RUN: %mim %s -p opt -o %t
+// RUN: cat %t | %FileCheck %s
+// RUN: cat %t | %FileCheck %s --check-prefix=GONE
+
+// tensor.reassoc rebrackets a floating-point chain only when the ring's add and mul both carry `math.mode.reassoc`.
+
+plugin core;
+plugin math;
+plugin tensor;
+plugin compile;
+
+use tensor;
+
+let Contract = (math.F32, 0:math.F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let AddOnly  = (math.F32, 0:math.F32, math.arith.add math.mode.reassoc, math.arith.mul math.mode.contract);
+let Reassoc  = (math.F32, 0:math.F32, math.arith.add math.mode.reassoc, math.arith.mul math.mode.reassoc);
+
+// CHECK-DAG: extern fun contract
+// CHECK-DAG: tensor.product_2d {{.*}} (10, 2, 10)
+// CHECK-DAG: tensor.product_2d {{.*}} (4, 10, 10)
+// GONE-NOT: tensor.product_2d {{.*}} (4, 10, 2)
+extern fun contract (a: Tensor 2 (4, 10) math.F32, b: Tensor 2 (10, 2) math.F32, c: Tensor 2 (2, 10) math.F32): Tensor 2 (4, 10) math.F32 =
+    return (product_2d Contract (a, product_2d Contract (b, c)));
+
+// CHECK-DAG: extern fun add_only
+// CHECK-DAG: tensor.product_2d {{.*}} (6, 10, 10)
+// GONE-NOT: tensor.product_2d {{.*}} (6, 10, 2)
+extern fun add_only (a: Tensor 2 (6, 10) math.F32, b: Tensor 2 (10, 2) math.F32, c: Tensor 2 (2, 10) math.F32): Tensor 2 (6, 10) math.F32 =
+    return (product_2d AddOnly (a, product_2d AddOnly (b, c)));
+
+// CHECK-DAG: extern fun both
+// CHECK-DAG: tensor.product_2d {{.*}} (5, 10, 2)
+// CHECK-DAG: tensor.product_2d {{.*}} (5, 2, 10)
+// GONE-NOT: tensor.product_2d {{.*}} (5, 10, 10)
+extern fun both (a: Tensor 2 (5, 10) math.F32, b: Tensor 2 (10, 2) math.F32, c: Tensor 2 (2, 10) math.F32): Tensor 2 (5, 10) math.F32 =
+    return (product_2d Reassoc (a, product_2d Reassoc (b, c)));
+
+extern lam _compile (): compile.Phase = reassoc;

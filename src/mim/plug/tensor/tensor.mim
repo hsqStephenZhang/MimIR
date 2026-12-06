@@ -1737,8 +1737,8 @@ priv anx lam unary_impl {Ti To: *} (app: Ti → To) {r: Nat, s: «r; Nat»} (i: 
 ///   materialized for its other consumers as well.
 /// - A transposed product is part of the chain, as `(A · B)ᵀ = Bᵀ · Aᵀ`; so `Q · Kᵀ` with `Q = x · wq` and
 ///   `K = x · wk` is the chain `x · wq · wkᵀ · xᵀ`.
-/// - Reassociation is only exact for an associative ring; on floating-point rings it changes the
-///   rounding, just like `-ffast-math`.
+/// - Only a ring whose add and mul both reassociate is rewritten: `Nat`, wrapping integers without `nsw`/`nuw`, or
+///   floating point with `math.mode.reassoc` on both, which permits the changed rounding.
 ///
 axm reassoc: compile.Phase;
 ///

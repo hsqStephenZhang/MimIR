@@ -92,6 +92,11 @@ const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* ext
 /// row-major `shape`.
 const Def* stage_layout(const Def* aff, const Def* n, const Def* m, const Def* shape, const Def* extents);
 
+/// Whether the primitive @p op is an add or mul that reassociates, exactly or by its math mode.
+bool reassociates(const Def* op);
+/// Whether both the add and the mul of the `tensor.Ring` @p ring reassociate.
+bool ring_reassociates(const Def* ring);
+
 /// The meta of a `tensor.map_reduce_post` with its access maps as functions, so that they can be applied and inspected.
 /// The maps stay `tensor.Aff` where the number of inputs is not a literal.
 btensor::MapRedPost map_red(const App* callee);

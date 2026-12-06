@@ -382,6 +382,25 @@ const Def* canon_aff(const Def* n, const Def* m, const Def* s, const Def* vals, 
 
 } // namespace
 
+bool reassociates(const Def* op) {
+    auto& w = op->world();
+    if (op == w.annex(core::nat::add) || op == w.annex(core::nat::mul)) return true;
+    // The primitive with its mode and implicit applied; its mode is the first of them.
+    auto mode = [&]() { return Lit::isa(op->as<App>()->callee()->as<App>()->arg()); };
+    if (auto ar = Axm::isa<math::arith, 1>(op)) {
+        if (ar.id() != math::arith::add && ar.id() != math::arith::mul) return false;
+        return mode() && (*mode() & std::to_underlying(math::Mode::reassoc));
+    }
+    if (auto wr = Axm::isa<core::wrap, 1>(op))
+        return (wr.id() == core::wrap::add || wr.id() == core::wrap::mul) && mode() == 0;
+    return false;
+}
+
+bool ring_reassociates(const Def* ring) {
+    auto [_, zero, add, mul] = ring->projs<4>();
+    return reassociates(add) && reassociates(mul);
+}
+
 namespace {
 
 // Whether the primitive `op` reassociates exactly or by its math mode and has `init` as its unit.
@@ -391,10 +410,8 @@ bool monoid_op(const Def* op, const Def* init) {
         auto width = math::isa_f(init->type());
         return width && init == math::lit_f(w, *width, v);
     };
-    // The primitive with its mode and implicit applied; its mode is the first of them.
-    auto mode = [&]() { return Lit::isa(op->as<App>()->callee()->as<App>()->arg()); };
     if (auto ar = Axm::isa<math::arith, 1>(op)) {
-        if (!mode() || !(*mode() & std::to_underlying(math::Mode::reassoc))) return false;
+        if (!reassociates(op)) return false;
         return (ar.id() == math::arith::add && unit(0.0)) || (ar.id() == math::arith::mul && unit(1.0));
     }
     if (auto ex = Axm::isa<math::extrema, 1>(op)) {
@@ -402,7 +419,7 @@ bool monoid_op(const Def* op, const Def* init) {
         return unit(max ? -std::numeric_limits<f64>::infinity() : std::numeric_limits<f64>::infinity());
     }
     if (auto wr = Axm::isa<core::wrap, 1>(op)) {
-        if (mode() != 0) return false;
+        if (!reassociates(op)) return false;
         return (wr.id() == core::wrap::add && Lit::isa(init) == 0)
             || (wr.id() == core::wrap::mul && Lit::isa(init) == 1);
     }
