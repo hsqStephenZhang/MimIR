@@ -412,6 +412,7 @@ struct TcPlan {
     Vector<nat_t> batch_dims;
     bool tree   = false; ///< Run as an `Aam` tree.
     bool atomic = false; ///< The parts of a split add into the output in arrival order.
+    nat_t order = 0;     ///< What the combiner permits, as `reduce_order` says.
 
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
 
@@ -544,7 +545,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                                           nat_t rr,
                                           const Vector<nat_t>& out_dims,
                                           Lam* global_comb,
-                                          bool post_id) {
+                                          bool may_split) {
     auto reject = [&](const char* why) -> std::optional<TcPlan> {
         w.log().d("gpu.pe-tc skip {}: {}", mr.Sr, why);
         return std::nullopt;
@@ -656,7 +657,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
             nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
             nat_t tbk = (t.bm >= 64 && t.bn >= 64 && K >= 32 ? 64 : 32) / elem_bytes, tiles_k = K / tbk, sp = 1;
             // Partial sums add into C, so a split needs whole K tiles and no epilogue.
-            if (post_id && K % tbk == 0)
+            if (may_split && K % tbk == 0)
                 while (blocks * sp * 2 <= 2 * sms && sp < 16 && tiles_k % (2 * sp) == 0 && tiles_k / (2 * sp) >= 4)
                     sp *= 2;
             nat_t slots  = (blocks * sp + sms - 1) / sms * sms;
@@ -706,7 +707,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min<nat_t>(k_tiles, 4)));
     if (st < 2 || st * bytes_per_stage > 49152) return reject("smem_limit");
     if (auto sp = w.driver().arg_nat("gpu", "tc-split")) split = *sp;
-    if (split == 0 || !post_id || K % (bk * split) != 0) split = 1;
+    if (split == 0 || !may_split || K % (bk * split) != 0) split = 1;
 
     // A gathered B lands K-major, so that `ldmatrix` reads it.
     return TcPlan{B,
@@ -980,13 +981,14 @@ Lam* build_tc_kernel(World& w,
         auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
         auto inner = w.tuple({three, w.lit_nat(plan.b_k_major ? 3 : 2)});
         auto merge = w.lit_bool(plan.atomic);
+        auto order = w.lit_nat(plan.order);
         auto tree
             = w.app(w.annex<gpu::aam_mma_tree>(),
                     {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
                      w.lit_nat(plan.Stages), w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
         auto slots = aam_inputs(w, 2, 4, w.tuple({w.lit_ff(), w.lit_ff()}));
         auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
-                                       {Sr4, outer, inner, core::op(core::trait::size, Ta), merge}),
+                                       {Sr4, outer, inner, core::op(core::trait::size, Ta), merge, order}),
                                  slots),
                            tree);
         auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
@@ -1000,7 +1002,7 @@ Lam* build_tc_kernel(World& w,
         auto id             = w.mut_lam(Ta, Ta)->set("prologueId");
         id->set(true, id->var());
         tc = w.app(w.annex<gpu::aam_run>(), {two, Ta, three, four});
-        tc = w.app(tc, {Sr4, w.lit_nat(8), merge});
+        tc = w.app(tc, {Sr4, w.lit_nat(8), merge, order});
         tc = w.app(tc, {wgmma_op, mma_op});
         tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                         w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
@@ -1320,7 +1322,7 @@ Lam* build_wgmma_kernel(World& w,
                            {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
         auto slots = aam_inputs(w, 2, 3, w.tuple({map_a, map_b}));
         auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
-                                       {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff()}),
+                                       {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff(), w.lit_nat_0()}),
                                  slots),
                            tree);
         auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
@@ -1340,7 +1342,7 @@ Lam* build_wgmma_kernel(World& w,
         write_at->set(
             true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
         wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
-        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff()});
+        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff(), w.lit_nat_0()});
         wg = w.app(wg, {wgmma_op, mma_op});
         wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
                         pro, write_at});
@@ -1416,7 +1418,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               nat_t ro,
                                               nat_t rr,
                                               const Vector<nat_t>& out_dims,
-                                              bool post_id,
+                                              bool may_split,
                                               bool window = false) {
     auto reject = [&](const char* why) -> std::optional<SimtPlan> {
         w.log().d("gpu.pe-simt skip {}: {}", mr.Sr, why);
@@ -1494,7 +1496,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t dbuf   = w.driver().arg_nat("gpu", "dbuf").value_or(1);
     bool want_v4 = w.driver().arg_nat("gpu", "vec4").value_or(1) != 0;
     // Split-K adds partial sums into C, so it needs a float sum and no epilogue.
-    bool split_ok = want_v4 && bytes == 4 && post_id && math::isa_f(mr.To) && K % 16 == 0;
+    bool split_ok = want_v4 && bytes == 4 && may_split && math::isa_f(mr.To) && K % 16 == 0;
     nat_t sms     = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
     nat_t split   = 1;
     // Under half a wave of output tiles, or for a handful of rows whose tiles do little work each, equal runs of at
@@ -1836,17 +1838,12 @@ const App* comb_op(Lam* global_comb) {
     return other && !mentions_def(other, acc_var, seen) ? op_app : nullptr;
 }
 
-/// Whether partial results of a reduction by @p global_comb may merge in arrival order: its type and math mode let
-/// its operation reassociate (`tensor.monoid_of`).
-/// The reduction states no preference between that and a fixed order yet, so the type decides alone.
-bool merges_unordered(World& w, Lam* global_comb, const Def* init) {
-    auto op = comb_op(global_comb);
-    return op && w.app(w.app(w.annex<tensor::monoid_of>(), init->type()), {op->callee(), init}) == w.lit_tt();
+/// The mode literal of an `op mode {…} (a, b)`.
+std::optional<nat_t> op_mode(const App* op_app) {
+    return Lit::isa(op_app->callee()->as<App>()->callee()->as<App>()->arg());
 }
 
-/// Extracts an associative binary `merge: Fn [GlobalM, To, To] → [GlobalM, To]` from a pure combiner
-/// `comb(m, acc, ins) = return (m, op(acc, rhs))` whenever `init` is a valid neutral/idempotent seed.
-/// Whether @p op_app is associative with `init` a valid neutral/idempotent seed.
+/// Whether @p op_app may reassociate with `init` a valid neutral/idempotent seed, as `tensor.monoid_of` permits.
 bool merge_op(World& w, const App* op_app, const Def* To, const Def* init) {
     auto init_bits = Lit::isa<u64>(init);
     auto bytes_lit = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), To));
@@ -1869,11 +1866,14 @@ bool merge_op(World& w, const App* op_app, const Def* To, const Def* init) {
 
     bool ok = false;
     if (auto ma = Axm::isa<math::arith>(op_app)) {
-        ok = (ma.id() == math::arith::add && is_float_zero()) || (ma.id() == math::arith::mul && is_float_one());
+        auto mode = op_mode(op_app);
+        ok        = mode && fe::has_flag(math::Mode(*mode), math::Mode::reassoc)
+                 && ((ma.id() == math::arith::add && is_float_zero()) || (ma.id() == math::arith::mul && is_float_one()));
     } else if (Axm::isa<math::extrema>(op_app)) {
         ok = true; // min/max are associative, commutative and idempotent for any init.
     } else if (auto cw = Axm::isa<core::wrap>(op_app)) {
-        ok = (cw.id() == core::wrap::add && init_bits == 0) || (cw.id() == core::wrap::mul && init_bits == 1);
+        ok = op_mode(op_app) == 0
+          && ((cw.id() == core::wrap::add && init_bits == 0) || (cw.id() == core::wrap::mul && init_bits == 1));
     } else if (Axm::isa<core::extrema>(op_app)) {
         ok = true;
     } else if (auto b2 = Axm::isa<core::bit2>(op_app)) {
@@ -1881,6 +1881,16 @@ bool merge_op(World& w, const App* op_app, const Def* To, const Def* init) {
           || (b2.id() == core::bit2::xor_ && init_bits == 0);
     }
     return ok;
+}
+
+/// What a reduction by @p global_comb permits: 0 its own fold order, 1 a fixed reassociation, 2 also arrival order.
+/// `-X gpu:split-atomic=1` grants arrival order to every float sum that may reassociate.
+nat_t reduce_order(World& w, Lam* global_comb, const Def* To, const Def* init) {
+    auto op = comb_op(global_comb);
+    if (!op || !merge_op(w, op, To, init)) return 0;
+    if (!Axm::isa(math::arith::add, op)) return 1;
+    bool asked = fe::has_flag(math::Mode(*op_mode(op)), math::Mode::unordered);
+    return asked || w.driver().arg_nat("gpu", "split-atomic").value_or(0) ? 2 : 1;
 }
 
 /// Extracts an associative binary `merge: Fn [GlobalM, To, To] → [GlobalM, To]` from a pure combiner
@@ -2864,11 +2874,11 @@ Lam* build_attn_kernel(World& w,
         auto inner   = w.tuple({four, four, w.lit_nat(2), three});
         auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
         auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
-        auto cert    = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
-                                         {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff()}),
-                                   slots),
-                             tree);
-        auto mask    = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
+        auto cert = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
+                                      {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(), w.lit_nat_0()}),
+                                slots),
+                          tree);
+        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
         w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             cert->blame("gpu.aam_check rejects the certificate of the attention over {}: rules {}", Sr5, *broken)
@@ -2879,7 +2889,7 @@ Lam* build_attn_kernel(World& w,
                      ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
                      : w.app(w.annex<gpu::aam_red_softmax>(), exl);
         tc       = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
-        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff()});
+        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff(), w.lit_nat_0()});
         tc       = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
         tc       = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                               w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
@@ -3106,7 +3116,7 @@ Lam* build_cell_kernel(World& w,
     run = w.app(run, {take, w.bot(T), take});
     run = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
                       w.lit_nat_0(), wr, wr, w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(),
-                      w.lit_ff()});
+                      w.lit_ff(), w.lit_nat_0()});
     run = w.app(run, tree);
     auto group_nat                = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat                 = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
@@ -3866,7 +3876,7 @@ Lam* build_tree_kernel(World& w,
     run            = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw)});
     run            = w.app(run, {global_comb, init, merge});
     run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
-                      w.lit_bool(accum_ok), w.lit_bool(w4ok)});
+                      w.lit_bool(accum_ok), w.lit_bool(w4ok), w.lit_nat(reduce_order(w, global_comb, To, init))});
     run = w.app(run, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -4101,15 +4111,15 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto in_map   = Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps};
     auto post_map = Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps};
     auto rn       = ro + rr;
-    // The parts of a split reduction add into the output in arrival order only where the combiner may reassociate;
+    // The parts of a split reduction add into the output in arrival order only where the combiner asks for it;
     // otherwise each part writes its own partial result and a second kernel folds them in order.
-    auto op        = comb_op(global_comb);
-    auto mergeable = [&] { return op && merge_op(w, op, mr.To, mr.init); };
-    auto unordered = [&] { return op && Axm::isa(math::arith::add, op) && merges_unordered(w, global_comb, mr.init); };
+    auto order         = reduce_order(w, global_comb, mr.To, mr.init);
+    auto may_split     = is_identity_post(global_post, nps_n) && order != 0;
     const Def* partial = nullptr;
     nat_t n_parts      = 1;
     auto split_dst     = [&](nat_t split, bool atomic) {
         if (split > 1 && atomic) {
+            log().i("add the {} parts of the contraction over {} in arrival order", split, Sr);
             out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
         } else if (split > 1) {
             auto ty     = w.arr(Parts{w, split, 1, 0}.shape(mr.So, ro), mr.To);
@@ -4163,8 +4173,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
                                         global_post, out_dptr, grid);
         }
-    } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb,
-                                                  is_identity_post(global_post, nps_n))) {
+    } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split)) {
         // `gpu.tc_run` multiplies 16-bit elements only, and over the whole reduction.
         tree = tree && !tc_plan->is_tf32;
         if (tree) tc_plan->Split = 1;
@@ -4180,7 +4189,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                 : tc_plan->b_split ? ", gathering B"
                                    : ", gathering B by element",
                 tc_plan->Split > 1 ? std::format(", split={}", tc_plan->Split) : std::string());
-        tc_plan->atomic = tc_plan->Split > 1 && unordered();
+        tc_plan->atomic = tc_plan->Split > 1 && order == 2;
+        tc_plan->order  = order;
         auto dst        = split_dst(tc_plan->Split, tc_plan->atomic);
         grid            = tc_plan->grid();
         auto tt         = TcTree{0,           tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,
@@ -4190,7 +4200,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                                              global_post, dst, grid)
                       : build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post,
                                         dst, grid);
-    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
+    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split);
                // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
                // kernel.
                // Measured: a tile of a single row (a depthwise convolution) is slower than a thread per cell.
@@ -4202,8 +4212,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             log().i(
                 "tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, split={})",
                 Sr, p.BM, p.BN, p.BK, p.TM, p.TN, p.Split);
-            if (p.Split > 1 && !mergeable()) p.Split = 1;
-            p.atomic   = p.Split > 1 && unordered();
+            p.atomic   = p.Split > 1 && order == 2;
             auto dst   = split_dst(p.Split, p.atomic);
             auto np    = p.atomic ? 1 : p.Split;
             auto t     = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn + (np > 1))),
@@ -4248,13 +4257,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         }
     }
     if (kernel) {
-    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, is_identity_post(global_post, nps_n));
+    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split);
                plan && !plan->permuted()) {
         log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, "
                 "dbuf={}, split={})",
                 Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf, plan->Split);
-        if (plan->Split > 1 && !mergeable()) plan->Split = 1;
-        plan->atomic = plan->Split > 1 && unordered();
+        plan->atomic = plan->Split > 1 && order == 2;
         auto dst     = split_dst(plan->Split, plan->atomic);
         grid         = plan->grid();
         kernel       = build_simt_kernel(
@@ -4310,8 +4318,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     const Def* after_split = after;
     if (partial) {
         Grid sum_grid;
-        auto sum = build_part_sum_kernel(w, n_parts, op, mr.Ro, mr.So, mr.To, mr.init, partial, post_map, global_post,
-                                         out_dptr, sum_grid);
+        auto sum      = build_part_sum_kernel(w, n_parts, comb_op(global_comb), mr.Ro, mr.So, mr.To, mr.init, partial,
+                                              post_map, global_post, out_dptr, sum_grid);
         auto sum_args = DefVec{partial};
         sum_args.insert(sum_args.end(), post_dptrs.begin(), post_dptrs.end());
         sum_args.push_back(out_dptr);
@@ -4504,6 +4512,12 @@ void LowerMapReduce::fold_attn() {
                          global(parts->sum.comb, parts->sum.To, "combGlobal"), global(mrc.comb, mrc.To, "combGlobal")};
         if (!softmax_fn(w, *parts, combs)) {
             skip("softmax");
+            continue;
+        }
+        // The kernel sums the rows and `P · V` a block of keys at a time, rescaling the partial sums.
+        if (!reduce_order(w, combs[1], parts->sum.To, parts->sum.init)
+            || !reduce_order(w, global(mr2.comb, mr2.To, "combGlobal"), mr2.To, mr2.init)) {
+            skip("order");
             continue;
         }
 

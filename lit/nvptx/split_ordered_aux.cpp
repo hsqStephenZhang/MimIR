@@ -6,8 +6,9 @@
 #include <vector>
 
 extern "C" {
+float* gemm_strict(float*, float*);
 float* gemm_ord(float*, float*);
-float* gemm_fast(float*, float*);
+float* gemm_any(float*, float*);
 }
 
 constexpr int M = 49, K = 4608, N = 512;
@@ -41,21 +42,27 @@ int main() {
     for (size_t i = 0; i != b.size(); ++i)
         b[i] = std::cos(0.11f * float(i)) * 1.7f;
 
-    int bad   = 0;
-    float* c0 = gemm_ord(a.data(), b.data());
-    int same  = 0;
-    for (int r = 1; r != 4; ++r) {
-        float* c = gemm_ord(a.data(), b.data());
-        same += std::memcmp(c, c0, sizeof(float) * M * N) == 0;
-        std::free(c);
+    int bad = 0;
+    struct Gemm {
+        const char* name;
+        float* (*f)(float*, float*);
+    };
+    for (auto [name, f] : {Gemm{"strict", gemm_strict}, Gemm{"ordered", gemm_ord}}) {
+        float* c0 = f(a.data(), b.data());
+        int same  = 0;
+        for (int r = 1; r != 4; ++r) {
+            float* c = f(a.data(), b.data());
+            same += std::memcmp(c, c0, sizeof(float) * M * N) == 0;
+            std::free(c);
+        }
+        if (same == 3) std::printf("%s: 4 runs identical\n", name);
+        bad += same != 3;
+        bad += check(name, c0, a, b);
+        std::free(c0);
     }
-    if (same == 3) std::printf("ordered: 4 runs identical\n");
-    bad += same != 3;
-    bad += check("ord", c0, a, b);
-    std::free(c0);
 
-    float* c = gemm_fast(a.data(), b.data());
-    bad += check("fast", c, a, b);
+    float* c = gemm_any(a.data(), b.data());
+    bad += check("any", c, a, b);
     std::free(c);
     if (!bad) std::printf("all split sums passed\n");
     return bad != 0;

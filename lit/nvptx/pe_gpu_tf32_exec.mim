@@ -37,9 +37,10 @@ plugin math;
 plugin affine;
 
 let F32 = math.F32;
+let ra = core.nat.add (math.mode.contract, math.mode.reassoc);
 
 fun mac (acc: F32, (a b: F32))@tt: F32 =
-    return (math.arith.add 0 (acc, math.arith.mul 0 (a, b)));
+    return (math.arith.add ra (acc, math.arith.mul ra (a, b)));
 
 fun add_bias (acc b: F32)@tt: F32 =
     return (math.arith.add 0 (acc, b));

@@ -1,5 +1,5 @@
 // RUN: rm -f %t.ll %t_dev.ll %t %t_tree.ll %t_tree_dev.ll %t_tree
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s --implicit-check-not='(2, 2, 9, 6, 10, 36) on GPU with'
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_conv_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
 // RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 -X gpu:pe-tree=2 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t_tree.ll -X nvptx:o-dev=%t_tree_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
@@ -8,7 +8,7 @@
 
 // CHECK-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_tiled_kernel
 // A grouped convolution permutes its output loops, which only a tree kernel writes; its tiles here are too low for one by default.
-// CHECK-DAG: reduce (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_reduce_kernel
+// Its addition does not reassociate, so no work-items share a cell, and a work-item per cell folds it.
 
 // TREE-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_run
 // TREE-DAG: tile the contraction over (2, 2, 9, 6, 10, 36) on GPU with gpu.simt_run

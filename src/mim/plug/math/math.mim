@@ -41,6 +41,7 @@ anx let PXR24   = F pxr24;
 /// ### mode
 ///
 /// Fine-tunes how strictly a floating-point operation must obey IEEE semantics - see mim::plug::math::Mode.
+/// `unordered` is no IEEE flag: on a reduction's combiner that may reassociate, it asks to merge partial results in arrival order, e.g. by atomic adds, so the result may differ from run to run.
 ///
 pub mod mode
     pub anx let none     = 0b0000000; // no optimizations allowed
@@ -54,6 +55,7 @@ pub mod mode
     pub anx let finite   = 0b0000011; // nnan | ninf
     pub anx let unsafe   = 0b1001100; // nsz | arcp | reassoc
     pub anx let fast     = 0b1111111; // everything above
+    pub anx let unordered = 0b10000000; // merge a reduction's partial results in arrival order
 end
 ///
 /// ## Numerical Operations

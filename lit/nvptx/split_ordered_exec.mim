@@ -10,16 +10,30 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 -DTF32 %S/split_ordered_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
 
-// A sum whose addition does not reassociate splits its reduction into parts that a second kernel adds in order, so that every run gives the same bits.
-// One that reassociates (`math.mode.fast`) adds its parts into the output in arrival order.
-// CHECK-COUNT-1: sum the 16 parts of the contraction over (49, 512, 4608) in order
-// CHECK-NOT: sum the
+// A sum without `math.mode.reassoc` keeps its order: no split, no atomics.
+// One with it splits its reduction into parts that a second kernel adds in order, so that every run gives the same bits.
+// Only one whose addition also asks for `math.mode.unordered` adds its parts into the output in arrival order.
+// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK:      add the 16 parts of the contraction over (49, 512, 4608) in arrival order
+// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK:      sum the 16 parts of the contraction over (49, 512, 4608) in order
+// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=1)
+// CHECK-NOT:  parts
 // DEV-DAG: define ptx_kernel void @mapReducePartSumKernel
 // DEV-DAG: atomicrmw fadd
-// TREE-COUNT-2: on GPU with gpu.simt_run ({{.*}}split=16)
-// TREE-COUNT-1: sum the 16 parts
-// AAM-COUNT-2: on GPU with gpu.aam_run ({{.*}}split=
-// AAM-COUNT-1: sum the {{[0-9]+}} parts of the contraction over (49, 512, 4608) in order
+// TREE:      simt_run ({{.*}}split=16)
+// TREE:      add the 16 parts
+// TREE:      simt_run ({{.*}}split=16)
+// TREE:      sum the 16 parts
+// TREE:      simt_run ({{.*}}split=1)
+// TREE-NOT:  parts
+// AAM:      gpu.aam_run ({{.*}}split=16
+// AAM:      add the 16 parts
+// AAM:      gpu.aam_run ({{.*}}split=16
+// AAM:      sum the 16 parts
+// AAM:      gpu.aam_run ({{[^)]*}}){{$}}
+// AAM-NOT:  parts
+// EXEC: strict: 4 runs identical
 // EXEC: ordered: 4 runs identical
 // EXEC: all split sums passed
 
@@ -28,11 +42,16 @@ plugin core;
 plugin math;
 
 let F32 = math.F32;
-let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
-let Q: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.fast, math.arith.mul math.mode.fast);
+let S: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let O: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.fast, math.arith.mul math.mode.fast);
+let any = core.nat.add (math.mode.fast, math.mode.unordered);
+let A: tensor.Ring = (F32, 0:F32, math.arith.add any, math.arith.mul any);
+
+extern fun gemm_strict (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d S (a, b));
 
 extern fun gemm_ord (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
-    return (tensor.product_2d R (a, b));
+    return (tensor.product_2d O (a, b));
 
-extern fun gemm_fast (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
-    return (tensor.product_2d Q (a, b));
+extern fun gemm_any (a: tensor.Tensor 2 (49, 4608) F32, b: tensor.Tensor 2 (4608, 512) F32): tensor.Tensor 2 (49, 512) F32 =
+    return (tensor.product_2d A (a, b));

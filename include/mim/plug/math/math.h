@@ -36,6 +36,7 @@ enum class Mode : nat_t {
            | arcp | contract | afn
            | reassoc,              ///< All flags.
     bot    = fast,                 ///< Alias for Mode::fast.
+    unordered = 1 << 7,            ///< No IEEE flag: a reduction with this combiner may merge partial results in arrival order.
 };
 // clang-format on
 

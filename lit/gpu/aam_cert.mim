@@ -10,69 +10,71 @@ plugin tensor;
 let tree = gpu.aam_wgmma_tree (64, 128, 32, 3);
 let none = gpu.aam_inputs @(2, 3) (ff, ff);
 let good = (8, 128, 1, (256, 192, 128), (64, 128, 32), 2, 32, 4, 3, 2, 1, 4, (64, 128), (32, 32), (tt, tt), (tt, tt), 2, 24576, 73752, tt, (64, 128, 32),
-            (1, 1), 128, (1, 1, 1), (64, 128, 128), ff, (0, 0), 0);
-let _    = refly.struc.e (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4, ff) (gpu.aam_inputs @(2, 3) (tt, tt)) tree, good);
+            (1, 1), 128, (1, 1, 1), (64, 128, 128), ff, 0, (0, 0), 0);
+let _    = refly.struc.e (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4, ff, 0) (gpu.aam_inputs @(2, 3) (tt, tt)) tree, good);
 
 let rules = λ (c: gpu.AamCert (2, 3)): Nat = gpu.aam_check @(2, 3) 2 c;
 let _     = refly.struc.e (rules good, 0);
 
-let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd) = good;
+let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd) = good;
 // 1: the shared memory is not what the tiles and mbarriers take.
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, 73744, fe, lf, en, un, al, gr, mg, ro, fd), 1);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, 73744, fe, lf, en, un, al, gr, mg, od, ro, fd), 1);
 // 2: a fill expects other bytes or copies than it starts.
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, 24704, sm, fe, lf, en, un, al, gr, mg, ro, fd), 2);
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, 3, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 2);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, 24704, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 2);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, 3, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 2);
 // 4 and 8: a fill a whole ring ahead arrives on a stage no one waited for, whose group is still in flight.
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, 3, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 12);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, 3, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 12);
 // 8: two groups in flight read the stage that is filled again.
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 2, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 8);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 2, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 8);
 // 16: a mapped tile is not published.
-let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, ff, lf, en, un, al, gr, mg, ro, fd), 16);
+let _ = refly.struc.e (rules (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, ff, lf, en, un, al, gr, mg, od, ro, fd), 16);
 // 32: the work-items are not the warpgroups that compute.
-let _ = refly.struc.e (rules (gx, 96, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 32);
-let _ = refly.struc.e (rules (gx, 256, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 32);
+let _ = refly.struc.e (rules (gx, 96, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 32);
+let _ = refly.struc.e (rules (gx, 256, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 32);
 // 64: a tile of the output has no work-group.
-let _ = refly.struc.e (rules (7, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 64);
+let _ = refly.struc.e (rules (7, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 64);
 // 256: the Pipeline starts more fills ahead than it has tiles.
-let _ = refly.struc.e (rules (gx, bx, cs, (256, 192, 32), tl, ax, sp, 1, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (64, 128, 32), mg, ro, fd), 256);
+let _ = refly.struc.e (rules (gx, bx, cs, (256, 192, 32), tl, ax, sp, 1, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (64, 128, 32), mg, od, ro, fd), 256);
 // 512: work-groups split the reduction, 16 of them, without a write that merges.
-let _ = refly.struc.e (rules (16, bx, cs, ex, tl, ax, sp, 2, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (64, 128, 64), mg, ro, fd), 512);
+let _ = refly.struc.e (rules (16, bx, cs, ex, tl, ax, sp, 2, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (64, 128, 64), mg, od, ro, fd), 512);
 
 // Trees that break a rule by themselves: one stage, and more stages than shared memory holds.
-let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4, ff) none (gpu.aam_wgmma_tree (64, 128, 32, 1))), 4);
-let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 512, 512), (0, 1), (2, 2), 4, ff) none (gpu.aam_wgmma_tree (128, 256, 32, 8))), 1);
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 128), (0, 1), (2, 2), 4, ff, 0) none (gpu.aam_wgmma_tree (64, 128, 32, 1))), 4);
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 512, 512), (0, 1), (2, 2), 4, ff, 0) none (gpu.aam_wgmma_tree (128, 256, 32, 8))), 1);
 // A box of 48 elements along k is no whole number of 128-byte TMA rows: rules 128 (box) and 256 (step).
-let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 144), (0, 1), (2, 2), 4, ff) none (gpu.aam_wgmma_tree (64, 128, 48, 3))), 384);
+let _ = refly.struc.e (rules (gpu.aam_cert @(2, 3) ((256, 192, 144), (0, 1), (2, 2), 4, ff, 0) none (gpu.aam_wgmma_tree (64, 128, 48, 3))), 384);
 
 // A TF32 convolution over (b, m, n | k) = (2, 64, 200, 144) by mma.sync: 32 × 32 tiles of 1 × 2 warps, 4 stages of 8 elements along k,
 // the weights in 16-byte chunks and the input packed by element, and work-groups that take 72 of k each and merge.
 let conv  = gpu.aam_mma_tree (32, 32, 8, 1, 2, 4, 72, tt, tt);
 let none4 = gpu.aam_inputs @(2, 4) (ff, ff);
 let good4 = (56, 64, 2, (2, 64, 200, 144), (1, 32, 32, 8), 3, 8, 9, 4, 3, 0, 4, (32, 32), (8, 8), (tt, tt), (ff, ff), 320, 0, 8192, ff, (1, 32, 16, 8),
-             (2, 3), 32, (1, 1, 2, 1), (1, 32, 32, 72), tt, (0, 0), 0);
-let _     = refly.struc.e (gpu.aam_cert @(2, 4) ((2, 64, 200, 144), (1, 2), (3, 3), 4, tt) none4 conv, good4);
+             (2, 3), 32, (1, 1, 2, 1), (1, 32, 32, 72), tt, 2, (0, 0), 0);
+let _     = refly.struc.e (gpu.aam_cert @(2, 4) ((2, 64, 200, 144), (1, 2), (3, 3), 4, tt, 2) none4 conv, good4);
 let rules4 = λ (c: gpu.AamCert (2, 4)): Nat = gpu.aam_check @(2, 4) 3 c;
 let _      = refly.struc.e (rules4 good4, 0);
 
-let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd) = good4;
+let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd) = good4;
 // 8: an mma.sync leaves no group in flight.
-let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 8);
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 8);
 // 32: the warps do not tile the work-group's tile, or are not as many as the work-items make.
-let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, (1, 1, 1, 1), gr, mg, ro, fd), 32);
-let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, (1, 32, 8, 8), en, un, al, gr, mg, ro, fd), 32);
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, (1, 1, 1, 1), gr, mg, od, ro, fd), 32);
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, (1, 32, 8, 8), en, un, al, gr, mg, od, ro, fd), 32);
 // 64: the runs of the reduction have no work-groups.
-let _ = refly.struc.e (rules4 (28, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 64);
+let _ = refly.struc.e (rules4 (28, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 64);
 // 2 and 128: an mma.sync does not read a TMA box, whose bytes no one expects.
-let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, (1, 3), un, al, gr, mg, ro, fd), 131);
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, (1, 3), un, al, gr, mg, od, ro, fd), 131);
 // 128: 96 work-items do not share the 64 chunks of a tile evenly, nor pack 32 rows.
-let _ = refly.struc.e (rules4 (gx, 96, 3, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 160);
+let _ = refly.struc.e (rules4 (gx, 96, 3, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 160);
 // 512: the write does not merge the runs, or a run is no whole number of steps.
-let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, ff, ro, fd), 512);
-let _ = refly.struc.e (rules4 (gx, bx, cs, (2, 64, 200, 140), tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (1, 32, 32, 70), mg, ro, fd), 512);
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, ff, od, ro, fd), 512);
+let _ = refly.struc.e (rules4 (gx, bx, cs, (2, 64, 200, 140), tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, (1, 32, 32, 70), mg, od, ro, fd), 512);
+// 512: the write merges the runs in arrival order, which a combiner that only reassociates in a fixed order does not permit.
+let _ = refly.struc.e (rules4 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, 1, ro, fd), 512);
 
 // Trees that break a rule by themselves: more stages ahead than a run has steps, and a step that is no pair of 16-byte chunks, whose tiles the work-items do not share evenly.
-let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 16), (1, 3), (3, 2), 4, ff) none4 (gpu.aam_mma_tree (32, 32, 8, 1, 2, 4, 16, ff, ff))), 256);
-let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 48), (1, 3), (3, 2), 4, ff) none4 (gpu.aam_mma_tree (32, 32, 12, 1, 2, 2, 48, ff, ff))), 384);
+let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 16), (1, 3), (3, 2), 4, ff, 0) none4 (gpu.aam_mma_tree (32, 32, 8, 1, 2, 4, 16, ff, ff))), 256);
+let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 48), (1, 3), (3, 2), 4, ff, 0) none4 (gpu.aam_mma_tree (32, 32, 12, 1, 2, 2, 48, ff, ff))), 384);
 
 // A contraction over (b, q, v | t, d) = (4, 100, 64, 100, 64) of a produced slot 3 with slot 2, slot 3 being the contraction of slots 0 and 1 over d:
 // 64 rows of q a work-group, a warp per 16 with its rows of slot 0, mapped, and slot 3 in registers; 2 stages of 64 along t, slots 1 and 2 in padded rows
@@ -81,22 +83,22 @@ let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 48), (1, 3), (3
 let attn  = gpu.aam_attn_tree (64, 64, 2);
 let made  = gpu.aam_attn_slots tt;
 let good5 = (8, 128, 4, (4, 100, 64, 100, 64), (1, 64, 64, 100, 64), 3, 64, 2, 2, 1, 0, 4, (64, 64, 64, 64), (64, 64, 64, 64), (ff, tt, tt, ff), (tt, tt, tt, ff), 2048, 0, 75776, tt,
-             (1, 16, 64, 64, 64), (0, 4, 4, 0), 32, (1, 4, 1, 1, 1), (1, 64, 64, 100, 64), ff, (1, 2, 3, 4), 4);
-let cert5 = gpu.aam_cert @(4, 5) ((4, 100, 64, 100, 64), (1, 3, 3, 1), (4, 4, 2, 3), 4, ff);
+             (1, 16, 64, 64, 64), (0, 4, 4, 0), 32, (1, 4, 1, 1, 1), (1, 64, 64, 100, 64), ff, 0, (1, 2, 3, 4), 4);
+let cert5 = gpu.aam_cert @(4, 5) ((4, 100, 64, 100, 64), (1, 3, 3, 1), (4, 4, 2, 3), 4, ff, 0);
 let _     = refly.struc.e (cert5 made attn, good5);
 let rules5 = λ (c: gpu.AamCert (4, 5)): Nat = gpu.aam_check @(4, 5) 3 c;
 let _      = refly.struc.e (rules5 good5, 0);
 
-let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd) = good5;
+let (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd) = good5;
 // 1, 16 and 1024: no input is in registers, so slot 0 would be staged and mapped as chunks.
-let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, (0, 2, 3, 4), fd), 1041);
+let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, (0, 2, 3, 4), fd), 1041);
 // 1024: the producer's tile has other columns than the rows in registers, or a warp takes 32 rows.
-let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, 3), 1024);
-let _ = refly.struc.e (rules5 (gx, 64, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, (1, 32, 64, 64, 64), en, un, (1, 2, 1, 1, 1), gr, mg, ro, fd), 1024);
+let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, 3), 1024);
+let _ = refly.struc.e (rules5 (gx, 64, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, (1, 32, 64, 64, 64), en, un, (1, 2, 1, 1, 1), gr, mg, od, ro, fd), 1024);
 // 1 and 1024: a tile of swizzled chunks is not what a producer's Leaf reads.
-let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, (0, 2, 4, 0), un, al, gr, mg, ro, fd), 1041);
+let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, (0, 2, 4, 0), un, al, gr, mg, od, ro, fd), 1041);
 // 8: a step of the Pipeline leaves nothing in flight.
-let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, ro, fd), 8);
+let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd), 8);
 // 1 and 256: a tree whose stages take more shared memory than a work-group has, and more fills ahead than the loop has blocks.
 let _ = refly.struc.e (rules5 (cert5 made (gpu.aam_attn_tree (64, 64, 8))), 257);
 

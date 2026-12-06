@@ -21,9 +21,10 @@ plugin math;
 plugin affine;
 
 let F32 = math.F32;
+let ra = core.nat.add (math.mode.contract, math.mode.reassoc);
 
 fun mac (acc: F32, (a b: F32))@tt: F32 =
-    return (math.arith.add 0 (acc, math.arith.mul 0 (a, b)));
+    return (math.arith.add ra (acc, math.arith.mul ra (a, b)));
 
 extern fun attn (q k v: tensor.Tensor 4 (2, 100, 2, 64) F32, mask: tensor.Tensor 2 (100, 100) F32): tensor.Tensor 4 (2, 2, 100, 64) F32 =
     let s  = tensor.map_reduce ((2, 2, 100, 100), (2, 2, 100, 100, 64)) @((F32, F32), (4, 4), ((2, 100, 2, 64), (2, 100, 2, 64))) (mac, 0:F32)
@@ -32,6 +33,6 @@ extern fun attn (q k v: tensor.Tensor 4 (2, 100, 2, 64) F32, mask: tensor.Tensor
     let eq = tensor.unary (λ (x: F32): Bool = math.cmp.uglE 0 (0:F32, x)) mask;
     let mb = tensor.broadcast_in_dim @(Bool, 2, 4) ((100, 100), (2, 2, 100, 100), eq, (2₄, 3₄));
     let ms = tensor.select (mb, tensor.splat ((2, 2, 100, 100), math.neg_inf (23, 8)), sc);
-    let p  = tensor.softmax 0 3₄ ms;
+    let p  = tensor.softmax ra 3₄ ms;
     return (tensor.map_reduce ((2, 2, 100, 64), (2, 2, 100, 64, 100)) @((F32, F32), (4, 4), ((2, 2, 100, 100), (2, 100, 2, 64))) (mac, 0:F32)
                  (tensor.proj_map @(5, 4) (0, 1, 2, 3)) (tensor.proj_map @(5, 4) (0, 1, 2, 4), tensor.proj_map @(5, 4) (0, 4, 1, 3)) (p, v));

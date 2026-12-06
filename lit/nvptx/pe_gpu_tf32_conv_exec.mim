@@ -23,7 +23,8 @@ plugin tensor;
 plugin math;
 
 let F32 = math.F32;
-let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let ra = core.nat.add (math.mode.contract, math.mode.reassoc);
+let R: tensor.Ring = (F32, 0:F32, math.arith.add ra, math.arith.mul ra);
 
 extern fun conv_pad (x: tensor.Tensor 4 (2, 8, 14, 15) F32, w: tensor.Tensor 4 (32, 8, 3, 3) F32): tensor.Tensor 4 (2, 32, 14, 15) F32 =
     return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
@@ -38,7 +39,7 @@ extern fun conv_rgb (x: tensor.Tensor 4 (1, 3, 20, 20) F32, w: tensor.Tensor 4 (
     return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
 
 fun mac (acc: F32, (a b: F32))@tt: F32 =
-    return (math.arith.add 0 (acc, math.arith.mul 0 (a, b)));
+    return (math.arith.add ra (acc, math.arith.mul ra (a, b)));
 
 // B's offset `(n·40 + k) mod 2880` splits only given the ranges of n and k, so each element is addressed as a whole.
 let d      = tensor.affd @(3, 2);
