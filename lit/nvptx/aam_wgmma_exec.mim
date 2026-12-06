@@ -21,7 +21,7 @@
 // A Map on A makes the LeafAsync publish the tile first.
 // CERT-DAG: gpu.aam certificate of the contraction over (141, 152, 136): (6, 128, 1, (141, 152, 136), (64, 128, 64), 2, 64, 3, 3, 2, 1, 2, ‹2; 64›, (64, 128), ‹2; tt›, (tt, ff), 3, 24576, 73752, tt, (64, 128, 64), ‹2; 1›, 128, ‹3; 1›, (64, 128, 136), ff, ‹2; 0›, 0), rules broken: 0
 
-// DEV-DAG: define ptx_kernel void @mapReduceWgmmaKernel
+// DEV-DAG: define ptx_kernel void @mapReduceAamWgmmaKernel
 // DEV-DAG: mbarrier.init.shared::cta.b64
 // DEV-DAG: mbarrier.arrive.expect_tx.shared::cta.b64
 // DEV-DAG: cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes

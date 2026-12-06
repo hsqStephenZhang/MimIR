@@ -26,7 +26,7 @@
 // Work-groups that split the reduction take 4 of its 8 steps each and merge: 4 × 4 tiles × 2 runs.
 // CERT-DAG: gpu.aam certificate of the contraction over (1, 128, 128, 64): (32, 64, 2, (1, 128, 128, 64), (1, 32, 32, 8), 3, 8, 4, 4, 3, 0, 4, (32, 8), (8, 32), ‹2; tt›, ‹2; ff›, 128, 0, 8192, ff, (1, 32, 16, 8), ‹2; 2›, 32, (1, 1, 2, 1), (1, 32, 32, 32), tt, ‹2; 0›, 0), rules broken: 0
 // CERT-DAG: gpu.aam certificate of the contraction over (1, 53, 72, 40): (6, 64, 2, (1, 53, 72, 40), (1, 32, 32, 8), 3, 8, 5, 4, 3, 0, 4, (32, 8), (8, 32), ‹2; tt›, ‹2; ff›, 128, 0, 8192, ff, (1, 32, 16, 8), ‹2; 2›, 32, (1, 1, 2, 1), (1, 32, 32, 40), ff, ‹2; 0›, 0), rules broken: 0
-// DEV-DAG: define ptx_kernel void @mapReduceTcKernel
+// DEV-DAG: define ptx_kernel void @mapReduceAamKernel
 // DEV-DAG: @llvm.nvvm.cp.async.cg.shared.global.16
 // DEV-DAG: @llvm.nvvm.cp.async.commit.group
 // DEV-DAG: @llvm.nvvm.cp.async.wait.group(i32 2)

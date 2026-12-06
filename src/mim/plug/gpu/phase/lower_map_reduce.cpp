@@ -743,7 +743,7 @@ Lam* build_tc_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("mapReduceTcKernel");
+              ->set(plan.tree ? "mapReduceAamKernel" : "mapReduceTcKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
 
     DefVec k_dptrs(nis);
@@ -1169,7 +1169,7 @@ Lam* build_wgmma_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("mapReduceWgmmaKernel");
+              ->set(plan.aam() ? "mapReduceAamWgmmaKernel" : "mapReduceWgmmaKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
 
     auto k_map_a = k_args->proj(2 + nps + 1, 0);
@@ -2680,7 +2680,7 @@ Lam* build_attn_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("attnTcKernel");
+              ->set(w.driver().arg_nat("gpu", "aam").value_or(0) != 0 ? "attnAamKernel" : "attnTcKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
     auto i32 = [&](const Def* nat_val) {
         return w.call(core::conv::u, w.lit_nat(nat_t(1) << 32), w.call<core::bitcast>(i64_ty, nat_val));
