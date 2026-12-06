@@ -35,6 +35,11 @@ struct NvptxCompileArgs {
 constexpr auto Default_Compute_Cap = "75";
 /// What `opt` runs on a module that links libdevice, whose functions it has to inline.
 constexpr auto Opt_Libdevice = R"(-passes="default<O2>,nvvm-reflect")";
+/// What `opt` runs on kernels of one cell per work-item.
+/// Unrolling a cell's reduction first lets `default<O2>` narrow its index arithmetic, which stays 64 bits wide
+/// otherwise.
+constexpr auto Opt_Cells
+    = R"(-passes="function(sroa,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-unroll),default<O2>,nvvm-reflect")";
 /// What `opt` runs on any other module.
 /// Measured on H200: `default<O2>` slows the contraction kernels of a convolution by a sixth, these passes speed every
 /// kernel up.
@@ -125,11 +130,14 @@ void link_libdevice(const NvptxCompileArgs& c) {
                                      c.dev_bc_raw_name));
 }
 
-/// The kernels that compute one output cell per work-item, which `Opt_Libdevice` compiles faster than `Opt_Kernels`.
-constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
+/// The kernels that compute one output cell per work-item, which `Opt_Libdevice` compiles faster than `Opt_Kernels`,
+/// and those among them that run a tree, which `Opt_Cells` compiles faster still.
+constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel)_";
+constexpr auto Cell_Trees   = "^(mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
+constexpr auto All_Cells    = "^(mapReduceKernel|padKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
 
 struct KernelKinds {
-    bool cells = false, others = false, helpers = false;
+    bool cells = false, trees = false, others = false, helpers = false;
 };
 
 /// Which kinds of functions the device module @p ll defines.
@@ -143,10 +151,11 @@ KernelKinds kernel_kinds(const std::string& ll) {
         if (!line.starts_with("define ptx_kernel ") || at == std::string::npos)
             k.helpers = true;
         else if (auto name = std::string_view(line).substr(at + 1);
-                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_")
-                 || name.starts_with("mapReduceCellTreeKernel_") || name.starts_with("padTreeKernel_")
-                 || name.starts_with("concatTreeKernel_"))
+                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_"))
             k.cells = true;
+        else if (name.starts_with("mapReduceCellTreeKernel_") || name.starts_with("padTreeKernel_")
+                 || name.starts_with("concatTreeKernel_"))
+            k.trees = true;
         else
             k.others = true;
     }
@@ -164,17 +173,25 @@ void optimize_bytecode(const NvptxCompileArgs& c, bool uses_libdevice) {
 
     // Measured on H200: `Opt_Kernels` makes a kernel of one cell per work-item a third slower than `Opt_Libdevice`.
     auto k = kernel_kinds(opt_input);
-    if (!k.cells || k.helpers) return run_opt(Opt_Kernels, opt_input, c.dev_bc_opt_name);
-    if (!k.others) return run_opt(Opt_Libdevice, opt_input, c.dev_bc_opt_name);
+    if ((!k.cells && !k.trees) || k.helpers) return run_opt(Opt_Kernels, opt_input, c.dev_bc_opt_name);
+    if (!k.others && !k.trees) return run_opt(Opt_Libdevice, opt_input, c.dev_bc_opt_name);
+    if (!k.others && !k.cells) return run_opt(Opt_Cells, opt_input, c.dev_bc_opt_name);
 
     auto extract = fe::sys::require_cmd("llvm-extract");
     auto link    = fe::sys::require_cmd("llvm-link");
-    auto cells = c.dev_bc_opt_name + ".cells.bc", rest = c.dev_bc_opt_name + ".rest.bc";
-    fe::sys::require_run(std::format("{} --rfunc='{}' {} -o {}", extract, Cell_Kernels, opt_input, cells));
-    fe::sys::require_run(std::format("{} --delete --rfunc='{}' {} -o {}", extract, Cell_Kernels, opt_input, rest));
-    run_opt(Opt_Libdevice, cells, cells);
-    run_opt(Opt_Kernels, rest, rest);
-    fe::sys::require_run(std::format("{} {} {} -o {}", link, cells, rest, c.dev_bc_opt_name));
+    std::string parts;
+    auto part = [&](bool any, const char* funcs, bool del, const char* passes, const char* suffix) {
+        if (!any) return;
+        auto bc = c.dev_bc_opt_name + suffix;
+        fe::sys::require_run(
+            std::format("{}{} --rfunc='{}' {} -o {}", extract, del ? " --delete" : "", funcs, opt_input, bc));
+        run_opt(passes, bc, bc);
+        parts += " " + bc;
+    };
+    part(k.cells, Cell_Kernels, false, Opt_Libdevice, ".cells.bc");
+    part(k.trees, Cell_Trees, false, Opt_Cells, ".trees.bc");
+    part(k.others, All_Cells, true, Opt_Kernels, ".rest.bc");
+    fe::sys::require_run(std::format("{}{} -o {}", link, parts, c.dev_bc_opt_name));
 }
 
 void compile2ptx(const NvptxCompileArgs& c, bool use_opt_bc) {

@@ -1,45 +1,47 @@
 // RUN: rm -rf %t.d && mkdir %t.d && cd %t.d
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=1 %S/concat_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s --check-prefix=CAT
+// RUN: %mim -VVV -p opt -p gpu %S/concat_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s --check-prefix=CAT
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=CATDEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/concat_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=1 %S/resident_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=PAD
+// RUN: %mim -VVV -p opt -p gpu %S/resident_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=PAD
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefix=PADDEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/resident_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=1 %S/pe_gpu_reduce_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=RED
+// RUN: %mim -VVV -p opt -p gpu %S/pe_gpu_reduce_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=RED
 // RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=REDDEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_reduce_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=1 -X gpu:pe-tree=1 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll 2>&1 | %FileCheck %s --check-prefix=ALL
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %S/../tensor/pe_cpu_conv_exec.mim -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll 2>&1 | %FileCheck %s --check-prefix=ALL
 // RUN: %FileCheck %s --input-file=%t4_dev.ll --check-prefix=ALLDEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_conv_aux.cpp %t4.ll -lcuda -o %t4 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t4 %}
 // UNSUPPORTED: roundtrip
 
-// With `-X gpu:cell-tree=1` a work-item per cell is `gpu.simt_cell_tree` through `gpu.simt_run`: a pad and a concat read their cell through one slot,
+// A work-item per cell is `gpu.simt_cell_tree` through `gpu.simt_run`: a pad and a concat read their cell through one slot,
 // and a reduction without a tiling splits its last loop over the work-items of a cell.
 
-// CAT: concatenate to (40, 96) on GPU with gpu.simt_run (a work-item per cell, tiles 10, 96)
+// CAT: concatenate to (40, 96) on GPU with gpu.simt_run (a work-item per cell, 1024 a work-group)
 // CATDEV: define ptx_kernel void @concatTreeKernel
 // CATDEV-NOT: @concatKernel
 
-// PAD-DAG: pad to (52, 50) on GPU with gpu.simt_run (a work-item per cell, tiles 20, 50)
-// PAD-DAG: pad to (53, 51) on GPU with gpu.simt_run (a work-item per cell, tiles 20, 51)
-// PAD-DAG: run (53, 51) on GPU with gpu.simt_run (a work-item per cell, tiles 5, 51, NT=1)
+// PAD-DAG: pad to (52, 50) on GPU with gpu.simt_run (a work-item per cell, 1024 a work-group)
+// PAD-DAG: pad to (53, 51) on GPU with gpu.simt_run (a work-item per cell, 1024 a work-group)
+// PAD-DAG: run (53, 51) on GPU with gpu.simt_run (a work-item per cell, 256 a work-group, NT=1)
 // PADDEV-DAG: define ptx_kernel void @padTreeKernel
 // PADDEV-DAG: define ptx_kernel void @mapReduceCellTreeKernel
 // PADDEV-NOT: @padKernel
 // PADDEV-NOT: @mapReduceKernel
 
-// RED-DAG: run (17, 513) on GPU with gpu.simt_run (a work-item per cell, tiles 1, NT=256)
-// RED-DAG: run (1, 9000, 300) on GPU with gpu.simt_run (a work-item per cell, tiles 1, 1, NT=32)
+// RED-DAG: run (17, 513) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=256)
+// RED-DAG: run (1, 9000, 300) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
 // RED-NOT: gpu.simt_reduce_kernel
 // REDDEV: define ptx_kernel void @mapReduceCellTreeKernel
 // REDDEV: shfl.sync.bfly
 
 // ALL-NOT: gpu.simt_reduce_kernel
 // ALL-NOT: gpu.simt_tiled_kernel
+// ALL: llvm-extract --rfunc='^(mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_'
+// ALL: opt -mtriple=nvptx64-nvidia-cuda -passes="function({{.*}}loop-unroll),default<O2>,nvvm-reflect"
 // ALLDEV-NOT: @mapReduceKernel
 // ALLDEV-NOT: @padKernel
 // ALLDEV-NOT: @mapReduceSimt

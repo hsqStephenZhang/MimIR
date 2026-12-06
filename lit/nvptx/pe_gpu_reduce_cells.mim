@@ -1,5 +1,5 @@
 // RUN: rm -f %t.ll %t_dev.ll
-// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 
 // A reduction with thousands of cells runs one thread per cell, a block per cell only where the cells are few.
 // Thousands of long rows that each thread would read on its own take a warp per cell, also through a reshape.

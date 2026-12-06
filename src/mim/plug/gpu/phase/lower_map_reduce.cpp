@@ -2986,25 +2986,36 @@ CellTiles cell_tiles(const Vector<nat_t>& out_dims, nat_t items) {
     return res;
 }
 
-/// Builds a SIMT kernel that runs `gpu.simt_cell_tree` through `gpu.simt_run` over the cells of an output of shape
-/// @p s_out, the last of its arguments @p arg_tys: @p read yields a cell's element from the memory, the arguments and
-/// the cell's coordinates as `I64`.
+/// The coordinates of cell @p flat of a row-major space of shape @p dims.
+DefVec unflatten(World& w, const Vector<nat_t>& dims, const Def* flat) {
+    auto res     = DefVec(dims.size());
+    nat_t stride = 1;
+    for (size_t d = dims.size(); d-- != 0; stride *= dims[d]) {
+        auto q = stride == 1 ? flat : w.call(core::nat::div, Defs{flat, w.lit_nat(stride)});
+        res[d] = d == 0 ? q : w.call(core::nat::rem, Defs{q, w.lit_nat(dims[d])});
+    }
+    return res;
+}
+
+/// Builds a SIMT kernel that runs `gpu.simt_cell_tree` through `gpu.simt_run` over the one loop of the cells of an
+/// output of shape @p s_out, the last of its arguments @p arg_tys: @p read yields a cell's element from the memory,
+/// the arguments and the cell's coordinates as `I64`.
 Lam* build_cell_kernel(World& w,
                        const char* name,
-                       const CellTiles& ct,
+                       const Vector<nat_t>& out_dims,
+                       const Grid& grid,
                        const Def* s_out,
                        const Def* T,
                        Defs arg_tys,
                        auto read) {
-    auto ro        = ct.tiles.size();
-    auto n         = w.lit_nat(ro);
+    auto ro        = out_dims.size();
+    auto n         = w.lit_nat_1();
     auto global_ty = w.annex<gpu::GlobalM>();
     auto shared_ty = w.annex<gpu::SharedM>();
     auto const_ty  = w.annex<gpu::ConstM>();
     auto local_ty  = w.annex<gpu::LocalM>();
     auto i64_ty    = w.type_i64();
-    auto coords_ty = w.arr(n, w.type_nat());
-    auto& grid     = ct.grid;
+    auto coords_ty = w.type_nat();
 
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
@@ -3015,32 +3026,33 @@ Lam* build_cell_kernel(World& w,
 
     auto rd       = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, T}))->set("readAt");
     auto [rm, rx] = rd->vars<2>();
-    auto iters    = DefVec(ro, [&](size_t d) { return w.call<core::bitcast>(i64_ty, rx->proj(ro, d)); });
+    auto rc       = unflatten(w, out_dims, rx);
+    auto iters    = DefVec(ro, [&](size_t d) { return w.call<core::bitcast>(i64_ty, rc[d]); });
     auto [m, e]   = read(rm, args, iters);
     rd->set(true, w.tuple({m, e}));
 
     auto wr           = w.mut_lam(Defs{global_ty, coords_ty, T}, global_ty)->set("writeAt");
     auto [wm, wo, wv] = wr->vars<3>();
-    auto cell         = DefVec(ro, [&](size_t d) {
-        return w.call(core::conv::u, s_out->proj(ro, d), w.call<core::bitcast>(i64_ty, wo->proj(ro, d)));
-    });
+    auto wc           = unflatten(w, out_dims, wo);
+    auto cell         = DefVec(
+        ro, [&](size_t d) { return w.call(core::conv::u, s_out->proj(ro, d), w.call<core::bitcast>(i64_ty, wc[d])); });
     wr->set(true, w.call<mem::store>(Defs{wm, mem::op_lea_tuple(args.back(), *Shape(w, cell).fold(s_out)), wv}));
 
     auto arr4 = w.arr(4, T);
     auto take = w.app(w.annex<gpu::simt_take>(), T);
     auto tree = w.app(w.app(w.app(w.annex<gpu::simt_cell_tree>(), w.lit_nat_1()), {n, n}),
-                      {w.tuple(DefVec(ro, [&](size_t d) { return w.lit_nat(ct.tiles[d]); })), w.lit_nat_1()});
+                      {w.lit_nat(grid.n_items), w.lit_nat_1()});
 
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat_1(), T, n, n, T});
-    run            = w.app(run, {s_out, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1()});
-    run            = w.app(run, {take, w.bot(T), take});
-    run            = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(),
-                                 w.pack(n, w.lit_tt()), w.lit_nat(ro - 1), wr, wr,
-                                 w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(), w.lit_ff()});
-    run            = w.app(run, tree);
-    auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
-    auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
+    run = w.app(run, {w.lit_nat(grid.total), w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1()});
+    run = w.app(run, {take, w.bot(T), take});
+    run = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
+                      w.lit_nat_0(), wr, wr, w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(),
+                      w.lit_ff()});
+    run = w.app(run, tree);
+    auto group_nat                = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
+    auto item_nat                 = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
     return kernel;
@@ -3471,12 +3483,11 @@ const Def* LowerMapReduce::lower_pad(const App* app) {
     bool replicate = Lit::as(mode) != 0;
     auto value     = rewrite(old_value);
     Lam* kernel;
-    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(0)) {
-        auto ct = cell_tiles(out_dims, 1024);
-        grid    = ct.grid;
-        log().i("pad to {} on GPU with gpu.simt_run (a work-item per cell, tiles {})", s_out, fe::Join(ct.tiles, ", "));
+    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)) {
+        grid = grid_layout(out_dims);
+        log().i("pad to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out, grid.n_items);
         kernel = build_cell_kernel(
-            w, "padTreeKernel", ct, s_out, T, Defs{in_dptr->type(), out_dptr->type()},
+            w, "padTreeKernel", out_dims, grid, s_out, T, Defs{in_dptr->type(), out_dptr->type()},
             [&](const Def* m, Defs args, Defs iters) {
                 auto [coords, valid] = btensor::pad_coords(iters, lo, s_in, replicate);
                 auto [rd_mem, elem]
@@ -3517,13 +3528,12 @@ const Def* LowerMapReduce::lower_concat(const App* app) {
     auto dptr_tys                   = DefVec(nis + 1, [&](size_t i) { return dptrs[i]->type(); });
 
     Lam* kernel;
-    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(0)) {
-        auto ct = cell_tiles(out_dims, 1024);
-        grid    = ct.grid;
-        log().i("concatenate to {} on GPU with gpu.simt_run (a work-item per cell, tiles {})", s_out,
-                fe::Join(ct.tiles, ", "));
+    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)) {
+        grid = grid_layout(out_dims);
+        log().i("concatenate to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out,
+                grid.n_items);
         kernel = build_cell_kernel(
-            w, "concatTreeKernel", ct, s_out, T, dptr_tys, [&](const Def* m, Defs args, Defs iters) {
+            w, "concatTreeKernel", out_dims, grid, s_out, T, dptr_tys, [&](const Def* m, Defs args, Defs iters) {
                 auto read = [&](u64 i, const Def* ax_idx) {
                     auto s_in   = Sis->proj(nis, i);
                     auto coords = DefVec(rank, [&](size_t d) {
@@ -3580,11 +3590,17 @@ Lam* build_tree_kernel(World& w,
                        bool accum_ok,
                        nat_t vw,
                        const Vector<nat_t>& loops,
-                       const char* name = "mapReduceTreeKernel") {
+                       const char* name          = "mapReduceTreeKernel",
+                       bool flat                 = false,
+                       const Vector<bool>& runs4 = {}) {
     auto nis       = ins.n();
     auto nps       = post_ins.n();
     auto ro        = *Lit::isa<nat_t>(Ro);
-    auto n         = w.lit_nat(rn);
+    auto ln        = flat ? rn - ro + 1 : rn;
+    auto lro       = flat ? 1 : ro;
+    auto n         = w.lit_nat(ln);
+    auto rn_lit    = w.lit_nat(rn);
+    auto LRo       = flat ? w.lit_nat_1() : Ro;
     auto global_ty = w.annex<gpu::GlobalM>();
     auto shared_ty = w.annex<gpu::SharedM>();
     auto const_ty  = w.annex<gpu::ConstM>();
@@ -3610,36 +3626,75 @@ Lam* build_tree_kernel(World& w,
         = [&](const Def* size, const Def* x) { return w.call(core::conv::u, size, w.call<core::bitcast>(i64_ty, x)); };
     auto coords_ty = w.arr(n, nat_ty);
 
+    // The loops of a flat kernel are the output's cells as one loop, then the reduction's.
+    auto out_dims = Vector<nat_t>(ro, [&](size_t d) { return flat ? Lit::as<nat_t>(So->proj(ro, d)) : 0; });
+    auto out_at   = [&](const Def* o, bool permuted) {
+        if (flat) return unflatten(w, out_dims, o);
+        return DefVec(ro, [&](size_t d) { return o->proj(ro, permuted ? loops[d] : d); });
+    };
+    auto iters_at = [&](const Def* x) {
+        if (!flat) return DefVec(rn, [&](size_t d) { return x->proj(rn, d); });
+        auto cell = unflatten(w, out_dims, x->proj(ln, 0));
+        auto res  = DefVec(rn, [&](size_t d) { return d < ro ? nullptr : x->proj(ln, d - ro + 1); });
+        for (size_t j = 0; j != ro; ++j)
+            res[loops[j]] = cell[j];
+        return res;
+    };
+    auto LSr = Sr;
+    if (flat) {
+        nat_t total = 1;
+        for (auto d : out_dims)
+            total *= d;
+        auto sizes = DefVec{w.lit_nat(total)};
+        for (size_t d = ro; d != rn; ++d)
+            sizes.emplace_back(Sr->proj(rn, d));
+        LSr = w.tuple(sizes);
+    }
     auto global_as = w.annex<gpu::addr_space_global>();
     DefVec reads(nis), reads4(nis), v4(nis), deps(nis), inner(nis);
-    auto domain = w.arr(n, w.annex<affine::Index>());
+    auto domain = w.arr(rn_lit, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
     auto vars   = probe->var()->projs(rn);
     for (size_t i = 0; i != nis; ++i) {
         auto Ti      = Tis->proj(nis, i);
         auto lam     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, Ti}))->set("readAt");
         auto [m, x]  = lam->vars<2>();
-        auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x->proj(rn, d)); }));
-        auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], iters, m)->projs<2>();
+        auto xs      = iters_at(x);
+        auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), xs[d]); }));
+        auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], rn_lit, Sr, ins.ss[i], iters, m)->projs<2>();
         lam->set(true, w.call<mem::load>(Defs{mm, mem::op_lea_tuple(arg(i), *Shape(c).fold(ins.ss[i]))}));
         reads[i] = lam;
 
         auto base = w.app(ins.maps[i], probe->var());
-        deps[i]   = w.tuple(DefVec(rn, [&](size_t d) {
+        auto dep  = [&](size_t d) {
             auto sub = vars;
             sub[d]   = w.call<affine::lit>(w.lit_nat_0());
-            return w.lit_bool(!Check::test_alpha(base, w.app(ins.maps[i], w.tuple(sub))));
+            return !Check::test_alpha(base, w.app(ins.maps[i], w.tuple(sub)));
+        };
+        deps[i] = w.tuple(DefVec(ln, [&](size_t l) {
+            if (!flat) return w.lit_bool(dep(l));
+            if (l != 0) return w.lit_bool(dep(ro + l - 1));
+            return w.lit_bool(std::ranges::any_of(std::views::iota(size_t(0), size_t(ro)), dep));
         }));
         // The loop that reaches the input's last coordinate is the one consecutive elements run along.
         auto r    = *Lit::isa<nat_t>(ins.rs[i]);
         auto last = r == 0 ? nullptr : base->proj(r, r - 1);
         auto it   = std::ranges::find(vars, last);
         auto inn  = it == vars.end() ? rn - 1 : nat_t(it - vars.begin());
-        inner[i]  = w.lit_nat(inn);
+        // Without consecutive elements in memory, a run follows a staged tile's rows.
+        if (bool run4 = i < runs4.size() && runs4[i]; it == vars.end() && !run4 && !runs4.empty())
+            for (size_t d = ro; d-- != 0;)
+                if (dep(d)) {
+                    inn = d;
+                    break;
+                }
+        auto linn = !flat ? inn : inn < ro ? 0 : inn - ro + 1;
+        inner[i]  = w.lit_nat(linn);
 
         // 4 elements along `inner` are one aligned access if that loop is the input's last coordinate alone and the
         // rows hold whole runs of 4.
-        bool contig = vw == 4 && it != vars.end() && Lit::isa<nat_t>(ins.ss[i]->proj(r, r - 1)).value_or(1) % 4 == 0;
+        bool contig
+            = !flat && vw == 4 && it != vars.end() && Lit::isa<nat_t>(ins.ss[i]->proj(r, r - 1)).value_or(1) % 4 == 0;
         if (contig) {
             auto sub = vars;
             sub[inn] = w.call<affine::lit>(w.lit_nat_0());
@@ -3647,21 +3702,23 @@ Lam* build_tree_kernel(World& w,
             for (nat_t d = 0; d + 1 < r; ++d)
                 contig &= Check::test_alpha(base->proj(r, d), m0->proj(r, d));
         }
+        // A reshaped input has no last coordinate that is a loop, yet may read aligned runs of 4 along the last loop.
+        contig |= !flat && vw == 4 && it == vars.end() && i < runs4.size() && runs4[i];
         auto arr4     = w.arr(4, Ti);
         auto lam4     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))->set("read4At");
         auto [m4, x4] = lam4->vars<2>();
         if (contig) {
             auto it4       = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x4->proj(rn, d)); }));
-            auto [mm4, c4] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], it4, m4)->projs<2>();
+            auto [mm4, c4] = btensor::op_affine_map(ins.maps[i], ins.rs[i], rn_lit, Sr, ins.ss[i], it4, m4)->projs<2>();
             lam4->set(true, w.app(w.app(w.annex<gpu::vload4>(), {Ti, global_as}),
                                   {mm4, mem::op_lea_tuple(arg(i), *Shape(c4).fold(ins.ss[i]))}));
         } else {
             const Def* cm = m4;
             DefVec vals(4);
             for (nat_t l = 0; l != 4; ++l) {
-                auto xl        = w.tuple(DefVec(rn, [&](size_t d) {
-                    auto xd = x4->proj(rn, d);
-                    return d == inn && l != 0 ? w.call(core::nat::add, Defs{xd, w.lit_nat(l)}) : xd;
+                auto xl        = w.tuple(DefVec(ln, [&](size_t d) {
+                    auto xd = x4->proj(ln, d);
+                    return d == linn && l != 0 ? w.call(core::nat::add, Defs{xd, w.lit_nat(l)}) : xd;
                 }));
                 auto [nm, val] = w.app(lam, Defs{cm, xl})->projs<2>();
                 cm             = nm;
@@ -3673,10 +3730,11 @@ Lam* build_tree_kernel(World& w,
         v4[i]     = w.lit_bool(contig);
     }
 
-    auto out_ty       = w.arr(Ro, nat_ty);
+    auto out_ty       = w.arr(LRo, nat_ty);
     auto write        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("writeAt");
     auto [wm, wo, wv] = write->vars<3>();
-    auto wcoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), wo->proj(ro, loops[d])); }));
+    auto wos          = out_at(wo, true);
+    auto wcoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), wos[d]); }));
     auto pcur         = wm;
     DefVec post_elems(nps);
     for (size_t j = 0; j != nps; ++j) {
@@ -3696,20 +3754,21 @@ Lam* build_tree_kernel(World& w,
 
     // Without an epilogue, 4 cells along the last output loop are one aligned store; `w4ok` keeps a run within a row.
     auto So_last         = Lit::isa<nat_t>(So->proj(ro, ro - 1)).value_or(1);
-    bool w4ok            = vw == 4 && So_last % 4 == 0 && loops[ro - 1] == ro - 1;
+    bool w4ok            = !flat && vw == 4 && So_last % 4 == 0 && loops[ro - 1] == ro - 1;
     auto arr4o           = w.arr(4, To);
     auto write4          = w.mut_lam(Defs{global_ty, out_ty, arr4o}, global_ty)->set("write4At");
     auto [w4m, w4o, w4v] = write4->vars<3>();
     if (nps == 0 && is_identity_post(global_post, nps)) {
-        auto c4 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w4o->proj(ro, loops[d])); }));
+        auto w4s = out_at(w4o, true);
+        auto c4  = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w4s[d]); }));
         write4->set(true, w.app(w.app(w.annex<gpu::vstore4>(), {To, global_as}),
                                 {w4m, mem::op_lea_tuple(arg(nis + nps), *Shape(c4).fold(So)), w4v}));
     } else {
         const Def* cm = w4m;
         for (nat_t l = 0; l != 4; ++l) {
-            auto ol = w.tuple(DefVec(ro, [&](size_t d) {
-                auto od = w4o->proj(ro, d);
-                return d == ro - 1 && l != 0 ? w.call(core::nat::add, Defs{od, w.lit_nat(l)}) : od;
+            auto ol = w.tuple(DefVec(lro, [&](size_t d) {
+                auto od = w4o->proj(lro, d);
+                return d == lro - 1 && l != 0 ? w.call(core::nat::add, Defs{od, w.lit_nat(l)}) : od;
             }));
             cm      = w.app(write, Defs{cm, ol, w4v->proj(4, l)});
         }
@@ -3719,7 +3778,8 @@ Lam* build_tree_kernel(World& w,
     // Partial sums add into the output atomically, which only a float sum without epilogue allows.
     auto accum        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("accumAt");
     auto [am, ao, av] = accum->vars<3>();
-    auto acoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), ao->proj(ro, d)); }));
+    auto aos          = out_at(ao, false);
+    auto acoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), aos[d]); }));
     accum->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}),
                            {am, mem::op_lea_tuple(arg(nis + nps), *Shape(acoords).fold(So)), av}));
 
@@ -3728,8 +3788,8 @@ Lam* build_tree_kernel(World& w,
     if (!merge) merge = w.app(w.annex<gpu::simt_take>(), To);
 
     const Def* run = w.annex<gpu::simt_run>();
-    run            = w.app(run, {w.lit_nat(nis), To, Ro, n, Tis});
-    run            = w.app(run, {Sr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw)});
+    run            = w.app(run, {w.lit_nat(nis), To, LRo, n, Tis});
+    run            = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw)});
     run            = w.app(run, {global_comb, init, merge});
     run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
                       w.lit_bool(accum_ok), w.lit_bool(w4ok)});
@@ -4009,13 +4069,15 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                 Sr, p.BM, p.BN, p.BK, p.TM, p.TN, p.Split);
             if (p.Split > 1)
                 out_global = w.app(w.app(w.annex<gpu::memset0>(), w.arr(mr.So, mr.Tp)), {out_global, out_dptr});
-            auto t = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn)),
-                           {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
-                            w.lit_nat(p.Split), w.lit_nat(p.K), w.lit_bool(p.Dbuf != 0 && p.vec4)});
-            grid   = p.grid();
-            kernel
-                = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                    nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1, p.out_loops);
+            auto t     = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn)),
+                               {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
+                                w.lit_nat(p.Split), w.lit_nat(p.K), w.lit_bool(p.Dbuf != 0 && p.vec4)});
+            grid       = p.grid();
+            auto runs4 = Vector<bool>(
+                nis_n, [&](size_t i) { return p.vec4 && nis_n == 2 && rr == 1 && steps_flat(w, mr, i, rn - 1, p.K); });
+            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
+                                       nullptr, post_map, global_post, out_dptr, p.Split > 1, p.vec4 ? 4 : 1,
+                                       p.out_loops, "mapReduceTreeKernel", false, runs4);
         }
     } else if (auto plan = pe_tree == 0 || !w.driver().arg_nat("gpu", "pe-window").value_or(0)
                              ? std::nullopt
@@ -4061,21 +4123,29 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             w, *plan, mr.Ro, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,
             global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps}, global_post, out_dptr, grid);
     } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
-               auto loops = ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(0)
+               auto loops = ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)
                               ? out_loops(w, mr, ro, rn)
                               : std::optional<Vector<nat_t>>()) {
         nat_t nt  = rplan ? rplan->NT : 1;
         auto dims = Vector<nat_t>(ro, [&](size_t d) { return Lit::as<nat_t>(Sr->proj(rn, d)); });
+        // The output's cells are one loop, so that a work-group takes any run of them.
+        bool flat = nt == 1;
         auto ct   = cell_tiles(dims, nt > 1 ? 1 : w.driver().arg_nat("gpu", "cell-items").value_or(256));
-        log().i("run {} on GPU with gpu.simt_run (a work-item per cell, tiles {}, NT={})", Sr, fe::Join(ct.tiles, ", "),
+        if (flat) ct.grid = grid_layout(dims, w.driver().arg_nat("gpu", "cell-items").value_or(256));
+        log().i("run {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group, NT={})", Sr, ct.grid.n_items,
                 nt);
-        auto t = w.app(
-            w.app(w.app(w.annex<gpu::simt_cell_tree>(), mr.nis), {w.lit_nat(rn), mr.Ro}),
-            {w.tuple(DefVec(rn, [&](size_t d) { return w.lit_nat(d < ro ? ct.tiles[d] : 1); })), w.lit_nat(nt)});
+        auto ln = flat ? rr + 1 : rn;
+        auto t  = w.app(
+            w.app(w.app(w.annex<gpu::simt_cell_tree>(), mr.nis), {w.lit_nat(ln), flat ? w.lit_nat_1() : mr.Ro}),
+            {w.tuple(DefVec(ln,
+                            [&](size_t d) {
+                                return w.lit_nat(flat ? (d == 0 ? ct.grid.n_items : 1) : d < ro ? ct.tiles[d] : 1);
+                            })),
+             w.lit_nat(nt)});
         grid   = Grid{ct.grid.n_groups, ct.grid.n_items * nt, ct.grid.total};
         kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
                                    nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr, false, 1, *loops,
-                                   "mapReduceCellTreeKernel");
+                                   "mapReduceCellTreeKernel", flat);
     } else if (rplan) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);
