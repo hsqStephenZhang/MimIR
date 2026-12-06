@@ -126,7 +126,7 @@ void link_libdevice(const NvptxCompileArgs& c) {
 }
 
 /// The kernels that compute one output cell per work-item, which `Opt_Libdevice` compiles faster than `Opt_Kernels`.
-constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel)_";
+constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
 
 struct KernelKinds {
     bool cells = false, others = false, helpers = false;
@@ -143,7 +143,9 @@ KernelKinds kernel_kinds(const std::string& ll) {
         if (!line.starts_with("define ptx_kernel ") || at == std::string::npos)
             k.helpers = true;
         else if (auto name = std::string_view(line).substr(at + 1);
-                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_"))
+                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_")
+                 || name.starts_with("mapReduceCellTreeKernel_") || name.starts_with("padTreeKernel_")
+                 || name.starts_with("concatTreeKernel_"))
             k.cells = true;
         else
             k.others = true;

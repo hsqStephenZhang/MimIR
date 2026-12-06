@@ -1,7 +1,7 @@
 // RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 
 // The kernels of one cell per work-item and the tiled ones go through different `opt` pipelines and are linked back.
-// CHECK: llvm-extract --rfunc='^(mapReduceKernel|padKernel)_'
+// CHECK: llvm-extract --rfunc='^(mapReduceKernel|padKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_'
 // CHECK: llvm-extract --delete
 // CHECK: opt -mtriple=nvptx64-nvidia-cuda -passes="default<O2>,nvvm-reflect"
 // CHECK: opt -mtriple=nvptx64-nvidia-cuda -passes="function(

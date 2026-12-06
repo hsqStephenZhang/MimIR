@@ -4044,9 +4044,12 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             w, *plan, mr.Ro, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,
             global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps}, global_post, out_dptr, grid);
     } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
-               ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(0) && writes_at_loops(w, mr, ro, rn)) {
-        nat_t nt = rplan ? rplan->NT : 1;
-        auto ct  = cell_tiles(out_dims, nt > 1 ? 1 : w.driver().arg_nat("gpu", "cell-items").value_or(256));
+               auto loops = ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(0)
+                              ? out_loops(w, mr, ro, rn)
+                              : std::optional<Vector<nat_t>>()) {
+        nat_t nt  = rplan ? rplan->NT : 1;
+        auto dims = Vector<nat_t>(ro, [&](size_t d) { return Lit::as<nat_t>(Sr->proj(rn, d)); });
+        auto ct   = cell_tiles(dims, nt > 1 ? 1 : w.driver().arg_nat("gpu", "cell-items").value_or(256));
         log().i("run {} on GPU with gpu.simt_run (a work-item per cell, tiles {}, NT={})", Sr, fe::Join(ct.tiles, ", "),
                 nt);
         auto t = w.app(
@@ -4054,8 +4057,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             {w.tuple(DefVec(rn, [&](size_t d) { return w.lit_nat(d < ro ? ct.tiles[d] : 1); })), w.lit_nat(nt)});
         grid   = Grid{ct.grid.n_groups, ct.grid.n_items * nt, ct.grid.total};
         kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                   nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr, false, 1,
-                                   Vector<nat_t>(ro, [](size_t d) { return d; }), "mapReduceCellTreeKernel");
+                                   nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr, false, 1, *loops,
+                                   "mapReduceCellTreeKernel");
     } else if (rplan) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);
