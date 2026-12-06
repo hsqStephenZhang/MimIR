@@ -1674,8 +1674,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     // Below a `Piped` split of loop `pd` into tiles of `pts`, `phase` is 1 while staging its first tile and 2 while running one from buffer `buf`,
     // after which `next` says whether a next tile follows; it is 0 elsewhere.
     // `pend` holds the commits of the next tile the `Stage`s above have loaded, which the last of them runs, in the order of their loads.
+    // `again` says that an enclosing loop runs the tree below once more, so a `Stage` may fill its box again.
     let State = [ax blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Regs, dirty synced part: Bool, phase buf: Nat, next: Bool, pd pts: Nat,
-                 pend: SharedM → SharedM];
+                 pend: SharedM → SharedM, again: Bool];
     let Out   = [GlobalM, SharedM, Regs];
     let Body  = State → Out;
     let out_d = ‹e: Rn; core.idx2nat e < Ro›;
@@ -1714,7 +1715,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         nest (0, m1);
 
     let exec_leaf = λ (st: State): Out =
-        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _) = st;
+        let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _, _) = st;
         let moved = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc))
             (‹i: N; vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
                 core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, ff)›, ff);
@@ -1845,7 +1846,8 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     let a2  = (core.nat.add (a#lo, o), a#step, ext, a#exact, a#bound,
                                (0, core.nat.add (a#rel, o))#(a#bound), (core.nat.add (a#epoch, 1), a#epoch)#(a#bound), 1, 1);
                     let blk = (set (st#blk, d, a2), st#blk)#(a#bound);
-                    k (mems ((st#ax ← set (st#ax, d, a2))#blk ← blk, m1, m3, acc));
+                    let more = 1 < core.nat.add (full, (0, 1)#(core.ncmp.ne (tail, 0)));
+                    k (mems (((st#ax ← set (st#ax, d, a2))#blk ← blk)#again ← core.select (more, tt, st#again), m1, m3, acc));
                 let (m1, m3, acc) = ((λ (_: []): Out = (st#gm, st#sm, st#acc),
                                       λ (_: []): Out = simt_k_loop @Regs full (st#gm, st#sm, st#acc)
                                           (λ (t: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out = tile (t, ts, m1, m3, acc)))#(core.ncmp.ne (full, 0))) ();
@@ -1863,7 +1865,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     let s = mems (at (t, ts), m1, m3, acc);
                     let s = (s#phase ← 2)#buf ← b;
                     let s = ((s#next ← nx)#pd ← core.idx2nat d)#pts ← ts;
-                    k ((s#dirty ← ff)#synced ← ff);
+                    // After the last step nothing fills a box unless the tail, which waits itself, or an enclosing loop does.
+                    let quiet = core.select (nx, ff, core.select (core.ncmp.ne (tail, 0), tt, core.select (st#again, ff, tt)));
+                    k (((s#dirty ← ff)#synced ← quiet)#again ← core.select (nx, tt, st#again));
                 let main = λ (_: []): Out =
                     let s = mems (at (0, ts), st#gm, st#sm, st#acc);
                     let s = ((s#phase ← 1)#buf ← 0)#synced ← tt;
@@ -2047,7 +2051,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
-    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0, λ (h: SharedM): SharedM = h);
+    let st0   = (whole, whole, none, m1, m3, ‹R; init›, ff, ff, ff, 0, 0, ff, 0, 0, λ (h: SharedM): SharedM = h, ff);
     let (m1, m3, _) = scope (sched, eval sched, st0);
     (m1, m3);
 
