@@ -1,0 +1,21 @@
+// RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %FileCheck %s --input-file=%t.log
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 -X gpu:attn-bm=32 -X gpu:attn-bn=32 -X gpu:attn-stages=3 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %FileCheck %s --input-file=%t2.log --check-prefix=SMALL
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+
+// The fused attention of `pe_gpu_attn_exec.mim` as an `Aam` tree: queries held in registers, keys and values staged as padded rows by `cp.async`,
+// a `Feed` and a `LeafReg` on `mma.sync` around a `Scan`.
+
+// CHECK: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=64, BN=64, Stages=2)
+// CHECK: gpu.aam certificate of the attention over (4, 100, 64, 100, 64): (8, 128, 4, (4, 100, 64, 100, 64), (1, 64, 64, 100, 64), 3, 64, 2, 2, 1, 0, 4, ‹3; 64›, ‹3; 64›, (ff, tt, tt), ‹3; tt›, 2048, 0, 75776, tt, (1, 16, 64, 64, 64), (0, 4, 4), 32, (1, 4, 1, 1, 1), (1, 64, 64, 100, 64), ff, (1, 2, 3), 4), rules broken: 0
+// SMALL: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=32, BN=32, Stages=3)
+// SMALL: rules broken: 0
+// DEV-DAG: call { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.tf32
+// DEV-DAG: call void @llvm.nvvm.cp.async.cg.shared.global.16
+// DEV-DAG: call void @llvm.nvvm.cp.async.wait.group
