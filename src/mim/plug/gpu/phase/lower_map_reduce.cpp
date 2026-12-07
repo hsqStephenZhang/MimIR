@@ -490,8 +490,8 @@ bool quad_const(const AffLin& lin, size_t a, size_t ax, s64 run = 4) {
     return alpha == 0 || (alpha > 0 && at.div % (run * alpha) == 0 && at.num.c % (run * alpha) == 0);
 }
 
-/// Whether input @p slot of @p mr reads aligned runs of @p run consecutive elements along loop @p ax, as a reshape keeps
-/// a convolution's weights, at every point of the loops.
+/// Whether input @p slot of @p mr reads aligned runs of @p run consecutive elements along loop @p ax, as a reshape
+/// keeps a convolution's weights, at every point of the loops.
 bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax, nat_t ext, nat_t run = 4) {
     auto rn = Lit::as<nat_t>(mr.Rn);
     auto r  = Lit::isa(mr.Ris->proj(2, slot));
@@ -4392,7 +4392,15 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         }
         return out_dptr;
     };
-    if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
+    auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb);
+    // A wgmma tree cannot split K, so a grid that leaves most SMs idle over a K loop of many rings goes to a tree that
+    // splits it.
+    if (wg_plan && !wg_plan->ctas && 2 * wg_plan->grid().n_groups < w.driver().arg_nat("gpu", "sms").value_or(132)
+        && wg_plan->K >= 4 * wg_plan->Stages * wg_plan->BK())
+        if (auto tc = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split);
+            tc && tc->Split > 1 && !(tree && !tc->is_tf32))
+            wg_plan.reset();
+    if (wg_plan) {
         if (tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32) wg_plan->tree = true;
         wg_plan->order = order;
         log().i(
