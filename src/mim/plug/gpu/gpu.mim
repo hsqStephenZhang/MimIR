@@ -1618,7 +1618,7 @@ anx lam tree_none {N Rn: Nat} (t: Tree (N, Rn)): TreeKernel =
 /// - `Reduce d w` gives each of `w` work-items every `w`-th element of loop `d` and merges their results by `merge`.
 /// - A `Grid` `Split` of a reduction loop gives each work-group a part of the sum, which `accum` adds into an output cleared beforehand.
 /// - `Leaf` runs the reduction loops of its tile: per step one fragment per slot of the elements the work-item's registers read, then `comb` per register.
-/// - A `Piped` `Split` double-buffers the `Stage`s right below it: each step loads the next tile into registers before it runs, and puts them in the other buffer after.
+/// - A `Pipeline` of depth 2 is a serial loop that double-buffers the `Stage`s right below it: each step loads the next tile into registers before it runs, and puts them in the other buffer after.
 /// With a vector width `vw` of 4, runs of 4 that `Chunked` gives a work-item move as one access wherever the layout lets them: global reads in `Stage`, shared reads in `Leaf`, and the write-back.
 /// The first `Ro` loops are the output's coordinates; only they may be cut unevenly, and their elements past the extent are computed but neither read nor written.
 
@@ -1689,6 +1689,14 @@ lam simt_static (mode: tensor.SplitMode): Bool =
         | Loop _ => ff | Peel _ => ff
         | Fixed _ => tt | Grid _ => tt | Threads _ => tt | Strided _ => tt | Chunked _ => tt | Piped _ => tt | Warps _ => tt;
 
+/// Whether a GPU tree may cut a loop by `mode`: a `Pipeline` pipelines its loop, so no `Split` is `Piped`.
+lam simt_unpiped (mode: tensor.SplitMode): Bool =
+    match mode with
+        | Piped _ => ff
+        | Fixed _ => tt | Loop _ => tt | Peel _ => tt | Grid _ => tt | Threads _ => tt | Strided _ => tt | Chunked _ => tt | Warps _ => tt;
+
+lam simt_coop (place: Place): Bool = match place with | Coop _ => tt | Ws _ => ff;
+
 /// Whether `t` binds any tile to work-groups or work-items.
 lam simt_binds {N Rn: Nat} (t: Tree (N, Rn))@(core.pe.is_closed t): Bool =
     let go = λ (b: Tree (N, Rn)): Bool = simt_binds @(N, Rn) b;
@@ -1731,7 +1739,7 @@ lam simt_shape {N Rn: Nat} (Ro: Nat) (caps: «Rn; Nat», t: Tree (N, Rn))@(core.
             (g, core.nat.mul (i, n#w), r)
         | StageAsync n => go (caps, n#body)
         | PackAsync n => go (caps, n#body)
-        | Pipeline n => go (caps, n#body)
+        | Pipeline n => go (at (n#d, simt_min (cap (n#d), n#ts)), n#body)
         | Stage n  => go (caps, n#body)
         | Alloc n  => go (caps, n#body)
         | Switch n => (go (caps, n#big), go (at (n#d, cap (n#d)), n#small))#(cap (n#d) < n#c);
@@ -1753,7 +1761,7 @@ lam simt_warp_tiles {N Rn: Nat} (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is
         | Reduce n => go (at (n#d, simt_up (cap (n#d), n#w)), n#body)
         | StageAsync n => go (caps, n#body)
         | PackAsync n => go (caps, n#body)
-        | Pipeline n => go (caps, n#body)
+        | Pipeline n => go (at (n#d, simt_min (cap (n#d), n#ts)), n#body)
         | Stage n  => go (caps, n#body)
         | Alloc n  => go (caps, n#body)
         | Switch n => (go (caps, n#big), go (caps, n#small))#(cap (n#d) < n#c);
@@ -1763,9 +1771,9 @@ lam simt_fast {Rn: Nat} (Ro: Nat, dep runs: «Rn; Bool», inner: Nat): Nat =
     vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
         core.select (core.select (dep#e, core.select (runs#e, core.idx2nat e < Ro, ff), ff), core.idx2nat e, acc)) (‹e: Rn; e›, inner);
 
-/// The elements the outermost `Stage`s of `want` in `t` put in shared memory at most, for work-group tiles of extents `caps`; a `Piped` one needs two boxes.
-lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw: Nat) (caps: «Rn; Nat», bound runs: «Rn; Bool», piped: Bool, t: Tree (N, Rn))@(core.pe.is_closed t): Nat =
-    let go  = λ (caps: «Rn; Nat», bound runs: «Rn; Bool», b: Tree (N, Rn)): Nat = simt_need @(N, Rn) (Ro, want, dep, inner, pad, vw) (caps, bound, runs, piped, b);
+/// The elements the outermost `Stage`s of `want` in `t` put in shared memory at most, for work-group tiles of extents `caps`; one below a `Pipeline` needs `bufs` boxes.
+lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw: Nat) (caps: «Rn; Nat», bound runs: «Rn; Bool», bufs: Nat, t: Tree (N, Rn))@(core.pe.is_closed t): Nat =
+    let go  = λ (caps: «Rn; Nat», bound runs: «Rn; Bool», b: Tree (N, Rn)): Nat = simt_need @(N, Rn) (Ro, want, dep, inner, pad, vw) (caps, bound, runs, bufs, b);
     let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
     let bd  = λ (m: «Rn; Bool», d: Nat): «Rn; Bool» = ‹e: Rn; core.select (core.idx2nat e == d, tt, m#e)›;
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
@@ -1783,15 +1791,17 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
                 | Threads _ => go (caps, bd (bound, n#d), runs, n#body)
                 | Strided _ => go (caps, bd (bound, n#d), runs, n#body)
                 | Chunked _ => go (caps, bd (bound, n#d), (runs, bd (runs, n#d))#(1 < vw), n#body)
-                | Piped _   => simt_need @(N, Rn) (Ro, want, dep, inner, pad, vw) (seq, bound, runs, tt, n#body)
+                | Piped _   => go (seq, bound, runs, n#body)
                 | Warps _   => go (caps, bd (bound, n#d), runs, n#body);
             res
         | Reduce n => go (caps, bd (bound, n#d), runs, n#body)
         | StageAsync n => go (caps, bound, runs, n#body)
         | PackAsync n => go (caps, bound, runs, n#body)
-        | Pipeline n => go (caps, bound, runs, n#body)
+        | Pipeline n =>
+            let cut = at (n#d, simt_min (cap (n#d), n#ts));
+            simt_need @(N, Rn) (Ro, want, dep, inner, pad, vw) ((cut, caps)#(bound#(core.idx 0 Rn (n#d))), bound, runs, n#depth, n#body)
         | Stage n  => own (n#slot, go (caps, bound, runs, n#body),
-                          core.nat.mul ((simt_box @Rn (dep, caps, pad, simt_fast @Rn (Ro, dep, runs, inner)))#1₂, (1, 2)#(piped)))
+                          core.nat.mul ((simt_box @Rn (dep, caps, pad, simt_fast @Rn (Ro, dep, runs, inner)))#1₂, bufs))
         | Alloc n  => own (n#slot, go (caps, bound, runs, n#body), 0)
         | Switch n => (go (caps, bound, runs, n#big), go (caps, bound, runs, n#small))#(cap (n#d) < n#c);
 
@@ -1820,7 +1830,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     let Axes  = «Rn; SimtAxis»;
     // `dirty` says that a `Stage` filled shared memory since the last barrier, `synced` that an enclosing `Stage` waits for the reads below it,
     // and `part` that the work-group sums only a part of the reduction.
-    // Below a `Piped` split of loop `pd` into tiles of `pts`, `phase` is 1 while staging its first tile and 2 while running one from buffer `buf`,
+    // Below a `Pipeline` of loop `pd` into tiles of `pts`, `phase` is 1 while staging its first tile and 2 while running one from buffer `buf`,
     // after which `next` says whether a next tile follows; it is 0 elsewhere.
     // `pend` holds the commits of the next tile the `Stage`s above have loaded, which the last of them runs, in the order of their loads.
     // `again` says that an enclosing loop runs the tree below once more, so a `Stage` may fill its box again, and `smem` are the bytes of shared memory the `Alloc`s above take.
@@ -1871,7 +1881,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         let vs = refly.check (core.select (moved, ff, tt), vs, "Tree: a Split between a GPU Stage and its Leaf moves the work-group box it staged");
         let (m1, m3) = ((m1, m3), sync_work_items (m1, m3))#(dirty);
         let ex   = exts ax;
-        // The first tile of a `Piped` split only stages.
+        // The first tile of a `Pipeline` only stages.
         let skip = st#phase == 1;
         let red  = ‹e: Rn; core.select (core.idx2nat e < Ro, ff, tt)›;
         let K    = simt_prod @Rn (ex, red);
@@ -1966,10 +1976,11 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             (flush (st#ax, st#part, m1, acc), m3, acc);
         ((held, λ (k: Body): Out = k st)#(inner)) k;
 
-    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: Tree (N, Rn), k: Body): Body =
+    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, pipe: Bool, sub: Tree (N, Rn), k: Body): Body =
         let d  = refly.check (d < Rn, core.idx 0 Rn d, "Tree: a Split needs an axis below Rn");
         let ts = refly.check (0 < ts, ts, "Tree: a Split needs a positive tile size");
         let ts = refly.check (simt_static mode, ts, "Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
+        let ts = refly.check (simt_unpiped mode, ts, "Tree: a GPU tree pipelines a loop by a Pipeline, so no Split of it is Piped");
         λ (st: State): Out =
             let a    = st#ax#d;
             let c    = a#ext;
@@ -2066,8 +2077,8 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 ((λ (_: []): Out = (m1, m3, acc), last)#(core.ncmp.ne (tail, 0))) ();
             let run = match mode with
                 | Fixed _ => serial | Loop _ => serial | Peel _ => serial | Grid _ => grid | Threads _ => threads | Strided _ => cyclic | Chunked _ => cyclic
-                | Piped _ => piped | Warps _ => warps;
-            run ();
+                | Piped _ => serial | Warps _ => warps;
+            ((run, piped)#(pipe)) ();
 
     let exec_reduce = λ (d w: Nat, sub: Tree (N, Rn), k: Body): Body =
         let d = refly.check (core.select (Ro < d + 1, d < Rn, ff), core.idx 0 Rn d, "Tree: a Reduce needs a reduction loop");
@@ -2097,7 +2108,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             simt_slot @N @Out (slot, ‹slot: N; λ (_: []): Out =
                 let v = st#views#slot;
                 let n = simt_need @(N, Rn) (Ro, slot, v#dep, v#inner, pad, vw)
-                    (exts (st#blk), ‹e: Rn; (st#ax#e)#bound›, ‹e: Rn; 1 < (st#ax#e)#run›, ff, sub);
+                    (exts (st#blk), ‹e: Rn; (st#ax#e)#bound›, ‹e: Rn; 1 < (st#ax#e)#run›, 1, sub);
                 let T = Ts#slot;
                 let used = core.nat.add (st#smem, core.nat.mul (simt_up (core.nat.mul (n, core.trait.size T), 16), 16));
                 let used = refly.check (used <= smem_max, used, "Tree: a GPU tree takes more shared memory than a work-group has");
@@ -2186,7 +2197,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 let vs   = st#views;
                 let into = λ (b: Nat, k: Body, m1: GlobalM, m3: SharedM, acc: Regs, dirty: Bool): Out =
                     k (((mems (st#views ← (vs#slot ← view b), m1, m3, acc))#dirty ← dirty)#synced ← tt);
-                // In a `Piped` step the box is already in buffer `buf`; the next tile's box loads before the step runs and lands in the other buffer after.
+                // In a `Pipeline` step the box is already in buffer `buf`; the next tile's box loads before the step runs and lands in the other buffer after.
                 // The last `Stage` of a chain commits for all of them once the step ran, in the order they loaded.
                 let stepped = λ (k: Body): Out =
                     let nxt = λ (_: []): «Rn; Nat» = lo (set (blk, core.idx 0 Rn (st#pd), (let a = blk#(core.idx 0 Rn (st#pd));
@@ -2221,14 +2232,15 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     lam eval (node: Tree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
             | Leaf e   => refly.check (tree_engine e == 0, exec_leaf, "Tree: a Leaf of gpu.simt_run computes by the Scalar engine")
-            | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
+            | Split n  => exec_split (n#d, n#ts, n#mode, ff, n#body, eval (n#body))
             | Reduce n => exec_reduce (n#d, n#w, n#body, eval (n#body))
             | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
             | Alloc n  => refly.check (tree_shared (n#space), exec_alloc (n#slot, n#body, eval (n#body)), "Tree: an Alloc of gpu.simt_run takes shared memory")
             | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big))
             | StageAsync n  => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
             | PackAsync n   => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run pipelines by a Piped Split, so its tree has no Pipeline");
+            | Pipeline n    => refly.check (core.select (n#depth == 2, simt_coop (n#place), ff), exec_split (n#d, n#ts, tensor.SplitMode#Fixed, tt, n#body, eval (n#body)),
+                "Tree: gpu.simt_run double-buffers by the work-items that compute, so its Pipeline has depth 2 and place Coop");
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
@@ -2257,15 +2269,16 @@ lam simt_block_tree (Rn: Nat) (m n BM BN TM TN WM WN GM: Nat, t: Tree (2, Rn)): 
 anx lam simt_gemm_tree (Rn: Nat) (BM BN BK TM TN WM WN GM S K: Nat, piped: Bool): Tree (2, Rn) =
     let k  = core.nat.sub (Rn, 1);
     let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: Tree (2, Rn)): Tree (2, Rn) = (Tree (2, Rn))#Split (d, ts, mode, b);
-    let t  = sp (k, BK, (tensor.SplitMode#Fixed, tensor.SplitMode#Piped)#(piped), (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf Engine#Scalar)));
+    let st = (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf Engine#Scalar));
+    let t  = (sp (k, BK, tensor.SplitMode#Fixed, st), (Tree (2, Rn))#Pipeline (k, BK, 2, Place#Coop, st))#(piped);
     let t  = simt_block_tree Rn (core.nat.sub (Rn, 3), core.nat.sub (Rn, 2), BM, BN, TM, TN, WM, WN, GM, t);
     (t, sp (k, core.nat.div (K, S), tensor.SplitMode#Grid, t))#(1 < S);
 
 /// The SIMT tree of a contraction over the loops `(batch…, m, n | c, window…)`, a direct convolution: like `simt_gemm_tree`, with steps of `BC` along `c`
 /// that stage both slots for the whole window, so that a leaf reads the box of the window from shared memory.
 anx lam simt_conv_tree (Rn Ro: Nat) (BM BN BC TM TN WM WN GM: Nat, piped: Bool): Tree (2, Rn) =
-    let t = (Tree (2, Rn))#Split (Ro, BC, (tensor.SplitMode#Fixed, tensor.SplitMode#Piped)#(piped),
-                (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf Engine#Scalar)));
+    let st = (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf Engine#Scalar));
+    let t  = ((Tree (2, Rn))#Split (Ro, BC, tensor.SplitMode#Fixed, st), (Tree (2, Rn))#Pipeline (Ro, BC, 2, Place#Coop, st))#(piped);
     simt_block_tree Rn (core.nat.sub (Ro, 2), core.nat.sub (Ro, 1), BM, BN, TM, TN, WM, WN, GM, t);
 
 /// The SIMT tree of a reduction over the loops `(out… | k)`: one work-group per output cell, whose `NT` work-items split `k`.
@@ -3044,9 +3057,9 @@ anx lam tc_wgmma_kernel {T: *}
 /// PE unfolds it, so only the loops, copies, and MMAs it asks for remain.
 /// - A `Grid` `Split` picks the work-group's tile; the work-groups go down columns of `swizzle` tile rows of `m`, so that those running together share panels in L2.
 /// - A `Threads` `Split` picks the tile of a warp, or of a warpgroup with wgmma, whose lanes the MMAs of the `Leaf` use together; the innermost one holds the accumulators and writes them out at its end.
-/// - `Alloc` reserves a slot's shared tile once, `stages` of them if a `Piped` `Split` lies below; a tile holds rows of 16-byte chunks along the slot's `inner` loop, XOR-swizzled.
+/// - `Alloc` reserves a slot's shared tile once, `depth` of them if a `Pipeline` lies below; a tile holds rows of 16-byte chunks along the slot's `inner` loop, XOR-swizzled.
 /// - `Stage` fills the tile with the work-group's box of its slot by `cp.async` or TMA, with zeros past the extents.
-/// - A `Piped` `Split` runs its tiles through `ring_fold`: the `Stage`s below fill a ring slot ahead, and the `Leaf` computes from the slot of its tile; any other serial `Split` fills and computes each tile in turn.
+/// - A `Pipeline` runs its tiles through `ring_fold`, its `depth` the ring's: the `Stage`s below fill a ring slot ahead, and the `Leaf` computes from the slot of its tile; any other serial `Split` fills and computes each tile in turn.
 /// - `Leaf` multiplies the staged tile of slot 0, along `k`, by that of slot 1, along `n` or `k`, with `mma.sync.m16n8k16` or `wgmma.m64nNk16`.
 /// The first `Ro` loops are the output's coordinates; a work-group's tile past their extent is computed but not written.
 
@@ -3083,38 +3096,38 @@ lam tc_shape {N Rn: Nat} (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed
         | Reduce n => go (caps, n#body)
         | StageAsync n => go (caps, n#body)
         | PackAsync n => go (caps, n#body)
-        | Pipeline n => go (caps, n#body)
+        | Pipeline n => go (at (n#d, simt_min (cap (n#d), n#ts)), n#body)
         | Stage n  => go (caps, n#body)
         | Alloc n  => go (caps, n#body)
         | Switch n => go (caps, n#big);
 
-/// The extents of the work-group's box at the `Stage` of `want` in `t`, and whether a `Piped` `Split` lies above it.
-lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», piped: Bool, t: Tree (N, Rn))@(core.pe.is_closed t): [«Rn; Nat», Bool] =
-    let go  = λ (caps: «Rn; Nat», piped: Bool, b: Tree (N, Rn)): [«Rn; Nat», Bool] = tc_box @(N, Rn) want (caps, piped, b);
+/// The extents of the work-group's box at the `Stage` of `want` in `t`, and the depth of the `Pipeline` above it, 1 if none.
+lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», bufs: Nat, t: Tree (N, Rn))@(core.pe.is_closed t): [«Rn; Nat», Nat] =
+    let go  = λ (caps: «Rn; Nat», bufs: Nat, b: Tree (N, Rn)): [«Rn; Nat», Nat] = tc_box @(N, Rn) want (caps, bufs, b);
     let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
-        | Leaf _   => (caps, piped)
+        | Leaf _   => (caps, bufs)
         | Split n  =>
             let cut = at (n#d, simt_min (cap (n#d), n#ts));
             let res = match n#mode with
-                | Grid _    => go (at (n#d, n#ts), piped, n#body)
-                | Threads _ => go (caps, piped, n#body)
-                | Piped _   => go (cut, tt, n#body)
-                | Fixed _   => go (cut, piped, n#body) | Loop _ => go (cut, piped, n#body) | Peel _ => go (cut, piped, n#body)
-                | Strided _ => go (caps, piped, n#body) | Chunked _ => go (caps, piped, n#body) | Warps _ => go (caps, piped, n#body);
+                | Grid _    => go (at (n#d, n#ts), bufs, n#body)
+                | Threads _ => go (caps, bufs, n#body)
+                | Piped _   => go (cut, bufs, n#body)
+                | Fixed _   => go (cut, bufs, n#body) | Loop _ => go (cut, bufs, n#body) | Peel _ => go (cut, bufs, n#body)
+                | Strided _ => go (caps, bufs, n#body) | Chunked _ => go (caps, bufs, n#body) | Warps _ => go (caps, bufs, n#body);
             res
-        | Reduce n => go (caps, piped, n#body)
-        | StageAsync n => go (caps, piped, n#body)
-        | PackAsync n => go (caps, piped, n#body)
-        | Pipeline n => go (caps, piped, n#body)
-        | Stage n  => (go (caps, piped, n#body), (caps, piped))#(core.icmp.e (n#slot, want))
-        | Alloc n  => go (caps, piped, n#body)
-        | Switch n => go (caps, piped, n#big);
+        | Reduce n => go (caps, bufs, n#body)
+        | StageAsync n => go (caps, bufs, n#body)
+        | PackAsync n => go (caps, bufs, n#body)
+        | Pipeline n => go (at (n#d, simt_min (cap (n#d), n#ts)), n#depth, n#body)
+        | Stage n  => (go (caps, bufs, n#body), (caps, bufs))#(core.icmp.e (n#slot, want))
+        | Alloc n  => go (caps, bufs, n#body)
+        | Switch n => go (caps, bufs, n#big);
 
 /// The bytes of shared memory the `Alloc`s of `t` take with slot `i`'s rows along loop `outer#i` and elements of `esz` bytes along `inner#i`, and the mbarriers of a TMA ring.
-lam tc_smem {N Rn: Nat} (tma: Bool, stages esz: Nat, outer inner: «N; Nat») (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed t): Nat =
-    let go  = λ (caps: «Rn; Nat», b: Tree (N, Rn)): Nat = tc_smem @(N, Rn) (tma, stages, esz, outer, inner) (caps, b);
+lam tc_smem {N Rn: Nat} (tma: Bool, esz: Nat, outer inner: «N; Nat») (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed t): Nat =
+    let go  = λ (caps: «Rn; Nat», b: Tree (N, Rn)): Nat = tc_smem @(N, Rn) (tma, esz, outer, inner) (caps, b);
     let at  = λ (d c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
@@ -3124,19 +3137,19 @@ lam tc_smem {N Rn: Nat} (tma: Bool, stages esz: Nat, outer inner: «N; Nat») (c
             let res = match n#mode with
                 | Grid _    => go (at (n#d, n#ts), n#body)
                 | Threads _ => go (caps, n#body)
-                | Piped _   => core.nat.add (go (cut, n#body), core.select (tma, core.nat.mul (stages, 16), 0))
+                | Piped _   => go (cut, n#body)
                 | Fixed _   => go (cut, n#body) | Loop _ => go (cut, n#body) | Peel _ => go (cut, n#body)
                 | Strided _ => go (caps, n#body) | Chunked _ => go (caps, n#body) | Warps _ => go (caps, n#body);
             res
         | Reduce n => go (caps, n#body)
         | StageAsync n => go (caps, n#body)
         | PackAsync n => go (caps, n#body)
-        | Pipeline n => go (caps, n#body)
+        | Pipeline n => core.nat.add (go (at (n#d, simt_min (cap (n#d), n#ts)), n#body), core.select (tma, core.nat.mul (n#depth, 16), 0))
         | Stage n  => go (caps, n#body)
         | Alloc n  =>
-            let (bx, piped) = tc_box @(N, Rn) (n#slot) (caps, ff, n#body);
+            let (bx, depth) = tc_box @(N, Rn) (n#slot) (caps, 1, n#body);
             let tile = core.nat.mul (core.nat.mul (bx#(core.idx 0 Rn (outer#(n#slot))), bx#(core.idx 0 Rn (inner#(n#slot)))), esz);
-            core.nat.add (core.nat.mul (core.select (piped, stages, 1), tile), go (caps, n#body))
+            core.nat.add (core.nat.mul (depth, tile), go (caps, n#body))
         | Switch n => go (caps, n#big);
 
 /// Runs `sched` as the work-item `item` of the work-group `group` of a Tensor Core kernel over the loops of extents `Sr`.
@@ -3144,7 +3157,7 @@ lam tc_smem {N Rn: Nat} (tma: Bool, stages esz: Nat, outer inner: «N; Nat») (c
 /// `deps#i` are the loops slot `i` reads, and `inner#i` the one it is contiguous along.
 /// `write2` stores two cells along the last output loop, the second only within the extent.
 anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
-    (Sr: «Rn; Nat», stages swizzle: Nat)
+    (Sr: «Rn; Nat», swizzle: Nat)
     (mma_op: [GlobalM, «4; «core.nat.div (4, core.trait.size T); T»», «2; «core.nat.div (4, core.trait.size T); T»», «4; math.F32»] → [GlobalM, «4; math.F32»],
      wgmma_op: [nt: Nat, GlobalM, SharedM, I64, I64, Bool, «nt; «4; math.F32»»] → [GlobalM, SharedM, «nt; «4; math.F32»»])
     (ptrs: «N; [GlobalM, «Rn; Nat»] → [GlobalM, GlobalPtr T]», maps: «N; GlobalPtr «16; I64»», deps: «N; «Rn; Bool»», inner: «N; Nat»,
@@ -3158,6 +3171,7 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     let kind  = core.select ((tree_facts @(N, Rn) (ff, sched))#engines#2₃, 1, 0);
     let wg    = kind == 1;
     let unit  = core.select (wg, 128, 32);
+    let (bx, stages) = tc_box @(N, Rn) (core.idx 0 N 0) (Sr, 1, sched);
     let (G, W, leaf) = tc_shape @(N, Rn) (Sr, sched);
     let wtm   = refly.check (core.select (wg, leaf#mi == 64, core.nat.rem (leaf#mi, 16) == 0), leaf#mi,
         "Tree: a Tensor Core Leaf takes whole 16-row MMA tiles of m, and 64 rows with wgmma");
@@ -3191,7 +3205,6 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     let addr  = λ (v: TcView T): I32 = shared_addr @«v#rows; «v#cols8; «8; T»»» (tile v);
 
     // Work-group tiles go down columns of `swizzle` tile rows of `m`, a permutation of each batch's tiles.
-    let (bx, _) = tc_box @(N, Rn) (core.idx 0 N 0) (Sr, ff, sched);
     let gm_blks = simt_up (Sr#mi, bx#mi);
     let gn_blks = simt_up (Sr#ni, bx#ni);
     let mn_blks = core.nat.mul (gm_blks, gn_blks);
@@ -3282,10 +3295,11 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
             (flush (st#ax, st#blk, m1, acc), m3, acc);
         ((held, λ (k: Body): Out = k st)#(simt_binds @(N, Rn) sub)) k;
 
-    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, sub: Tree (N, Rn), k: Body): Body =
+    let exec_split = λ (d ts: Nat, mode: tensor.SplitMode, pipe: Bool, sub: Tree (N, Rn), k: Body): Body =
         let d  = refly.check (d < Rn, core.idx 0 Rn d, "Tree: a Split needs an axis below Rn");
         let ts = refly.check (0 < ts, ts, "Tree: a Split needs a positive tile size");
         let ts = refly.check (simt_static mode, ts, "Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
+        let ts = refly.check (simt_unpiped mode, ts, "Tree: a GPU tree pipelines a loop by a Pipeline, so no Split of it is Piped");
         let ok = match mode with
             | Strided _ => ff | Chunked _ => ff | Warps _ => ff | Grid _ => tt | Threads _ => tt | Piped _ => tt | Fixed _ => tt | Loop _ => tt | Peel _ => tt;
         λ (st: State): Out =
@@ -3327,19 +3341,18 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
                     fold (fenced_ring @stages full, tt, bars, (st#gm, m3)));
             let piped = λ (_: []): Out = ((groups, barred)#(wg)) ();
             let run = match mode with
-                | Grid _ => grid | Threads _ => threads | Piped _ => piped
+                | Grid _ => grid | Threads _ => threads | Piped _ => serial
                 | Fixed _ => serial | Loop _ => serial | Peel _ => serial | Strided _ => threads | Chunked _ => threads | Warps _ => threads;
-            run ();
+            ((run, piped)#(pipe)) ();
 
     let exec_alloc = λ (slot: Idx N, sub: Tree (N, Rn), k: Body): Body =
         λ (st: State): Out =
             let v     = st#views#slot;
-            let (bx, piped) = tc_box @(N, Rn) slot (exts (st#blk), ff, sub);
+            let (bx, depth) = tc_box @(N, Rn) slot (exts (st#blk), 1, sub);
             let rows  = bx#(core.idx 0 Rn (v#outer));
             let cols  = refly.check (core.nat.rem (bx#(core.idx 0 Rn (v#inner)), (8, 64)#(wg)) == 0, bx#(core.idx 0 Rn (v#inner)),
                 "Tree: a Tensor Core Stage moves whole 16-byte chunks along its slot's inner loop, and whole 64-column boxes with TMA");
             let c8    = core.nat.div (cols, 8);
-            let depth = core.select (piped, stages, 1);
             simt_with_shared_ring @(«rows; «c8; «8; T»»», Out) depth (st#sm) (λ (m3: SharedM, ring: «depth; SharedPtr «rows; «c8; «8; T»»»»): Out =
                 let v2 = (rows, c8, depth, ring, 0, v#outer, v#inner) inj TcView T;
                 let vs = st#views;
@@ -3354,7 +3367,7 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
             let bi = st#blk#i;
             let v  = refly.check (core.select (0 < v#depth, core.select (bo#ext == v#rows, bi#ext == core.nat.mul (v#cols8, 8), ff), ff), v,
                 "Tree: a Tensor Core Stage needs an Alloc above it that holds its box");
-            let v  = refly.check (core.select (wg, st#phase != 0, tt), v, "Tree: a TMA Stage lies below a Piped Split");
+            let v  = refly.check (core.select (wg, st#phase != 0, tt), v, "Tree: a TMA Stage lies below a Pipeline");
             let chunks = core.nat.mul (v#rows, v#cols8);
             let trips  = refly.check (core.select (wg, tt, core.nat.rem (chunks, NT) == 0), core.nat.div (chunks, NT),
                 "Tree: the warps must share a Tensor Core Stage's chunks evenly");
@@ -3403,14 +3416,15 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     lam eval (node: Tree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
             | Leaf e   => refly.check (tree_engine e == core.nat.add (kind, 1), exec_leaf, "Tree: the Leaves of gpu.tc_run compute by Mma or by Wgmma")
-            | Split n  => exec_split (n#d, n#ts, n#mode, n#body, eval (n#body))
+            | Split n  => exec_split (n#d, n#ts, n#mode, ff, n#body, eval (n#body))
             | Reduce n => refly.check (n#w == 0, exec_leaf, "Tree: a Tensor Core tree has no Reduce")
             | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
             | Alloc n  => refly.check (tree_shared (n#space), exec_alloc (n#slot, n#body, eval (n#body)), "Tree: an Alloc of gpu.tc_run takes shared memory")
             | Switch n => refly.check (n#c == 0, eval (n#big), "Tree: a Tensor Core tree has no Switch")
             | StageAsync n  => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync")
             | PackAsync n   => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run pipelines by a Piped Split, so its tree has no Pipeline");
+            | Pipeline n    => refly.check (core.select (n#depth == stages, simt_coop (n#place), ff), exec_split (n#d, n#ts, tensor.SplitMode#Fixed, tt, n#body, eval (n#body)),
+                "Tree: gpu.tc_run fills one ring by the warps that compute, so its Pipeline is the one above slot 0 and its place is Coop");
 
     let outer = ‹i: N; vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
         core.select (core.select ((deps#i)#e, core.select (core.idx2nat e != inner#i, core.nat.sub (Ro, 2) < core.idx2nat e + 1, ff), ff), core.idx2nat e, acc)) (‹e: Rn; e›, inner#i)›;
@@ -3418,20 +3432,21 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
     let none  = ‹i: N; (0, 0, 0, ⊥:«0; SharedPtr «0; «0; «8; T»»»», 0, outer#i, inner#i) inj TcView T›;
     let st0   = refly.check (core.select (N == 2, Rn == Ro + 1, ff), (whole, whole, none, m1, m3, acc0, 0, 0, ‹stages; 0I32›),
         "gpu.tc_run: a Tensor Core tree multiplies two slots over one reduction loop");
-    let st0   = refly.check (tc_smem @(N, Rn) (wg, stages, core.trait.size T, outer, inner) (Sr, sched) <= smem_max, st0,
+    let st0   = refly.check (tc_smem @(N, Rn) (wg, core.trait.size T, outer, inner) (Sr, sched) <= smem_max, st0,
         "Tree: a Tensor Core tree takes more shared memory than a work-group has");
     let (m1, m3, _) = scope (sched, eval sched, st0);
     (m1, m3);
 
 /// The Tensor Core tree of a contraction over the loops `(batch…, m, n | k)`: `BM × BN` work-group tiles of `WY × WX` warp tiles, and `BK`-deep steps
-/// that stage both slots in shared memory, through a ring if `piped`; the leaves multiply by `wgmma` if `wg`, else by `mma.sync`.
-anx lam tc_gemm_tree (Rn: Nat) (BM BN BK WY WX: Nat, wg piped: Bool): Tree (2, Rn) =
+/// that stage both slots in shared memory, through a ring of `stages` if there are several; the leaves multiply by `wgmma` if `wg`, else by `mma.sync`.
+anx lam tc_gemm_tree (Rn: Nat) (BM BN BK WY WX stages: Nat, wg: Bool): Tree (2, Rn) =
     let T  = Tree (2, Rn);
     let m  = core.nat.sub (Rn, 3);
     let n  = core.nat.sub (Rn, 2);
     let k  = core.nat.sub (Rn, 1);
     let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = (Tree (2, Rn))#Split (d, ts, mode, b);
-    let t  = sp (k, BK, (tensor.SplitMode#Fixed, tensor.SplitMode#Piped)#(piped), (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf ((Engine#Mma, Engine#Wgmma)#(wg)))));
+    let st = (Tree (2, Rn))#Stage (0₂, (Tree (2, Rn))#Stage (1₂, (Tree (2, Rn))#Leaf ((Engine#Mma, Engine#Wgmma)#(wg))));
+    let t  = (sp (k, BK, tensor.SplitMode#Fixed, st), (Tree (2, Rn))#Pipeline (k, BK, stages, Place#Coop, st))#(1 < stages);
     let t  = sp (m, core.nat.div (BM, WY), tensor.SplitMode#Threads, sp (n, core.nat.div (BN, WX), tensor.SplitMode#Threads, t));
     let t  = (Tree (2, Rn))#Alloc (0₂, Space#Shared, (Tree (2, Rn))#Alloc (1₂, Space#Shared, t));
     let t  = sp (m, BM, tensor.SplitMode#Grid, sp (n, BN, tensor.SplitMode#Grid, t));

@@ -4161,7 +4161,7 @@ Lam* build_tc_tree_kernel(World& w,
     }
 
     auto tree        = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n), {w.lit_nat(t.BM), w.lit_nat(t.BN), w.lit_nat(t.BK),
-                                                                      w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_bool(t.kind == 1), w.lit_tt()});
+                                                                      w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_nat(t.Stages), w.lit_bool(t.kind == 1)});
     auto group_nat   = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat    = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
     const Def* mma   = t.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
@@ -4169,7 +4169,7 @@ Lam* build_tc_tree_kernel(World& w,
 
     const Def* run                = w.annex<gpu::tc_run>();
     run                           = w.app(run, {w.lit_nat(nis), Ta, Ro, n});
-    run                           = w.app(run, {Sr, w.lit_nat(t.Stages), w.lit_nat(t.swizzle)});
+    run                           = w.app(run, {Sr, w.lit_nat(t.swizzle)});
     run                           = w.app(run, {mma, wgmma});
     run                           = w.app(run, {w.tuple(ptrs), w.tuple(maps), w.tuple(deps), w.tuple(inner), write2});
     run                           = run_tree(w, w.lit_nat(nis), n, run, 1, tree);

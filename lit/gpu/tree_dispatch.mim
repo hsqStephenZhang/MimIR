@@ -13,8 +13,8 @@ let wg = T#Pipeline (2, 64, 4, gpu.Place#Coop, T#StageAsync (0₂, gpu.Copy#Tma,
 // CHECK-NOT: gpu.tree_run:
 let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 0, 0, 1, 1, 512, tt)), 0);
 let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.simt_reduce_tree @2 3 32), 0);
-let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, ff, tt)), 1);
-let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.tc_gemm_tree 3 (128, 128, 64, 2, 1, tt, tt)), 1);
+let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, 2, ff)), 1);
+let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.tc_gemm_tree 3 (128, 128, 64, 2, 1, 4, tt)), 1);
 let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.aam_wgmma_tree (128, 128, 64, 4)), 2);
 let _ = refly.struc.e (gpu.tree_class @(2, 3) (gpu.aam_wgmma_ws_tree (128, 256, 64, 4)), 2);
 let _ = refly.struc.e (gpu.tree_class @(2, 4) (gpu.aam_mma_tree (64, 64, 32, 2, 2, 3, 512, ff, ff)), 2);
@@ -40,4 +40,4 @@ lam engines (): Nat = gpu.tree_class @(2, 3) (T#Switch (2, 64, T#Leaf gpu.Engine
 
 // CHECK: gpu.tree_run: the kernel has no operator for the interpreter of its tree
 lam missing (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    gpu.tree_run @(2, 3) (gpu.tree_none @(2, 3), gpu.tree_none @(2, 3), gpu.tree_none @(2, 3)) (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, ff, tt)) (m1, m3, g, i);
+    gpu.tree_run @(2, 3) (gpu.tree_none @(2, 3), gpu.tree_none @(2, 3), gpu.tree_none @(2, 3)) (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, 2, ff)) (m1, m3, g, i);
