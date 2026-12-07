@@ -480,22 +480,22 @@ private:
     Vector<Atom> atoms_;
 };
 
-/// Whether atom @p a of @p lin keeps its value while loop @p ax runs through an aligned run of 4.
-bool quad_const(const AffLin& lin, size_t a, size_t ax) {
+/// Whether atom @p a of @p lin keeps its value while loop @p ax runs through an aligned run of @p run.
+bool quad_const(const AffLin& lin, size_t a, size_t ax, s64 run = 4) {
     auto& at = lin.atom(a);
     if (at.div == 0) return a != ax;
     auto alpha = at.num.coef(ax);
     for (auto [b, k] : at.num.terms)
-        if (b != ax && (!quad_const(lin, b, ax) || (alpha != 0 && k % (4 * alpha) != 0))) return false;
-    return alpha == 0 || (alpha > 0 && at.div % (4 * alpha) == 0 && at.num.c % (4 * alpha) == 0);
+        if (b != ax && (!quad_const(lin, b, ax, run) || (alpha != 0 && k % (run * alpha) != 0))) return false;
+    return alpha == 0 || (alpha > 0 && at.div % (run * alpha) == 0 && at.num.c % (run * alpha) == 0);
 }
 
-/// Whether input @p slot of @p mr reads aligned runs of 4 consecutive elements along loop @p ax, as a reshape keeps a
-/// convolution's weights, at every point of the loops.
-bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax, nat_t ext) {
+/// Whether input @p slot of @p mr reads aligned runs of @p run consecutive elements along loop @p ax, as a reshape keeps
+/// a convolution's weights, at every point of the loops.
+bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax, nat_t ext, nat_t run = 4) {
     auto rn = Lit::as<nat_t>(mr.Rn);
     auto r  = Lit::isa(mr.Ris->proj(2, slot));
-    if (ext % 4 != 0 || !r) return false;
+    if (ext % run != 0 || !r) return false;
     Vector<nat_t> ext_d(rn);
     for (nat_t d = 0; d != rn; ++d)
         if (auto e = Lit::isa<nat_t>(mr.Sr->proj(rn, d)); e && *e != 0)
@@ -512,13 +512,38 @@ bool steps_flat(World& w, const btensor::MapRedPost& mr, size_t slot, size_t ax,
     for (auto [a, k] : off->terms) {
         if (a == ax) continue;
         auto& at = lin.atom(a);
-        if (!quad_const(lin, a, ax)) return false;
+        if (!quad_const(lin, a, ax, run)) return false;
         if (at.lo == at.hi)
             fixed += k * at.lo;
-        else if (k % 4 != 0)
+        else if (k % s64(run) != 0)
             return false;
     }
-    return fixed % 4 == 0;
+    return fixed % s64(run) == 0;
+}
+
+/// Whether input @p slot of @p mr sits at the row-major offset `Σ want#d · loop d`, as a matrix whose rows are laid out
+/// one after the other.
+bool reads_flat(World& w, const btensor::MapRedPost& mr, size_t slot, const Vector<s64>& want) {
+    auto rn = Lit::as<nat_t>(mr.Rn);
+    auto r  = Lit::isa(mr.Ris->proj(2, slot));
+    if (!r || want.size() != rn) return false;
+    Vector<nat_t> ext(rn);
+    for (nat_t d = 0; d != rn; ++d)
+        if (auto e = Lit::isa<nat_t>(mr.Sr->proj(rn, d)); e && *e != 0)
+            ext[d] = *e;
+        else
+            return false;
+    auto domain = w.arr(mr.Rn, w.annex<affine::Index>());
+    auto vars   = w.mut_lam(domain, domain)->var()->projs(rn);
+    auto lin    = AffLin(vars, ext);
+    auto args   = DefVec(rn, [&](size_t d) { return ext[d] > 1 ? vars[d] : w.call<affine::lit>(w.lit_nat_0()); });
+    auto off    = lin.flat(w.app(mr.maps->proj(2, slot), w.tuple(args)), *r, mr.Sis->proj(2, slot));
+    if (!off || off->c != 0) return false;
+    for (auto [a, k] : off->terms)
+        if (a >= rn || k != want[a]) return false;
+    for (nat_t d = 0; d != rn; ++d)
+        if (ext[d] > 1 && off->coef(d) != want[d]) return false;
+    return true;
 }
 
 /// What the affine index @p e depends on: bit 0 a loop other than @p k, bit 1 loop @p k, bit 2 a nonzero constant.
@@ -807,9 +832,13 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
         return true;
     };
 
-    if (!is_inner_contig8(0, ro, K) && !(is_tf32 && steps_flat(w, mr, 0, ro, K))) return reject("a_not_k_contig8");
-    bool b_n_contig = is_inner_contig8(1, n_ax, N);
-    bool b_k_contig = !b_n_contig && is_inner_contig8(1, ro, K);
+    // A 16-byte chunk is whole wherever a slot reads aligned runs of `E` elements, as within a wider row.
+    auto contig = [&](size_t slot, size_t ax, nat_t ext) {
+        return is_inner_contig8(slot, ax, ext) || steps_flat(w, mr, slot, ax, ext, E);
+    };
+    if (!contig(0, ro, K)) return reject("a_not_k_contig8");
+    bool b_n_contig = contig(1, n_ax, N);
+    bool b_k_contig = !b_n_contig && contig(1, ro, K);
     // `cp.async` copies 32-bit elements one at a time, as from a convolution's input along its window.
     bool b_gather = !b_n_contig && !b_k_contig && is_tf32 && w.driver().arg_nat("gpu", "tc-gather").value_or(1);
     if (!b_n_contig && !b_k_contig && !b_gather) return reject("b_not_contig8");
@@ -1287,6 +1316,8 @@ struct WgmmaPlan {
     bool capped;      ///< `-X gpu:maxnreg` set `regs`, which a tree derives itself.
     nat_t order = 0;  ///< What the combiner permits, as `reduce_order` says.
 
+    Vector<nat_t> rows; ///< The output loops that make up `M`, row-major, if more than one.
+
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
         nat_t gn = (N + BN - 1) / BN;
@@ -1311,7 +1342,7 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
         return std::nullopt;
     };
     if (!w.driver().arg_nat("gpu", "pe-wgmma").value_or(1)) return reject("disabled");
-    if (nis != 2 || ro != 2 || rr != 1) return reject("ranks");
+    if (nis != 2 || ro < 2 || rr != 1) return reject("ranks");
 
     auto [Ta, Tb] = mr.Tis->projs<2>();
     bool is_f16   = math::isa_f(Ta) == 16 && math::isa_f(Tb) == 16;
@@ -1329,33 +1360,37 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
 
     // A tile's row holds 128 bytes of `k`, and TMA steps through rows 16 bytes at a time.
     nat_t bk   = is_tf32 ? 32 : 64;
-    auto k_lit = Lit::isa<nat_t>(mr.Sr->proj(3, 2));
+    auto k_lit = Lit::isa<nat_t>(mr.Sr->proj(ro + 1, ro));
     if (!k_lit || *k_lit < bk || *k_lit % 8 != 0) return reject("k_lit");
-    nat_t M = out_dims[0], N = out_dims[1], K = *k_lit;
-    if (M < 128 || N < 128) return reject("too_small");
-    for (nat_t d = 0; d != 2; ++d) {
-        auto so_d = Lit::isa<nat_t>(mr.So->proj(2, d));
+    for (nat_t d = 0; d != ro; ++d) {
+        auto so_d = Lit::isa<nat_t>(mr.So->proj(ro, d));
         if (!so_d || *so_d != out_dims[d]) return reject("so_mismatch");
     }
 
     auto domain = w.arr(mr.Rn, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
-    auto vars   = probe->var()->projs<3>();
-    if (w.app(mr.map_out, probe->var()) != w.tuple({vars[0], vars[1]})) return reject("map_out");
+    auto vars   = probe->var()->projs(ro + 1);
+    if (w.app(mr.map_out, probe->var()) != w.tuple(Defs(vars.data(), ro))) return reject("map_out");
 
-    auto [r_a, r_b] = mr.Ris->projs<2>();
-    if (Lit::isa<nat_t>(r_a) != 2 || Lit::isa<nat_t>(r_b) != 2) return reject("in_rank");
-    auto [s_a, s_b] = mr.Sis->projs<2>();
-    if (Lit::isa<nat_t>(s_a->proj(2, 0)) != M || Lit::isa<nat_t>(s_a->proj(2, 1)) != K) return reject("a_shape");
-
-    auto [map_a, map_b] = mr.maps->projs<2>();
-    if (w.app(map_a, probe->var()) != w.tuple({vars[0], vars[2]})) return reject("a_map");
-
-    auto b_mapped = w.app(map_b, probe->var());
-    bool b_nn     = (b_mapped == w.tuple({vars[2], vars[1]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == K
-                 && Lit::isa<nat_t>(s_b->proj(2, 1)) == N && (N % 8 == 0);
-    bool b_nt     = !b_nn && (b_mapped == w.tuple({vars[1], vars[2]})) && Lit::isa<nat_t>(s_b->proj(2, 0)) == N
-                 && Lit::isa<nat_t>(s_b->proj(2, 1)) == K;
+    // The output loops up to `m` are the rows of a matrix A as laid out one after the other, which B does not read.
+    auto lead = ro - 2;
+    nat_t M = 1, N = out_dims[lead + 1], K = *k_lit;
+    for (nat_t d = 0; d <= lead; ++d)
+        M *= out_dims[d];
+    if (M < 128 || N < 128) return reject("too_small");
+    if (M >= nat_t(1) << 31) return reject("rows");
+    auto at = [&](std::initializer_list<std::pair<nat_t, s64>> ks) {
+        auto v = Vector<s64>(ro + 1, 0);
+        for (auto [d, c] : ks)
+            v[d] = c;
+        return v;
+    };
+    auto a_at = at({{ro, 1}});
+    for (nat_t d = lead + 1, row = K; d-- != 0; row *= out_dims[d])
+        a_at[d] = s64(row);
+    if (!reads_flat(w, mr, 0, a_at)) return reject("a_map");
+    bool b_nn = N % 8 == 0 && reads_flat(w, mr, 1, at({{ro, s64(N)}, {lead + 1, 1}}));
+    bool b_nt = !b_nn && reads_flat(w, mr, 1, at({{lead + 1, s64(K)}, {ro, 1}}));
     if (!b_nn && !b_nt) return reject("b_map_or_shape");
     if (is_tf32 && !b_nt) return reject("tf32_b_not_k_major");
 
@@ -1431,8 +1466,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (auto g = w.driver().arg_nat("gpu", "swizzle")) group = *g;
     bool aam    = w.driver().arg_nat("gpu", "aam").value_or(0) != 0;
     bool aam_ws = w.driver().arg_nat("gpu", "aam-ws").value_or(0) != 0;
-    return WgmmaPlan{M,  N,    K,  bm,   bn,   st,    is_bf16, is_tf32, b_nt,           *pro_a,
-                     ws, regs, up, down, ctas, group, aam,     aam_ws,  cap.has_value()};
+    auto rows   = lead == 0 ? Vector<nat_t>() : Vector<nat_t>(out_dims.begin(), out_dims.begin() + lead + 1);
+    return WgmmaPlan{M,    N,  K,    bm,   bn,    st,  is_bf16, is_tf32,         b_nt, *pro_a,         ws,
+                     regs, up, down, ctas, group, aam, aam_ws,  cap.has_value(), 0,    std::move(rows)};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -1497,8 +1533,11 @@ Lam* build_wgmma_kernel(World& w,
     auto cell_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, w.sigma({global_ty, Tp}))->set("cellCWgmma");
     {
         auto [wm, wm_nat, wn_nat, wacc] = cell_c->vars<4>();
-        auto write_coords               = w.tuple({to_idx(m_lit, wm_nat), to_idx(n_lit, wn_nat)});
-        auto pcur                       = wm;
+        auto [pcur, rows]               = plan.rows.empty()
+                                            ? std::pair{wm, DefVec{to_idx(m_lit, wm_nat)}}
+                                            : unflatten_index(w, w.call<core::bitcast>(i64_ty, wm_nat), plan.rows, wm);
+        rows.emplace_back(to_idx(n_lit, wn_nat));
+        auto write_coords = w.tuple(rows);
         DefVec post_elems(nps);
         for (size_t j = 0; j != nps; ++j) {
             auto [pc_mem, pcoords]
@@ -1513,8 +1552,13 @@ Lam* build_wgmma_kernel(World& w,
         }
         cell_c->set(true, w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)})));
     }
+    // The output is row-major over the loops of `m` and then `n`.
+    auto So2    = plan.rows.empty() ? So : w.tuple({m_lit, n_lit});
+    auto out_as = Axm::as<mem::Ptr>(k_out_dptr->type())->arg(2, 1);
+    auto out_2d = plan.rows.empty() ? k_out_dptr
+                                    : w.call<core::bitcast>(w.call<mem::Ptr>(Defs{w.arr(So2, Tp), out_as}), k_out_dptr);
     auto out_ptr = [&](const Def* r, const Def* c) {
-        return mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple({to_idx(m_lit, r), to_idx(n_lit, c)})).fold(So));
+        return mem::op_lea_tuple(out_2d, *Shape(w.tuple({to_idx(m_lit, r), to_idx(n_lit, c)})).fold(So2));
     };
     auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, global_ty)->set("writeCWgmma");
     {

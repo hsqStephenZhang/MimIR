@@ -1,0 +1,63 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log
+// RUN: %mim -VVV -p opt -p gpu -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %FileCheck %s --input-file=%t.log
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_wgmma_rows_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %FileCheck %s --input-file=%t2.log --check-prefix=TF32
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_wgmma_rows_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+// UNSUPPORTED: roundtrip
+
+// Output loops before `m` over which A's rows follow one another and which B does not read are rows of one `wgmma` tree over 300 rows.
+// CHECK-DAG: tile the f16 contraction over (3, 100, 192, 64) on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=2, b_k_major=0)
+// CHECK-DAG: tile the f16 contraction over (3, 100, 192, 64) on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=2, b_k_major=1)
+// CHECK-DAG: gpu.aam certificate of the contraction over (300, 192, 64): {{.*}} ‹2; 64›, (64, 128), {{.*}}, rules broken: 0
+// CHECK-DAG: gpu.aam certificate of the contraction over (300, 192, 64): {{.*}} (64, 128), ‹2; 64›, {{.*}}, rules broken: 0
+// A B that reads the leading loop keeps its contraction on `mma.sync`.
+// CHECK-DAG: tile the f16 contraction over (3, 100, 192, 64) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, WY=2, WX=4
+// CHECK-NOT: rules broken: {{[1-9]}}
+// TF32-DAG: tile the tf32 contraction over (3, 100, 192, 64) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, Stages=2, b_k_major=1)
+// TF32-DAG: gpu.aam certificate of the contraction over (300, 192, 64): {{.*}} (64, 128, 32), {{.*}}, rules broken: 0
+// TF32-NOT: rules broken: {{[1-9]}}
+
+plugin tensor;
+plugin core;
+plugin math;
+plugin affine;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+
+fun mac_f16 (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+
+fun mac_f32 (acc: F32, (a b: F32))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (a, b)));
+
+fun add_bias (acc: F32, b: F32)@tt: F32 =
+    return (math.arith.add 0 (acc, b));
+
+let map_o  = tensor.proj_map @(4, 3) (0, 1, 2);
+let map_a  = tensor.proj_map @(4, 3) (0, 1, 3);
+let map_nt = tensor.proj_map @(4, 2) (2, 3);
+let map_nn = tensor.proj_map @(4, 2) (3, 2);
+let map_bt = tensor.proj_map @(4, 3) (0, 2, 3);
+let map_n  = tensor.proj_map @(3, 1) 2;
+
+// A linear layer: B is K-major and a bias follows.
+extern fun rows_nt (x: tensor.Tensor 3 (3, 100, 64) F16, w: tensor.Tensor 2 (192, 64) F16, bias: tensor.Tensor 1 192 F32): tensor.Tensor 3 (3, 100, 192) F32 =
+    return (tensor.map_reduce_post ((3, 100, 192), (3, 100, 192, 64), tensor.mk_sched (4, 0)) @((F16, F16), (3, 2), ((3, 100, 64), (192, 64)), F32, 1, 192)
+            (mac_f16, 0:F32, add_bias) map_o ((map_a, map_nt), map_n) ((x, w), bias));
+
+// A is a matrix of 300 rows read through a reshape, and B is N-major.
+extern fun rows_nn (x: tensor.Tensor 2 (300, 64) F16, w: tensor.Tensor 2 (64, 192) F16): tensor.Tensor 3 (3, 100, 192) F32 =
+    let x3 = tensor.reshape (300, 64) (3, 100, 64) x;
+    return (tensor.map_reduce ((3, 100, 192), (3, 100, 192, 64)) @((F16, F16), (3, 2), ((3, 100, 64), (64, 192))) (mac_f16, 0:F32) map_o (map_a, map_nn) (x3, w));
+
+extern fun rows_batched (x: tensor.Tensor 3 (3, 100, 64) F16, w: tensor.Tensor 3 (3, 192, 64) F16): tensor.Tensor 3 (3, 100, 192) F32 =
+    return (tensor.map_reduce ((3, 100, 192), (3, 100, 192, 64)) @((F16, F16), (3, 3), ((3, 100, 64), (3, 192, 64))) (mac_f16, 0:F32) map_o (map_a, map_bt) (x, w));
+
+extern fun rows_tf32 (x: tensor.Tensor 3 (3, 100, 64) F32, w: tensor.Tensor 2 (192, 64) F32): tensor.Tensor 3 (3, 100, 192) F32 =
+    return (tensor.map_reduce ((3, 100, 192), (3, 100, 192, 64)) @((F32, F32), (3, 2), ((3, 100, 64), (192, 64))) (mac_f32, 0:F32) map_o (map_a, map_nt) (x, w));
