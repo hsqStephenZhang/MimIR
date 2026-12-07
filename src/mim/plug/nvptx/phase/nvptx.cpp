@@ -1312,6 +1312,8 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto n   = Lit::as(n_def);
         declare("void @llvm.nvvm.wgmma.wait_group.sync.aligned(i64)");
         std::print(bb.body().emplace_back(), "call void @llvm.nvvm.wgmma.wait_group.sync.aligned(i64 {})", n);
+        // ptxas (12.9) may hoist reads of the accumulators above the wait, but not above a fence.
+        inline_asm(bb, "fence.acq_rel.cta;", "", {});
         auto t_x = convert(x->type());
         std::vector<std::pair<std::string, const Def*>> paths;
         leaf_paths(x->type(), "", paths);
