@@ -3945,21 +3945,22 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     let persists = G < simt_prod @Rn (tiles, ‹Rn; tt›);
     let tile_of = λ (r: Nat): Nat = core.select (persists, core.nat.add (group, core.nat.mul (r, G)), group);
     let rounds  = core.select (persists, core.nat.div (core.nat.sub (core.nat.add (simt_prod @Rn (tiles, ‹Rn; tt›), G), core.nat.add (group, 1)), G), 1);
+    // Every tile index is taken modulo its loop's tiles, which keeps it in range for the backend; a valid tile's indices already are.
     let corner_of = λ (t: Nat): «Rn; Nat» =
-        let run     = (0, core.nat.div (t, per))#(1 < runs);
+        let run     = (0, core.nat.rem (core.nat.div (t, per), runs))#(1 < runs);
         let grp     = (t, core.nat.rem (t, per))#(1 < runs);
         let lead_at = λ (e: Idx Rn): Nat =
             let below = simt_prod @Rn (tiles, ‹f: Rn; core.select (core.idx2nat e < core.idx2nat f, is_lead f, ff)›);
-            let q     = core.nat.div (grp, core.nat.mul (below, mn_blks));
-            (0, (q, core.nat.rem (q, tiles#e))#(0 < core.idx2nat e))#(1 < tiles#e);
+            (0, core.nat.rem (core.nat.div (grp, core.nat.mul (below, mn_blks)), tiles#e))#(1 < tiles#e);
         let blk_rem = (grp, core.nat.rem (grp, mn_blks))#(1 < leads);
         let sw_m    = simt_min (gm_blks, swizzle);
         let grp_sz  = core.nat.mul (sw_m, gn_blks);
         let first_m = core.nat.mul (core.nat.div (blk_rem, grp_sz), sw_m);
         let grp_m   = simt_min (core.nat.sub (gm_blks, first_m), sw_m);
         let in_grp  = core.nat.rem (blk_rem, grp_sz);
-        ‹e: Rn; core.select (core.icmp.e (e, mi), core.nat.mul (core.nat.add (first_m, core.nat.rem (in_grp, grp_m)), BM),
-                core.select (core.icmp.e (e, ni), core.nat.mul (core.nat.div (in_grp, grp_m), BN),
+        let at      = λ (x n: Nat): Nat = (0, core.nat.rem (x, n))#(1 < n);
+        ‹e: Rn; core.select (core.icmp.e (e, mi), core.nat.mul (at (core.nat.add (first_m, core.nat.rem (in_grp, grp_m)), gm_blks), BM),
+                core.select (core.icmp.e (e, ni), core.nat.mul (at (core.nat.div (in_grp, grp_m), gn_blks), BN),
                 core.select (is_lead e, core.nat.mul (lead_at e, grid#e), core.nat.mul (run, grid#e))))›;
 
     let exec_leaf_async = λ (st: State): Out =
