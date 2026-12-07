@@ -3,7 +3,7 @@
 // RUN: clang++ -O2 %S/fast_exp_aux.cpp %t.ll -o %t.exec -Wno-override-module
 // RUN: %t.exec
 
-// `math.exp` with `afn` is a polynomial the loop vectorizer can widen; without it, `llvm.exp`.
+// `math.exp` with `afn` is a polynomial the loop vectorizer can widen; without it, one in double that also rounds correctly.
 // Without `nnan` and `ninf` the polynomial keeps NaN and saturates to infinity.
 // CHECK-LABEL: define float @aexp(
 // CHECK-NOT: llvm.exp
@@ -12,7 +12,8 @@
 // CHECK-NOT: llvm.exp
 // CHECK: llvm.floor.f32
 // CHECK-LABEL: define float @sexp(
-// CHECK: llvm.exp.f32
+// CHECK-NOT: llvm.exp
+// CHECK: llvm.rint.f64
 plugin math;
 plugin core;
 

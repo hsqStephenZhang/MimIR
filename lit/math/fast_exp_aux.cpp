@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 
 extern "C" float fexp(float);
 extern "C" float sexp(float);
@@ -16,8 +17,11 @@ int main() {
         } else if (want < 3.4028e38 && std::fabs(got - want) > 5e-7 * want) {
             ++bad;
         }
-        if (std::fabs(sexp(x) - std::exp(x)) > 1e-6 * std::exp(x)) ++bad;
+        if (sexp(x) != float(std::exp(double(x)))) ++bad;
     }
+    for (float x : {-104.5f, -103.9f, -88.0f, 88.7f, 88.8f, 0x1p-140f, -0.0f})
+        if (sexp(x) != float(std::exp(double(x)))) ++bad;
+    if (!std::isnan(sexp(NAN)) || sexp(INFINITY) != INFINITY || sexp(-INFINITY) != 0.0f) ++bad;
     if (fexp(-INFINITY) != 0.0f || fexp(0.0f) != 1.0f) ++bad;
     if (!std::isnan(aexp(NAN)) || aexp(INFINITY) != INFINITY || aexp(89.0f) != INFINITY || aexp(-INFINITY) != 0.0f) ++bad;
     if (std::fabs(aexp(1.0f) - std::exp(1.0)) > 5e-7 * std::exp(1.0)) ++bad;

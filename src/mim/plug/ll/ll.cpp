@@ -1077,8 +1077,11 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         auto a    = emit(exp->arg());
         auto t    = convert(exp->type());
         auto mode = Lit::isa(exp->uncurry_args<3>()[0]);
-        if (exp.id() == math::exp::exp && t == "float" && mode && (*mode & std::to_underlying(math::Mode::afn)))
-            return fast_expf(bb, name, a, static_cast<math::Mode>(*mode));
+        if (exp.id() == math::exp::exp && t == "float") {
+            if (mode && (*mode & std::to_underlying(math::Mode::afn)))
+                return fast_expf(bb, name, a, static_cast<math::Mode>(*mode));
+            return strict_expf(bb, name, a);
+        }
         std::string f = "llvm.";
         f += (exp.sub() & sub_t(math::exp::log)) ? "log" : "exp";
         f += (exp.sub() & sub_t(math::exp::bin)) ? "2" : (exp.sub() & sub_t(math::exp::dec)) ? "10" : "";
@@ -1089,6 +1092,7 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
     } else if (auto er = Axm::isa<math::er>(def)) {
         auto a = emit(er->arg());
         auto t = convert(er->type());
+        if (er.id() == math::er::f && t == "float") return strict_erff(bb, name, a);
         auto f = er.id() == math::er::f ? std::string("erf") : std::string("erfc");
         f += detail::math_suffix(er->type());
         // `erf` sets no `errno`; declared pure, a loop over it vectorizes through a vector math library.
@@ -1239,6 +1243,101 @@ std::optional<std::string> Emitter::emit_vec(BB& bb, const std::string& name, co
         return bb.assign(name, "{} {} {}, {}", op, t_in, v1, v2);
     }
     return std::nullopt;
+}
+
+static std::string f64_hex(f64 v) { return std::format("0x{:016x}", std::bit_cast<u64>(v)); }
+
+// exp of a double in [−104, 89] as 2^k·p(r), with r = x − k·ln 2 in two parts and p of degree 12.
+// Its relative error is near 1e-16, so every float argument rounds correctly.
+std::string Emitter::exp_f64(BB& bb, const std::string& name, const std::string& x) {
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("double @llvm.rint.f64(double)");
+    declare("double @llvm.fma.f64(double, double, double)");
+    auto k   = bb.assign(n("k0"), "fmul double {}, {}", x, f64_hex(0x1.71547652b82fep+0));
+    k        = bb.assign(n("k"), "tail call double @llvm.rint.f64(double {})", k);
+    auto nk  = bb.assign(n("nk"), "fneg double {}", k);
+    auto r   = bb.assign(n("r0"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", nk,
+                         f64_hex(0x1.62e42fefa39efp-1), x);
+    r        = bb.assign(n("r"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", nk,
+                         f64_hex(0x1.abc9e3b39803fp-56), r);
+    auto p   = f64_hex(1.0 / 479001600.0);
+    f64 fact = 479001600.0;
+    for (int i = 12; i-- > 0;) {
+        fact = i == 0 ? 1.0 : fact / (i + 1);
+        p = bb.assign(n(std::format("p{}", i)), "tail call double @llvm.fma.f64(double {}, double {}, double {})", p, r,
+                      f64_hex(1.0 / fact));
+    }
+    auto e = bb.assign(n("ki"), "fptosi double {} to i64", k);
+    e      = bb.assign(n("kb"), "add i64 {}, 1023", e);
+    e      = bb.assign(n("ks"), "shl i64 {}, 52", e);
+    auto s = bb.assign(n("s"), "bitcast i64 {} to double", e);
+    return bb.assign(name, "fmul double {}, {}", p, s);
+}
+
+// A float exp computed in double, without a call, so that a loop around it vectorizes.
+std::string Emitter::strict_expf(BB& bb, const std::string& name, const std::string& a) {
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("double @llvm.minnum.f64(double, double)");
+    declare("double @llvm.maxnum.f64(double, double)");
+    auto x = bb.assign(n("x"), "fpext float {} to double", a);
+    // Beyond these bounds the float result is 0 or ∞ anyway.
+    x      = bb.assign(n("hi"), "tail call double @llvm.minnum.f64(double {}, double {})", x, f64_hex(89.0));
+    x      = bb.assign(n("lo"), "tail call double @llvm.maxnum.f64(double {}, double {})", x, f64_hex(-104.0));
+    auto y = exp_f64(bb, n("e"), x);
+    y      = bb.assign(n("f"), "fptrunc double {} to float", y);
+    auto q = bb.assign(n("nan"), "fcmp uno float {}, 0.0", a);
+    return bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
+}
+
+static std::string horner_f64(BB& bb, const std::string& name, std::span<const f64> c, const std::string& u) {
+    auto p = f64_hex(c.back());
+    for (auto i = c.size() - 1; i-- > 0;)
+        p = bb.assign(std::format("{}.{}", name, i), "tail call double @llvm.fma.f64(double {}, double {}, double {})",
+                      p, u, f64_hex(c[i]));
+    return p;
+}
+
+// A float erf in double without a call: x·Q(x²) below 1, 1 − e^(−x²)·R(x) up to 4, and ±1 beyond.
+// Q and R interpolate at Chebyshev nodes; all but 4 floats round correctly.
+std::string Emitter::strict_erff(BB& bb, const std::string& name, const std::string& a) {
+    static constexpr std::array<f64, 11> Q
+        = {0.9654687386698673,     -0.14053608902272122,    0.019852496688983864,   -0.0022854855610623184,
+           0.00021751715603847516, -1.7537169899206237e-05, 1.2233827558562044e-06, -7.511464577090118e-08,
+           4.11576058992764e-09,   -2.0456997595543134e-10, 9.207614215658363e-12};
+    static constexpr std::array<f64, 19> R
+        = {0.2108063640611436,     -0.11152102018524909,    0.05611049344515329,    -0.027005296631221847,
+           0.012489373868989915,   -0.005570706763932134,   0.0024036478700630057,  -0.0010058268022436496,
+           0.0004090833745575366,  -0.00016203163441207017, 6.258568298880475e-05,  -2.3559770355414817e-05,
+           8.695458597811284e-06,  -3.221891464444791e-06,  1.1378095084762592e-06, -3.2130466212324755e-07,
+           1.1124295248853861e-07, -7.42817995568538e-08,   2.4076469105542354e-08};
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("double @llvm.fabs.f64(double)");
+    declare("double @llvm.copysign.f64(double, double)");
+    declare("double @llvm.minnum.f64(double, double)");
+    declare("double @llvm.maxnum.f64(double, double)");
+    declare("double @llvm.fma.f64(double, double, double)");
+    auto x     = bb.assign(n("x"), "fpext float {} to double", a);
+    auto ax    = bb.assign(n("ax"), "tail call double @llvm.fabs.f64(double {})", x);
+    auto t     = bb.assign(n("t0"), "fmul double {}, {}", ax, ax);
+    t          = bb.assign(n("t"), "tail call double @llvm.minnum.f64(double {}, double {})", t, f64_hex(1.0));
+    auto u     = bb.assign(n("u"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", t, f64_hex(2.0),
+                           f64_hex(-1.0));
+    auto small = bb.assign(n("small"), "fmul double {}, {}", ax, horner_f64(bb, n("q"), Q, u));
+    auto xr    = bb.assign(n("xr0"), "tail call double @llvm.minnum.f64(double {}, double {})", ax, f64_hex(4.0));
+    xr         = bb.assign(n("xr"), "tail call double @llvm.maxnum.f64(double {}, double {})", xr, f64_hex(1.0));
+    auto sq    = bb.assign(n("sq"), "fmul double {}, {}", xr, xr);
+    sq         = bb.assign(n("nsq"), "fneg double {}", sq);
+    auto e     = exp_f64(bb, n("e"), sq);
+    auto v     = bb.assign(n("v"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", xr,
+                           f64_hex(1.0 / 1.5), f64_hex(-2.5 / 1.5));
+    auto big   = bb.assign(n("er"), "fmul double {}, {}", e, horner_f64(bb, n("r"), R, v));
+    big        = bb.assign(n("big"), "fsub double {}, {}", f64_hex(1.0), big);
+    auto lt    = bb.assign(n("lt"), "fcmp olt double {}, {}", ax, f64_hex(1.0));
+    auto y     = bb.assign(n("y"), "select i1 {}, double {}, double {}", lt, small, big);
+    y          = bb.assign(n("sy"), "tail call double @llvm.copysign.f64(double {}, double {})", y, x);
+    y          = bb.assign(n("f"), "fptrunc double {} to float", y);
+    auto q     = bb.assign(n("nan"), "fcmp uno float {}, 0.0", a);
+    return bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
 }
 
 // Cephes' expf without branches, so that a loop around it vectorizes: 2^n · p(r) for x = n·ln 2 + r.

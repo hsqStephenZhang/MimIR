@@ -1,9 +1,14 @@
 // RUN: %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim
 // RUN: %FileCheck %s --input-file=%t.ll
+// RUN: clang++ -O2 %S/erf_aux.cpp %t.ll -o %t.exec -Wno-override-module
+// RUN: %t.exec
 
-// `erf` sets no `errno`, so its declaration is pure and a loop over it can go through a vector math library; `erfc` may underflow.
-// CHECK-DAG: declare float @erff(float) nounwind willreturn memory(none)
+// A float `erf` is a polynomial in double that a loop vectorizes; `erfc` calls libm, which may set `errno` on underflow.
 // CHECK-DAG: declare float @erfcf(float){{$}}
+// CHECK-NOT: @erff(
+// CHECK-LABEL: define float @erf_f32(
+// CHECK-NOT: @erff(
+// CHECK: llvm.fma.f64
 plugin math;
 
 let F32 = math.F32;
