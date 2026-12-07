@@ -425,11 +425,47 @@ private:
                 return plus(q, floor(plus(at.num, scale(rest, at.div)), at.div * c));
             }
         }
+        if (auto f = carry_free(r, c, atoms_.size())) return plus(q, *f);
+        // `m · (num - d · ⌊num / d⌋)` in r is m times a remainder in [0, d).
+        for (auto [a, k] : r.terms) {
+            auto at = atoms_[a];
+            if (at.div == 0 || at.num.terms.empty()) continue;
+            auto [b0, k0] = *at.num.terms.begin();
+            auto m        = r.coef(b0) / k0;
+            if (m == 0 || std::ranges::any_of(at.num.terms, [&](auto t) { return r.coef(t.first) != m * t.second; }))
+                continue;
+            auto r2 = plus(r, scale(at.num, -m));
+            r2.add(a, m * at.div);
+            auto rem = atoms_.size();
+            atoms_.emplace_back(Atom{{}, 0, 0, at.div - 1});
+            r2.add(rem, m);
+            if (auto f = carry_free(r2, c, rem)) return plus(q, *f);
+        }
         auto g = std::gcd(c, r.c);
         for (auto [_, k] : r.terms)
             g = std::gcd(g, k);
         q.add(atom(scale_down(r, g), c / g), 1);
         return q;
+    }
+
+    /// `⌊r / c⌋` as `⌊u / c'⌋` if `r = g · u + v` with `c = g · c'` and `0 ≤ v < g`.
+    /// u reads no atom from @p fresh on.
+    std::optional<Sum> carry_free(const Sum& r, s64 c, size_t fresh) {
+        s64 best = 1;
+        Sum u;
+        for (auto [_, k] : r.terms) {
+            auto g = std::gcd(c, k);
+            if (g <= best) continue;
+            Sum hi, lo;
+            hi.c = fdiv(r.c, g), lo.c = fmod(r.c, g);
+            for (auto [b, kb] : r.terms)
+                kb % g == 0 ? hi.add(b, kb / g) : lo.add(b, kb);
+            auto [vl, vh] = range(lo);
+            if (vl >= 0 && vh < g && std::ranges::none_of(hi.terms, [&](auto t) { return t.first >= fresh; }))
+                best = g, u = hi;
+        }
+        if (best == 1) return {};
+        return floor(u, c / best);
     }
 
     size_t atom(const Sum& num, s64 div) {
