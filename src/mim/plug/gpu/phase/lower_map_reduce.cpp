@@ -909,6 +909,9 @@ const Def* aam_sum(World& w, nat_t rn, const Def* slots) {
                     w.app(w.annex<gpu::aam_red_sum>(), w.tuple())});
 }
 
+/// The element type that the epilogue @p post returns.
+const Def* post_out_type(Lam* post) { return post->type()->ret_dom()->proj(2, 1); }
+
 /// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
 Lam* build_tc_kernel(World& w,
                      const TcPlan& plan,
@@ -1056,9 +1059,12 @@ Lam* build_tc_kernel(World& w,
         }
     }
 
-    auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, To}, global_ty)->set("writeCTc");
+    auto Tp    = post_out_type(global_post);
+    auto gpout = w.app(w.annex<gpu::GlobalPtr>(), Tp);
+    auto cell_c
+        = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, To}, w.sigma({global_ty, gpout, Tp}))->set("cellCTc");
     {
-        auto [wm, wbatch, wm_nat, wn_nat, wacc] = write_c->vars<5>();
+        auto [wm, wbatch, wm_nat, wn_nat, wacc] = cell_c->vars<5>();
         auto [wpart, wb]                        = parts.of(wbatch);
         auto [wbm, wbcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb), plan.batch_dims, wm);
         DefVec wcoords_v     = wbcoords;
@@ -1081,11 +1087,15 @@ Lam* build_tc_kernel(World& w,
         auto [post_mem, elem_post]
             = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
         auto out_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(parts.dst(wpart, wcoords_v))).fold(So_w));
+        cell_c->set(true, w.tuple({post_mem, out_ptr, elem_post}));
+    }
+    auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, To}, global_ty)->set("writeCTc");
+    {
+        auto [cm, cp, ce] = w.app(cell_c, write_c->var())->projs<3>();
         if (plan.atomic)
-            write_c->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, w.annex<gpu::addr_space_global>()}),
-                                     {post_mem, out_ptr, elem_post}));
+            write_c->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}), {cm, cp, ce}));
         else
-            write_c->set(true, w.call<mem::store>(Defs{post_mem, out_ptr, elem_post}));
+            write_c->set(true, w.call<mem::store>(Defs{cm, cp, ce}));
     }
 
     auto arr2_o   = w.arr(2, To);
@@ -1100,6 +1110,11 @@ Lam* build_tc_kernel(World& w,
         auto base_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(parts.dst(wpart2, wcoords2))).fold(So_w));
         auto vst      = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wbm2, base_ptr, wv2});
         write_c2->set(true, vst);
+    } else if (plan.N % 2 == 0 && !plan.atomic) {
+        auto [m0, p0, e0] = w.app(cell_c, {wm2, wb2, wr2, wc0, wv2->proj(2, 0)})->projs<3>();
+        auto c1           = w.call(core::nat::add, Defs{wc0, w.lit_nat_1()});
+        auto [m1, _, e1]  = w.app(cell_c, {m0, wb2, wr2, c1, wv2->proj(2, 1)})->projs<3>();
+        write_c2->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {Tp, global_as}), {m1, p0, w.tuple({e0, e1})}));
     } else {
         auto cm  = w.app(write_c, Defs{wm2, wb2, wr2, wc0, wv2->proj(2, 0)});
         auto c1  = w.call(core::nat::add, Defs{wc0, w.lit_nat_1()});
@@ -1415,9 +1430,10 @@ Lam* build_wgmma_kernel(World& w,
         }
     }
 
-    auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, global_ty)->set("writeCWgmma");
+    auto Tp     = post_out_type(global_post);
+    auto cell_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, w.sigma({global_ty, Tp}))->set("cellCWgmma");
     {
-        auto [wm, wm_nat, wn_nat, wacc] = write_c->vars<4>();
+        auto [wm, wm_nat, wn_nat, wacc] = cell_c->vars<4>();
         auto write_coords               = w.tuple({to_idx(m_lit, wm_nat), to_idx(n_lit, wn_nat)});
         auto pcur                       = wm;
         DefVec post_elems(nps);
@@ -1432,20 +1448,29 @@ Lam* build_wgmma_kernel(World& w,
             pcur          = rd_mem;
             post_elems[j] = rd_val;
         }
-        auto [post_mem, elem_post]
-            = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-        auto stored = w.call<mem::store>(
-            Defs{post_mem, mem::op_lea_tuple(k_out_dptr, *Shape(write_coords).fold(So)), elem_post});
-        write_c->set(true, stored);
+        cell_c->set(true, w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)})));
+    }
+    auto out_ptr = [&](const Def* r, const Def* c) {
+        return mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple({to_idx(m_lit, r), to_idx(n_lit, c)})).fold(So));
+    };
+    auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, To}, global_ty)->set("writeCWgmma");
+    {
+        auto [wm, r, c, acc] = write_c->vars<4>();
+        auto [pm, elem]      = w.app(cell_c, {wm, r, c, acc})->projs<2>();
+        write_c->set(true, w.call<mem::store>(Defs{pm, out_ptr(r, c), elem}));
     }
 
     auto arr2_o               = w.arr(2, To);
     auto write_c2             = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, arr2_o}, global_ty)->set("writeC2Wgmma");
     auto [wm2, wr2, wc0, wv2] = write_c2->vars<4>();
     if (post_is_id && plan.N % 2 == 0) {
-        auto base_ptr
-            = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple({to_idx(m_lit, wr2), to_idx(n_lit, wc0)})).fold(So));
-        auto vst = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wm2, base_ptr, wv2});
+        auto vst = w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {wm2, out_ptr(wr2, wc0), wv2});
+        write_c2->set(true, vst);
+    } else if (plan.N % 2 == 0) {
+        auto [m0, e0] = w.app(cell_c, {wm2, wr2, wc0, wv2->proj(2, 0)})->projs<2>();
+        auto c1       = w.call(core::nat::add, Defs{wc0, w.lit_nat_1()});
+        auto [m1, e1] = w.app(cell_c, {m0, wr2, c1, wv2->proj(2, 1)})->projs<2>();
+        auto vst = w.app(w.app(w.annex<gpu::vstore2>(), {Tp, global_as}), {m1, out_ptr(wr2, wc0), w.tuple({e0, e1})});
         write_c2->set(true, vst);
     } else {
         auto cm  = w.app(write_c, Defs{wm2, wr2, wc0, wv2->proj(2, 0)});
@@ -2931,6 +2956,7 @@ Lam* build_attn_kernel(World& w,
             write->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {f32, global_as}), {pm, pt, v2}));
         } else {
             const Def* mem = m;
+            DefVec os(2);
             for (nat_t e = 0; e != 2; ++e) {
                 auto ne = e == 0 ? n : w.call(core::nat::add, Defs{n, w.lit_nat_1()});
                 DefVec pe(nps);
@@ -2938,10 +2964,11 @@ Lam* build_attn_kernel(World& w,
                     std::tie(mem, pe[k]) = load(AttnOpnd{AttnOpnd::PvPost, k}, mem, batch, i, ne);
                 auto [om, o]
                     = w.app(cps::op_cps2ds_dep(pv_post), w.tuple({mem, v2->proj(2, e), w.tuple(pe)}))->projs<2>();
-                auto [pm, pt] = ptr(AttnOpnd{AttnOpnd::Out}, om, batch, i, ne);
-                mem           = w.call<mem::store>(Defs{pm, pt, o});
+                mem = om, os[e] = o;
             }
-            write->set(true, mem);
+            auto [pm, pt] = ptr(AttnOpnd{AttnOpnd::Out}, mem, batch, i, n);
+            write->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {post_out_type(pv_post), global_as}),
+                                   {pm, pt, w.tuple(os)}));
         }
     }
 
@@ -4109,8 +4136,9 @@ Lam* build_tc_tree_kernel(World& w,
     }
 
     auto out_ty       = w.arr(Ro, nat_ty);
-    auto write        = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("writeAt");
-    auto [wm, wo, wv] = write->vars<3>();
+    auto Tp           = post_out_type(global_post);
+    auto cell         = w.mut_lam(Defs{global_ty, out_ty, To}, w.sigma({global_ty, Tp}))->set("cellAt");
+    auto [wm, wo, wv] = cell->vars<3>();
     auto wcoords      = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), wo->proj(ro, d)); }));
     auto pcur         = wm;
     DefVec post_elems(nps);
@@ -4124,12 +4152,18 @@ Lam* build_tc_tree_kernel(World& w,
         pcur          = rd_mem;
         post_elems[j] = rd_val;
     }
-    auto [post_mem, elem]
-        = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wv, w.tuple(post_elems)}))->projs<2>();
-    write->set(true,
-               w.call<mem::store>(Defs{post_mem, mem::op_lea_tuple(arg(nis + nps), *Shape(wcoords).fold(So)), elem}));
+    cell->set(true, w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wv, w.tuple(post_elems)})));
+    auto out_at = [&](const Def* o) {
+        auto c = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), o->proj(ro, d)); }));
+        return mem::op_lea_tuple(arg(nis + nps), *Shape(c).fold(So));
+    };
+    auto write = w.mut_lam(Defs{global_ty, out_ty, To}, global_ty)->set("writeAt");
+    {
+        auto [cm, elem] = w.app(cell, write->var())->projs<2>();
+        write->set(true, w.call<mem::store>(Defs{cm, out_at(write->var(3, 1)), elem}));
+    }
 
-    // Without an epilogue, two cells along an even last output loop are one aligned store.
+    // Two cells along an even last output loop are one aligned store of the epilogue's results.
     auto arr2o           = w.arr(2, To);
     auto write2          = w.mut_lam(Defs{global_ty, out_ty, arr2o}, global_ty)->set("write2At");
     auto [w2m, w2o, w2v] = write2->vars<3>();
@@ -4138,11 +4172,11 @@ Lam* build_tc_tree_kernel(World& w,
         return d == ro - 1 ? w.call(core::nat::add, Defs{od, w.lit_nat_1()}) : od;
     }));
     if (nps == 0 && is_identity_post(global_post, nps) && t.N % 2 == 0) {
-        auto c2 = w.tuple(DefVec(ro, [&](size_t d) { return to_idx(So->proj(ro, d), w2o->proj(ro, d)); }));
-        write2->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}),
-                                {w2m, mem::op_lea_tuple(arg(nis + nps), *Shape(c2).fold(So)), w2v}));
+        write2->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {To, global_as}), {w2m, out_at(w2o), w2v}));
     } else if (t.N % 2 == 0) {
-        write2->set(true, w.app(write, Defs{w.app(write, Defs{w2m, w2o, w2v->proj(2, 0)}), c1, w2v->proj(2, 1)}));
+        auto [m0, e0] = w.app(cell, Defs{w2m, w2o, w2v->proj(2, 0)})->projs<2>();
+        auto [m1, e1] = w.app(cell, Defs{m0, c1, w2v->proj(2, 1)})->projs<2>();
+        write2->set(true, w.app(w.app(w.annex<gpu::vstore2>(), {Tp, global_as}), {m1, out_at(w2o), w.tuple({e0, e1})}));
     } else {
         auto cm   = w.app(write, Defs{w2m, w2o, w2v->proj(2, 0)});
         auto more = w.mut_lam(global_ty, global_ty)->set("write2More");

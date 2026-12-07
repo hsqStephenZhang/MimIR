@@ -968,8 +968,9 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
             vec     = bb.assign(std::format("{}.v{}", name, i), "insertelement <2 x {}> {}, {} {}, i32 {}", t_elem, vec,
                                 t_elem, el, i);
         }
-        auto vp = bb.assign(name + ".vp", "bitcast {} {} to {}", t_ptr, v_ptr, t_vptr);
-        std::print(bb.body().emplace_back(), "store <2 x {}> {}, {} {}, align 8", t_elem, vec, t_vptr, vp);
+        auto vp    = bb.assign(name + ".vp", "bitcast {} {} to {}", t_ptr, v_ptr, t_vptr);
+        auto align = 2 * Lit::isa(core::op(core::trait::size, T)).value_or(4);
+        std::print(bb.body().emplace_back(), "store <2 x {}> {}, {} {}, align {}", t_elem, vec, t_vptr, vp, align);
         return std::string();
     } else if (auto cp = Axm::isa<gpu::cp_async_cg_16>(def)) {
         auto [m1_def, m3_def, dst_def, src_def] = cp->args<4>();

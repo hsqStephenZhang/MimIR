@@ -268,7 +268,7 @@ axm atomic_add: {T: *, a: Nat} → [mem.M a, mem.Ptr (T, a), T] → mem.M a;
 axm memset0: {T: *} → [GlobalM, GlobalPtr T] → GlobalM;
 /// #### vstore2
 ///
-/// 8-byte aligned 2-element vector store (`st.*.v2`) in address space `a`.
+/// 2-element vector store (`st.*.v2`) in address space `a`, aligned to the size of both elements.
 axm vstore2: {T: *, a: Nat} → [mem.M a, mem.Ptr (T, a), «2; T»] → mem.M a;
 ///
 /// #### cp_async_cg_16 / cp_async_ca_4 / cp_async_zero_16 / cp_async_zero_4 / cp_async_commit / cp_async_wait_group

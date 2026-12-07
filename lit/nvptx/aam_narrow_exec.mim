@@ -1,0 +1,47 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: %mim -p opt -p gpu -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+// RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
+// RUN: %FileCheck %s --input-file=%t2_dev.ll
+// RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
+// RUN: %FileCheck %s --input-file=%t3_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_narrow_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_narrow_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_narrow_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 %}
+// UNSUPPORTED: roundtrip
+
+// A Tensor Core contraction with a pointwise epilogue that narrows to F16 writes each work-item's two adjacent cells of a row as one 4-byte aligned store,
+// with the epilogue, and its inputs, applied to each cell first.
+// CHECK-NOT: store half
+// CHECK: store <2 x half> {{.*}}, align 4
+// CHECK-NOT: store half
+plugin tensor;
+plugin core;
+plugin math;
+plugin affine;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+
+fun mac_f16 (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+fun narrow (_: F16, x: F32)@tt: F16 = return (math.conv.f2f math.f16 x);
+fun bias_narrow (acc: F32, b: F16)@tt: F16 = return (math.conv.f2f math.f16 (math.arith.add 0 (acc, math.conv.f2f math.f32 b)));
+
+let map_a   = tensor.proj_map @(3, 2) (0, 2);
+let map_b   = tensor.proj_map @(3, 2) (2, 1);
+let map_o   = tensor.proj_map @(3, 2) (0, 1);
+let id_2d   = tensor.proj_map @(2, 2) (0, 1);
+let map_col = tensor.proj_map @(2, 1) 1;
+
+extern fun narrow_odd_m (a: tensor.Tensor 2 (141, 136) F16, b: tensor.Tensor 2 (136, 152) F16): tensor.Tensor 2 (141, 152) F16 =
+    let c = tensor.map_reduce ((141, 152), (141, 152, 136)) @((F16, F16), (2, 2), ((141, 136), (136, 152))) (mac_f16, 0:F32) map_o (map_a, map_b) (a, b);
+    return (tensor.map_reduce ((141, 152), (141, 152)) @(F32, 2, (141, 152)) (narrow, 0:F16) id_2d (id_2d,) c);
+
+extern fun narrow_bias (a: tensor.Tensor 2 (128, 128) F16, b: tensor.Tensor 2 (128, 256) F16, bias: tensor.Tensor 1 256 F16): tensor.Tensor 2 (128, 256) F16 =
+    return (tensor.map_reduce_post ((128, 256), (128, 256, 128), tensor.mk_sched (3, 0)) @((F16, F16), (2, 2), ((128, 128), (128, 256)), F16, 1, 256)
+            (mac_f16, 0:F32, bias_narrow) map_o ((map_a, map_b), map_col) ((a, b), bias));
