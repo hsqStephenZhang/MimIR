@@ -928,7 +928,12 @@ std::optional<std::string> Emitter::emit_mem(BB& bb, const std::string& name, co
         auto ptr_t = convert(Axm::expect<mem::Ptr>(def->proj(2, 1)->type(), "a `mem.Ptr`"));
         auto i8ptr = std::string();
         // A buffer of a page or more is what vector loops sweep, and a 512-bit load must not straddle cache lines.
-        if (auto bytes = Lit::isa(n); bytes && *bytes >= 4096) {
+        auto bytes = Lit::isa(n);
+        // Only `ll_rt.ll` carries the wrapper, not the runtime of a host emitter for another backend.
+        if (bytes && *bytes >= 2 << 20 && rt_module_.contains("@mim_alloc_huge(")) {
+            declare_rt("i8* @mim_alloc_huge(i64)");
+            i8ptr = bb.assign(name + "i8", "call i8* @mim_alloc_huge(i64 {})", *bytes);
+        } else if (bytes && *bytes >= 4096) {
             declare("i8* @aligned_alloc(i64, i64)");
             i8ptr = bb.assign(name + "i8", "call i8* @aligned_alloc(i64 64, i64 {})", (*bytes + 63) / 64 * 64);
         } else {
