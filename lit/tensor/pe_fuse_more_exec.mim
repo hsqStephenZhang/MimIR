@@ -4,6 +4,7 @@
 // RUN: %mim -VVV -p opt %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim 2>&1 | %FileCheck %s --check-prefix=POLICY
 // RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_more_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
 // RUN: %t1.exec
+// RUN: %FileCheck %s --check-prefix=FILL < %t1.ll
 // RUN: %mim -p opt -X tensor:pe-fuse=0 %s -p ll -X ll:asan=1 -X ll:o=%t2.ll -o %t2.mim
 // RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_more_aux.cpp %t2.ll -o %t2.exec -Wno-override-module
 // RUN: %t2.exec
@@ -13,6 +14,10 @@
 // POLICY-NOT: fuse the map-reduce
 // POLICY:     fuse the tensor.pad of (40, 24) into its consumer
 // POLICY-NOT: fuse the
+// A pad left standalone writes its interior and its border separately, without a per-element select.
+// FILL-LABEL: define {{.*}} @pad_mm(
+// FILL-NOT: select
+// FILL: {{^}}}
 // CHECK-DAG: fuse the map-reduce over (40, 36, 24) into its consumer
 // CHECK-DAG: fuse the map-reduce over (40, 36, 24) into its consumer
 // CHECK-DAG: fuse the tensor.pad of (40, 24) into its consumer

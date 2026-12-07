@@ -1254,7 +1254,12 @@ const Def* LowerToMem::lower_pad(const App* app) {
 
     // `{T, r}` is inferred: `s_in` pins `r`, and `input`'s `buffer.Buf (r, s_in, T)` pins `T`.
     auto [am, dst] = buffer::op_alloc(r, s_out, T, mem_after(app->arg(), w.tuple({input, value})))->projs<2>();
-    auto [m, out]  = w.call<btensor::pad>(s_in, Defs{mode, lo, hi}, s_out, Defs{am, dst, input, value})->projs<2>();
+    // A constant pad fills its box like the producer a consumer stages, which writes the interior without a clamp.
+    if (auto tile = tile_of(app); tile && tile->proj(4, 0) == w.lit_tt()) {
+        auto fill = w.app(w.app(w.app(w.annex<tensor::prod_fill>(), {r, T}), s_out), tile->proj(4, 1));
+        return w.app(fill, {am, dst})->proj(2, 1);
+    }
+    auto [m, out] = w.call<btensor::pad>(s_in, Defs{mode, lo, hi}, s_out, Defs{am, dst, input, value})->projs<2>();
     return out;
 }
 

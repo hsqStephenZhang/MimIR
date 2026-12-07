@@ -2148,6 +2148,12 @@ anx lam gather_tile {T: *, r: Nat} (s_src s_idx: «r; Nat») (dim: Idx r)
         (λ (d: Idx r, acc: Bool): Bool = core.select (core.icmp.e (d, dim), acc, core.select (s_idx#d <= s_src#d, acc, ff))) (‹d: r; d›, tt);
     (within, gather_fill @(T, r) (s_src, s_idx, dim) (input, index), ff, 0);
 
+/// A producer computed over the whole box `s`, as a `Stage` outside every loop computes it.
+anx lam prod_fill {r: Nat, T: *} (s: «r; Nat») (p: Prod (r, T)) (m: mem.M 0, dst: buffer.Buf (r, s, T)): [mem.M 0, buffer.Buf (r, s, T)] =
+    match p with
+        | Plain _   => (m, dst)
+        | Fill make => make (‹r; 0›, s, s, ‹r; ff›) (m, dst);
+
 /// `tensor.pad` as a producer, if it pads with a constant.
 anx lam pad_tile {T: *, r: Nat} (s_in: «r; Nat») (mode: Nat, lo _: «r; Nat») (input: buffer.Buf (r, s_in, T), value: T): Tile (r, T) =
     (mode == 0, pad_fill @(T, r) (s_in, lo) (input, value), ff, 0);
