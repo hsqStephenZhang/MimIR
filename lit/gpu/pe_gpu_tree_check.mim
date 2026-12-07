@@ -28,13 +28,13 @@ let tc = gpu.tc_run @(2, F16, 2, 3) ((512, 512, 512), 0, 2, 0) (gpu.mma_m16n8k16
 
 // CHECK-NOT: SchedTree
 lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 1, 512, tt)) (m1, m3, g, i);
+    simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 32, 64, 1, 512, tt)) (m1, m3, g, i);
 lam probe_tc_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     tc (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, tt)) (m1, m3, g, i);
 
 // CHECK: SchedTree: a GPU tree takes more shared memory than a work-group has
 lam probe_simt_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (gpu.simt_gemm_tree 3 (256, 256, 128, 16, 16, 1, 512, ff)) (m1, m3, g, i);
+    simt (gpu.simt_gemm_tree 3 (256, 256, 128, 16, 16, 0, 0, 1, 512, ff)) (m1, m3, g, i);
 
 // CHECK: SchedTree: a Tensor Core tree takes more shared memory than a work-group has
 lam probe_tc_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
@@ -71,3 +71,18 @@ lam probe_tc_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gp
 // CHECK: SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
 lam probe_tc_peel (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     tc (tc_tree (tensor.sched_peel @(2, 3) (2, 16, tensor.sched_leaf @(2, 3) 3))) (m1, m3, g, i);
+
+// A Warps Split binds tiles of an output loop to warps: 4 × 8 work-items of 8 × 8 cells each hold a 32 × 64 tile.
+// CHECK: SchedTree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items
+lam probe_simt_warp_items (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 64, 64, 1, 512, tt)) (m1, m3, g, i);
+
+// CHECK: SchedTree: a Warps Split binds tiles of an output loop
+lam probe_simt_warp_red (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (tensor.sched_split @(2, 3) (0, 1, tensor.SplitMode#Grid, tensor.sched_split @(2, 3) (1, 1, tensor.SplitMode#Grid,
+        tensor.sched_split @(2, 3) (2, 16, tensor.SplitMode#Warps, tensor.sched_leaf @(2, 3) 3)))) (m1, m3, g, i);
+
+// CHECK: SchedTree: a Tensor Core tree binds no Strided, Chunked or Warps Split
+lam probe_tc_warps (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (tensor.sched_split @(2, 3) (0, 128, tensor.SplitMode#Grid, tensor.sched_split @(2, 3) (1, 128, tensor.SplitMode#Grid,
+        tensor.sched_split @(2, 3) (0, 64, tensor.SplitMode#Warps, tensor.sched_leaf @(2, 3) 3)))) (m1, m3, g, i);

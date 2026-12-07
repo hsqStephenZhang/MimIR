@@ -4,5 +4,5 @@
 // RUN: %if system-linux && cuda %{ %t %}
 
 // A direct convolution is a tree over `(n, oh, co, ow | ci, kh, kw)` that stages the window of its input, and writes its permuted output.
-// CHECK-DAG: tile the contraction over (2, 13, 11, 17, 5, 3, 3) on GPU with gpu.simt_run (BM={{[0-9]+}}, BN={{[0-9]+}}, BC={{[0-9]+}}, TM={{[0-9]+}}, TN={{[0-9]+}}, window=9)
+// CHECK-DAG: tile the contraction over (2, 13, 11, 17, 5, 3, 3) on GPU with gpu.simt_run (BM={{[0-9]+}}, BN={{[0-9]+}}, BC={{[0-9]+}}, TM={{[0-9]+}}, TN={{[0-9]+}}, {{.*}}window=9)
 // CHECK-DAG: tile the contraction over (1, 8, 8, 8, 3, 7, 7) on GPU with gpu.simt_run

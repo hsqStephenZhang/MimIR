@@ -1,0 +1,35 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=32 -X gpu:bn=32 -X gpu:tm=4 -X gpu:tn=4 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_warp_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=DEF
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_warp_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=32 -X gpu:bn=32 -X gpu:tm=4 -X gpu:tn=4 -X gpu:warp-tile=0 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=OFF
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_warp_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
+
+// 8 × 8 work-items of 4 × 4 cells take a 32 × 32 tile in warp tiles of 4 × 8 work-items.
+// CHECK-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run (BM=32, BN=32, BK=16, TM=4, TN=4, WM=16, WN=32, split=1)
+// CHECK-DAG: tile the contraction over (507, 520, 48) on GPU with gpu.simt_run (BM=32, BN=32, BK=16, TM=4, TN=4, WM=16, WN=32, split=1)
+// CHECK-DAG: tile the contraction over (200, 136, 40) on GPU with gpu.simt_run (BM=32, BN=32, BK=16, TM=4, TN=4, WM=16, WN=32, split=1)
+// DEF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run (BM=32, BN=64, BK=16, TM=4, TN=4, WM=16, WN=32, split=1)
+// OFF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, split=1)
+// OFF-DAG: tile the contraction over (507, 520, 48) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, split=1)
+// EXEC: all warp-tile shapes passed
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun gemm_512 (a: tensor.Tensor 2 (512, 64) F32, b: tensor.Tensor 2 (64, 512) F32): tensor.Tensor 2 (512, 512) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_507 (a: tensor.Tensor 2 (507, 48) F32, b: tensor.Tensor 2 (48, 520) F32): tensor.Tensor 2 (507, 520) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_200 (a: tensor.Tensor 2 (200, 40) F32, b: tensor.Tensor 2 (40, 136) F32): tensor.Tensor 2 (200, 136) F32 =
+    return (tensor.product_2d R (a, b));

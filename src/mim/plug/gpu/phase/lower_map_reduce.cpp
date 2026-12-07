@@ -1752,6 +1752,18 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     return plan;
 }
 
+/// The level `gpu.simt_block_tree` puts above the work-items: a `WM × WN` warp tile (0 for none).
+struct SimtLevels {
+    nat_t WM, WN;
+};
+
+SimtLevels simt_levels(World& w, const SimtPlan& p) {
+    auto& d  = w.driver();
+    nat_t ty = p.BM / p.TM, tx = p.BN / p.TN;
+    bool warp = d.arg_nat("gpu", "warp-tile").value_or(1) && ty % 4 == 0 && tx % 8 == 0;
+    return {warp ? 4 * p.TM : 0, warp ? 8 * p.TN : 0};
+}
+
 /// Builds a shared-memory + register-tiled SIMT contraction kernel via `gpu.simt_tiled_kernel`.
 Lam* build_simt_kernel(World& w,
                        const SimtPlan& plan,
@@ -4278,16 +4290,18 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                && (pe_tree == 2 || (tree && (!plan->permuted() || plan->M >= 16))
                    || (!pe_tree && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
         {
-            auto p = *plan;
-            log().i(
-                "tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, split={})",
-                Sr, p.BM, p.BN, p.BK, p.TM, p.TN, p.Split);
+            auto p  = *plan;
+            auto lv = simt_levels(w, p);
+            log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, "
+                    "WM={}, WN={}, split={})",
+                    Sr, p.BM, p.BN, p.BK, p.TM, p.TN, lv.WM, lv.WN, p.Split);
             p.atomic   = p.Split > 1 && order == 2;
             auto dst   = split_dst(p.Split, p.atomic);
             auto np    = p.atomic ? 1 : p.Split;
             auto t     = w.app(w.app(w.annex<gpu::simt_gemm_tree>(), w.lit_nat(rn + (np > 1))),
                                {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(p.BK), w.lit_nat(p.TM), w.lit_nat(p.TN),
-                                w.lit_nat(p.Split / np), w.lit_nat(p.K / np), w.lit_bool(p.Dbuf != 0 && p.vec4)});
+                                w.lit_nat(lv.WM), w.lit_nat(lv.WN), w.lit_nat(p.Split / np), w.lit_nat(p.K / np),
+                                w.lit_bool(p.Dbuf != 0 && p.vec4)});
             grid       = p.grid();
             auto runs4 = Vector<bool>(
                 nis_n, [&](size_t i) { return p.vec4 && nis_n == 2 && rr == 1 && steps_flat(w, mr, i, rn - 1, p.K); });
@@ -4306,11 +4320,13 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         nat_t bc = w.driver().arg_nat("gpu", "bc").value_or(2);
         while (bc > 1 && p.K % bc != 0)
             --bc;
-        log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BC={}, TM={}, TN={}, window={})",
-                Sr, p.BM, p.BN, bc, p.TM, p.TN, taps);
+        auto lv = simt_levels(w, p);
+        log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BC={}, TM={}, TN={}, WM={}, "
+                "WN={}, window={})",
+                Sr, p.BM, p.BN, bc, p.TM, p.TN, lv.WM, lv.WN, taps);
         auto t = w.app(w.app(w.annex<gpu::simt_conv_tree>(), {w.lit_nat(rn), mr.Ro}),
                        {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(bc), w.lit_nat(p.TM), w.lit_nat(p.TN),
-                        w.lit_bool(p.Dbuf != 0 && p.vec4)});
+                        w.lit_nat(lv.WM), w.lit_nat(lv.WN), w.lit_bool(p.Dbuf != 0 && p.vec4)});
         grid   = p.grid();
         kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
                                    nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1, p.out_loops);
