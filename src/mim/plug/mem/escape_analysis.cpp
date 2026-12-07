@@ -108,7 +108,8 @@ void EscapeAnalysis::leave() {
     todo.push(tail);
     while (!todo.empty()) {
         auto def = todo.pop();
-        if (def->isa_mut()) continue;
+        // A memory holds no handle, and behind it lies the history of the loads before this chain.
+        if (def->isa_mut() || (def->type() && Axm::isa<mem::M>(def->type()))) continue;
         if (auto load = Axm::isa<mem::load>(def); load && !own.contains(load)) {
             auto carried = DefVec();
             join(carried, load->arg(2, 1));
