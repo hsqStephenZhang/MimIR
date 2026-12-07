@@ -2,8 +2,8 @@
 // RUN: %mim -X refly:strict=1 %s -o %t.mim > %t.log 2>&1; test $? -ne 0
 // RUN: %FileCheck %s --check-prefix=STRICT --input-file=%t.log
 
-// GPU SchedTrees that the interpreters cannot run are rejected while PE unfolds them.
-// STRICT: error: SchedTree: a GPU tree takes more shared memory than a work-group has
+// GPU trees that the interpreters cannot run are rejected while PE unfolds them.
+// STRICT: error: Tree: a GPU tree takes more shared memory than a work-group has
 plugin gpu;
 plugin core;
 plugin math;
@@ -11,7 +11,8 @@ plugin tensor;
 
 let F16 = math.F16;
 let F32 = math.F32;
-let T   = tensor.SchedTree (2, 3);
+let T   = gpu.Tree (2, 3);
+let sp  = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = T#Split (d, ts, mode, b);
 fun mac (m: gpu.GlobalM, acc: F32, (x y: F32))@tt: [gpu.GlobalM, F32] =
     return (m, math.arith.add 0 (acc, math.arith.mul 0 (x, y)));
 lam rd (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, F32] = (m, 0:F32);
@@ -23,66 +24,63 @@ let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1, ff) 
 
 lam ptr16 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, gpu.GlobalPtr F16] = (m, ⊥:(gpu.GlobalPtr F16));
 lam wr2 (m: gpu.GlobalM, _: «2; Nat», _: «2; F32»): gpu.GlobalM = m;
-let tc = gpu.tc_run @(2, F16, 2, 3) ((512, 512, 512), 0, 2, 0) (gpu.mma_m16n8k16_f16, gpu.wgmma_f16)
+let tc = gpu.tc_run @(2, F16, 2, 3) ((512, 512, 512), 2, 0) (gpu.mma_m16n8k16_f16, gpu.wgmma_f16)
     ((ptr16, ptr16), ⊥:«2; gpu.GlobalPtr «16; I64»», ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr2);
 
-// CHECK-NOT: SchedTree
+// CHECK-NOT: Tree:
 lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 32, 64, 1, 1, 512, tt)) (m1, m3, g, i);
 lam probe_tc_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, tt)) (m1, m3, g, i);
+    tc (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, ff, tt)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a GPU tree takes more shared memory than a work-group has
+// CHECK: Tree: a GPU tree takes more shared memory than a work-group has
 lam probe_simt_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (gpu.simt_gemm_tree 3 (256, 256, 128, 16, 16, 0, 0, 1, 1, 512, ff)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a Tensor Core tree takes more shared memory than a work-group has
+// CHECK: Tree: a Tensor Core tree takes more shared memory than a work-group has
 lam probe_tc_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (gpu.tc_gemm_tree 3 (256, 256, 256, 2, 4, ff)) (m1, m3, g, i);
+    tc (gpu.tc_gemm_tree 3 (256, 256, 256, 2, 4, ff, ff)) (m1, m3, g, i);
 
-// The interpreters reject what they do not run: a Pack, a Leaf that names a loop to vectorize, and a Split of a run-time extent.
-// CHECK: SchedTree: a GPU tree reads through Stages, so it has no Pack
-lam probe_simt_pack (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (tensor.sched_pack @(2, 3) (1, 8, 1₂, (ff, tt, tt), gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
+// The interpreters reject what they do not run: an asynchronous copy, a Leaf of another engine, and a Split of a run-time extent.
+// CHECK: Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync
+lam probe_simt_async (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (T#PackAsync (1₂, gpu.Copy#Cp4, gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a GPU Leaf vectorizes no loop, so it names Rn
+// CHECK: Tree: a Leaf of gpu.simt_run computes by the Scalar engine
 lam probe_simt_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (tensor.sched_split @(2, 3) (0, 1, tensor.SplitMode#Grid, tensor.sched_leaf @(2, 3) 0)) (m1, m3, g, i);
+    simt (sp (0, 1, tensor.SplitMode#Grid, T#Leaf gpu.Engine#Mma)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
+// CHECK: Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
 lam probe_simt_loop (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (tensor.sched_seq @(2, 3) (2, 64, gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
+    simt (sp (2, 64, tensor.SplitMode#Loop, gpu.simt_reduce_tree @2 3 32)) (m1, m3, g, i);
 
 let tc_tree = λ (inner: T): T =
-    let sp = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = tensor.sched_split @(2, 3) (d, ts, mode, b);
-    let t  = sp (2, 32, tensor.SplitMode#Fixed, tensor.sched_stage @(2, 3) (0₂, tensor.sched_stage @(2, 3) (1₂, inner)));
-    let t  = sp (0, 64, tensor.SplitMode#Threads, sp (1, 32, tensor.SplitMode#Threads, t));
-    let t  = tensor.sched_alloc @(2, 3) (0₂, tensor.sched_alloc @(2, 3) (1₂, t));
+    let t = sp (2, 32, tensor.SplitMode#Fixed, T#Stage (0₂, T#Stage (1₂, inner)));
+    let t = sp (0, 64, tensor.SplitMode#Threads, sp (1, 32, tensor.SplitMode#Threads, t));
+    let t = T#Alloc (0₂, gpu.Space#Shared, T#Alloc (1₂, gpu.Space#Shared, t));
     sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, t));
 
-// CHECK: SchedTree: a GPU tree reads through Stages, so it has no Pack
-lam probe_tc_pack (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (tensor.sched_pack @(2, 3) (1, 8, 1₂, (ff, tt, tt), tensor.sched_leaf @(2, 3) 3))) (m1, m3, g, i);
+// CHECK: Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync
+lam probe_tc_async (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    tc (tc_tree (T#PackAsync (1₂, gpu.Copy#Cp4, T#Leaf gpu.Engine#Mma))) (m1, m3, g, i);
 
-// CHECK: SchedTree: a GPU Leaf vectorizes no loop, so it names Rn
+// CHECK: Tree: the Leaves of gpu.tc_run compute by Mma or by Wgmma
 lam probe_tc_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (tensor.sched_leaf @(2, 3) 1)) (m1, m3, g, i);
+    tc (tc_tree (T#Leaf gpu.Engine#Scalar)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
+// CHECK: Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
 lam probe_tc_peel (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (tensor.sched_peel @(2, 3) (2, 16, tensor.sched_leaf @(2, 3) 3))) (m1, m3, g, i);
+    tc (tc_tree (sp (2, 16, tensor.SplitMode#Peel, T#Leaf gpu.Engine#Mma))) (m1, m3, g, i);
 
 // A Warps Split binds tiles of an output loop to warps: 4 × 8 work-items of 8 × 8 cells each hold a 32 × 64 tile.
-// CHECK: SchedTree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items
+// CHECK: Tree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items
 lam probe_simt_warp_items (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 64, 64, 1, 1, 512, tt)) (m1, m3, g, i);
 
-// CHECK: SchedTree: a Warps Split binds tiles of an output loop
+// CHECK: Tree: a Warps Split binds tiles of an output loop
 lam probe_simt_warp_red (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    simt (tensor.sched_split @(2, 3) (0, 1, tensor.SplitMode#Grid, tensor.sched_split @(2, 3) (1, 1, tensor.SplitMode#Grid,
-        tensor.sched_split @(2, 3) (2, 16, tensor.SplitMode#Warps, tensor.sched_leaf @(2, 3) 3)))) (m1, m3, g, i);
+    simt (sp (0, 1, tensor.SplitMode#Grid, sp (1, 1, tensor.SplitMode#Grid, sp (2, 16, tensor.SplitMode#Warps, T#Leaf gpu.Engine#Scalar)))) (m1, m3, g, i);
 
-// CHECK: SchedTree: a Tensor Core tree binds no Strided, Chunked or Warps Split
+// CHECK: Tree: a Tensor Core tree binds no Strided, Chunked or Warps Split
 lam probe_tc_warps (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tensor.sched_split @(2, 3) (0, 128, tensor.SplitMode#Grid, tensor.sched_split @(2, 3) (1, 128, tensor.SplitMode#Grid,
-        tensor.sched_split @(2, 3) (0, 64, tensor.SplitMode#Warps, tensor.sched_leaf @(2, 3) 3)))) (m1, m3, g, i);
+    tc (sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, sp (0, 64, tensor.SplitMode#Warps, T#Leaf gpu.Engine#Mma)))) (m1, m3, g, i);

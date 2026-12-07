@@ -887,6 +887,15 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                   w.driver().arg_nat("gpu", "aam").value_or(0) != 0};
 }
 
+/// Runs @p tree through `gpu.tree_run`, which picks the interpreter by the tree's nodes; @p run is the interpreter of
+/// class @p cls (0 `gpu.simt_run`, 1 `gpu.tc_run`, 2 `gpu.aam_run`) applied to the kernel's operator.
+const Def* run_tree(World& w, const Def* n, const Def* rn, const Def* run, size_t cls, const Def* tree) {
+    auto none = w.app(w.annex<gpu::tree_none>(), {n, rn});
+    auto runs = DefVec{none, none, none};
+    runs[cls] = run;
+    return w.app(w.app(w.app(w.annex<gpu::tree_run>(), {n, rn}), runs), tree);
+}
+
 /// The slots of a `gpu.aam_run` over @p n input slots and @p rn loops that produces none.
 const Def* aam_inputs(World& w, nat_t n, nat_t rn, const Def* mapped) {
     return w.app(w.app(w.annex<gpu::aam_inputs>(), {w.lit_nat(n), w.lit_nat(rn)}), mapped);
@@ -1167,7 +1176,7 @@ Lam* build_tc_kernel(World& w,
                                  ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
                         w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at});
         tc = w.app(tc, aam_sum(w, 4, slots));
-        tc = w.app(tc, tree);
+        tc = run_tree(w, two, four, tc, 2, tree);
     } else {
         tc = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
         tc = w.app(tc, Ta);
@@ -1513,7 +1522,7 @@ Lam* build_wgmma_kernel(World& w,
         wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
                         pro, write_at});
         wg = w.app(wg, aam_sum(w, 3, slots));
-        wg = w.app(wg, tree);
+        wg = run_tree(w, two, three, wg, 2, tree);
     } else {
         wg = w.app(w.annex<gpu::tc_wgmma_kernel>(), Ta);
         wg = w.app(wg, {m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.Stages)});
@@ -2994,7 +3003,7 @@ Lam* build_attn_kernel(World& w,
                                        ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
                               w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at});
         tc       = w.app(tc, {slots, score_at, red});
-        tc       = w.app(tc, tree);
+        tc       = run_tree(w, four, five, tc, 2, tree);
     } else {
         tc = w.annex<gpu::tc_attn_kernel>();
         tc = w.app(tc, {w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Lk), w.lit_nat(am.D), w.lit_nat(am.Dv),
@@ -3978,7 +3987,7 @@ Lam* build_tree_kernel(World& w,
     run = w.app(run, {global_comb, init, merge});
     run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
                       w.lit_bool(accum_ok), w.lit_bool(w4ok), w.lit_nat(reduce_order(w, global_comb, To, init))});
-    run = w.app(run, tree);
+    run = run_tree(w, w.lit_nat(nis), n, run, 0, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
     return kernel;
@@ -4152,7 +4161,7 @@ Lam* build_tc_tree_kernel(World& w,
     }
 
     auto tree        = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n), {w.lit_nat(t.BM), w.lit_nat(t.BN), w.lit_nat(t.BK),
-                                                                      w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_tt()});
+                                                                      w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_bool(t.kind == 1), w.lit_tt()});
     auto group_nat   = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat    = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
     const Def* mma   = t.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
@@ -4160,10 +4169,10 @@ Lam* build_tc_tree_kernel(World& w,
 
     const Def* run                = w.annex<gpu::tc_run>();
     run                           = w.app(run, {w.lit_nat(nis), Ta, Ro, n});
-    run                           = w.app(run, {Sr, w.lit_nat(t.kind), w.lit_nat(t.Stages), w.lit_nat(t.swizzle)});
+    run                           = w.app(run, {Sr, w.lit_nat(t.Stages), w.lit_nat(t.swizzle)});
     run                           = w.app(run, {mma, wgmma});
     run                           = w.app(run, {w.tuple(ptrs), w.tuple(maps), w.tuple(deps), w.tuple(inner), write2});
-    run                           = w.app(run, tree);
+    run                           = run_tree(w, w.lit_nat(nis), n, run, 1, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
     return kernel;
