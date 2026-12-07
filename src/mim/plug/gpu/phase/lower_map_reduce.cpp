@@ -1196,8 +1196,8 @@ struct WgmmaPlan {
     nat_t group;      ///< The tile rows the tiles are numbered down.
     bool tree;        ///< Run as an `Aam` tree where it has the nodes for the kernel.
     bool ws_tree;     ///< Run a warp-specialized plan as an `Aam` tree too.
+    bool capped;      ///< `-X gpu:maxnreg` set `regs`, which a tree derives itself.
     nat_t order = 0;  ///< What the combiner permits, as `reduce_order` says.
-    bool explicit_regs = false; ///< `-X gpu:maxnreg` set the cap, which a tree derives itself.
 
     Grid grid() const {
         nat_t gm = (M + BM - 1) / BM;
@@ -1208,7 +1208,7 @@ struct WgmmaPlan {
     /// The elements of `k` in a tile's row of 128 bytes.
     nat_t BK() const { return is_tf32 ? 32 : 64; }
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
-    bool aam() const { return tree && (ws ? ws_tree && !explicit_regs : !regs) && !ctas; }
+    bool aam() const { return tree && (ws ? ws_tree && !capped : !regs) && !ctas; }
 };
 
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
@@ -1343,9 +1343,8 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (auto g = w.driver().arg_nat("gpu", "swizzle")) group = *g;
     bool aam    = w.driver().arg_nat("gpu", "aam").value_or(0) != 0;
     bool aam_ws = w.driver().arg_nat("gpu", "aam-ws").value_or(0) != 0;
-    auto plan   = WgmmaPlan{M, N, K, bm, bn, st, is_bf16, is_tf32, b_nt, *pro_a, ws, regs, up, down, ctas, group, aam, aam_ws};
-    plan.explicit_regs = cap.has_value();
-    return plan;
+    return WgmmaPlan{M,  N,    K,  bm,   bn,   st,    is_bf16, is_tf32, b_nt,           *pro_a,
+                     ws, regs, up, down, ctas, group, aam,     aam_ws,  cap.has_value()};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -1482,11 +1481,9 @@ Lam* build_wgmma_kernel(World& w,
         auto Sr    = w.tuple({m_lit, n_lit, k_lit});
         auto outer = w.tuple({w.lit_nat_0(), w.lit_nat(plan.b_k_major ? 1 : 2)});
         auto inner = w.tuple({two, w.lit_nat(plan.b_k_major ? 2 : 1)});
-        auto tree  = w.app(w.annex<gpu::aam_wgmma_tree>(),
-                           {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
-        if (plan.ws)
-            tree = w.app(w.annex<gpu::aam_wgmma_ws_tree>(),
-                         {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
+        auto build = plan.ws ? w.annex<gpu::aam_wgmma_ws_tree>() : w.annex<gpu::aam_wgmma_tree>();
+        auto tree
+            = w.app(build, {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
         auto slots = aam_inputs(w, 2, 3, w.tuple({map_a, map_b}));
         auto cert
             = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
