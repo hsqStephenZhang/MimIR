@@ -1764,7 +1764,8 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         let K    = simt_prod @Rn (ex, red);
         let Rs   = ‹i: N; simt_prod @Rn (ex, ‹e: Rn; core.select ((deps#i)#e, out_d#e, ff)›)›;
         let Frags = «i: N; «Rs#i; Ts#i»»;
-        let run = λ (_: []): Out = simt_k_loop @Regs K (m1, m3, acc) (λ (kk: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out =
+        let FS = [GlobalM, SharedM, Frags];
+        let load = λ (kk: Nat, m1: GlobalM, m3: SharedM): FS =
             let rc = λ (e: Idx Rn): Nat = coord (ax#e, simt_digit @Rn (ex, red, row) (kk, e));
             // One fragment per slot: the values at the output coordinates it reads.
             let loads = ‹i: N; λ (s: [GlobalM, SharedM, Frags]): [GlobalM, SharedM, Frags] =
@@ -1812,9 +1813,9 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     (m1, m3, a);
                 let (m1, m3, a) = ((scalar, runs)#(vec_ok)) ();
                 (m1, m3, fr#i ← a)›;
-            let FS = [GlobalM, SharedM, Frags];
-            let (m1, m3, fr) = vec.fold.l @(FS, FS → FS) @N (λ (s: FS, f: FS → FS): FS = f s) ((m1, m3, ‹i: N; ‹Rs#i; ⊥:(Ts#i)››), loads);
-            let (m1, acc) = simt_unroll @[GlobalM, Regs] R (m1, acc) (λ (r: Idx R, (m1: GlobalM, acc: Regs)): [GlobalM, Regs] =
+            vec.fold.l @(FS, FS → FS) @N (λ (s: FS, f: FS → FS): FS = f s) ((m1, m3, ‹i: N; ‹Rs#i; ⊥:(Ts#i)››), loads);
+        let fma = λ (m1: GlobalM, acc: Regs, fr: Frags): [GlobalM, Regs] =
+            simt_unroll @[GlobalM, Regs] R (m1, acc) (λ (r: Idx R, (m1: GlobalM, acc: Regs)): [GlobalM, Regs] =
                 let ins = ‹i: N; let sel = ‹e: Rn; core.select ((deps#i)#e, out_d#e, ff)›;
                     let q = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
                         core.select (sel#e, core.nat.add (core.nat.mul (acc, ex#e), simt_digit @Rn (ex, out_d, row) (core.idx2nat r, e)), acc))
@@ -1822,8 +1823,24 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     (fr#i)#(core.idx 0 (Rs#i) q)›;
                 let (m1, nv) = cps.cps2ds comb (m1, acc#r, ins);
                 (m1, acc#r ← nv));
+        let plain = λ (_: []): Out = simt_k_loop @Regs K (m1, m3, acc) (λ (kk: Nat, m1: GlobalM, m3: SharedM, acc: Regs): Out =
+            let (m1, m3, fr) = load (kk, m1, m3);
+            let (m1, acc)    = fma (m1, acc, fr);
             (m1, m3, acc));
-        ((run, λ (_: []): Out = (m1, m3, acc))#(skip)) ();
+        // The fragments of step kk + 1 load while step kk computes; the last step reloads its own, since a step peeled after the loop would split its products from the adds.
+        let piped = λ (_: []): Out =
+            let (m1, m3, fr) = load (0, m1, m3);
+            let (m1, m3, (acc, _)) = simt_k_loop @[Regs, Frags] K (m1, m3, (acc, fr))
+                (λ (kk: Nat, m1: GlobalM, m3: SharedM, (acc: Regs, fr: Frags)): [GlobalM, SharedM, [Regs, Frags]] =
+                    let nk           = core.nat.add (kk, 1);
+                    let (m1, m3, nf) = load (core.select (core.ncmp.l (nk, K), nk, kk), m1, m3);
+                    let (m1, acc)    = fma (m1, acc, fr);
+                    (m1, m3, (acc, nf)));
+            (m1, m3, acc);
+        // Measured on H200: two sets of fragments pay off for shared fragments of a work-group of at least four warps whose registers let two of them share an SM.
+        let staged = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, acc, ff)) (‹i: N; (vs#i)#staged›, tt);
+        let pipe   = core.select (staged, core.select (R <= 32, core.select (128 <= NT, 1 < K, ff), ff), ff);
+        (((plain, piped)#(pipe), λ (_: []): Out = (m1, m3, acc))#(skip)) ();
 
     let set = λ (ax: Axes, d: Idx Rn, a: SimtAxis): Axes = ax#d ← a;
     // The innermost binding holds the work-item's registers.
