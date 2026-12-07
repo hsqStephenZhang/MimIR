@@ -4029,15 +4029,14 @@ Lam* build_part_sum_kernel(World& w,
                              "mapReducePartSumKernel", true);
 }
 
-/// The tiling of a Tensor Core tree: `kind` 0 is `mma.sync` from `cp.async` copies, 1 `wgmma` from TMA copies.
+/// The tiling of an `mma.sync` tree fed by `cp.async` copies.
 struct TcTree {
-    nat_t kind, BM, BN, BK, WY, WX, Stages, N, swizzle;
+    nat_t BM, BN, BK, WY, WX, Stages, N, swizzle;
     bool is_bf16;
 };
 
 /// Builds a Tensor Core kernel that runs the tree of @p t through `gpu.tc_run` over the kernel arguments @p in_tys:
-/// each input is pointed at by loop coordinates, or copied through the TMA map it gets, and two output cells are
-/// written at a time through the epilogue.
+/// each input is pointed at by loop coordinates, and two output cells are written at a time through the epilogue.
 Lam* build_tc_tree_kernel(World& w,
                           const TcTree& t,
                           Defs in_tys,
@@ -4075,7 +4074,7 @@ Lam* build_tc_tree_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set(t.kind ? "mapReduceWgmmaTreeKernel" : "mapReduceTcTreeKernel");
+              ->set("mapReduceTcTreeKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
     auto arg = [&](size_t i) { return k_args->proj(nis + nps + 1, i); };
 
@@ -4084,25 +4083,19 @@ Lam* build_tc_tree_kernel(World& w,
     auto coords_ty = w.arr(n, nat_ty);
     auto gptr_ty   = w.app(w.annex<gpu::GlobalPtr>(), Ta);
 
-    auto ptr_ty = w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}));
     auto map_ty = w.app(w.annex<gpu::GlobalPtr>(), w.arr(16, i64_ty));
     DefVec ptrs(nis), maps(nis), deps(nis), inner(nis);
     auto domain = w.arr(n, w.annex<affine::Index>());
     auto probe  = w.mut_lam(domain, domain);
     auto vars   = probe->var()->projs(rn);
     for (size_t i = 0; i != nis; ++i) {
-        if (t.kind == 0) {
-            auto lam     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrAt");
-            auto [m, x]  = lam->vars<2>();
-            auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x->proj(rn, d)); }));
-            auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], iters, m)->projs<2>();
-            lam->set(true, w.tuple({mm, mem::op_lea_tuple(arg(i), *Shape(c).fold(ins.ss[i]))}));
-            ptrs[i] = lam;
-            maps[i] = w.bot(map_ty);
-        } else {
-            ptrs[i] = w.bot(ptr_ty);
-            maps[i] = arg(i);
-        }
+        auto lam     = w.mut_lam(Defs{global_ty, coords_ty}, w.sigma({global_ty, gptr_ty}))->set("ptrAt");
+        auto [m, x]  = lam->vars<2>();
+        auto iters   = w.tuple(DefVec(rn, [&](size_t d) { return to_idx(Sr->proj(rn, d), x->proj(rn, d)); }));
+        auto [mm, c] = btensor::op_affine_map(ins.maps[i], ins.rs[i], n, Sr, ins.ss[i], iters, m)->projs<2>();
+        lam->set(true, w.tuple({mm, mem::op_lea_tuple(arg(i), *Shape(c).fold(ins.ss[i]))}));
+        ptrs[i] = lam;
+        maps[i] = w.bot(map_ty);
 
         auto base = w.app(ins.maps[i], probe->var());
         deps[i]   = w.tuple(DefVec(rn, [&](size_t d) {
@@ -4160,8 +4153,9 @@ Lam* build_tc_tree_kernel(World& w,
         write2->set(true, w.app(w.extract(w.tuple({skip, more}), ok), cm));
     }
 
-    auto tree        = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n), {w.lit_nat(t.BM), w.lit_nat(t.BN), w.lit_nat(t.BK),
-                                                                      w.lit_nat(t.WY), w.lit_nat(t.WX), w.lit_nat(t.Stages), w.lit_bool(t.kind == 1)});
+    auto tree        = w.app(w.app(w.annex<gpu::tc_gemm_tree>(), n),
+                             {w.lit_nat(t.BM), w.lit_nat(t.BN), w.lit_nat(t.BK), w.lit_nat(t.WY), w.lit_nat(t.WX),
+                              w.lit_nat(t.Stages), w.lit_bool(false)});
     auto group_nat   = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat    = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
     const Def* mma   = t.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>() : w.annex<gpu::mma_m16n8k16_f16>();
@@ -4244,17 +4238,13 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         return out_dptr;
     };
     if (auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb)) {
-        // A tree runs one tile per work-group with every warpgroup computing.
-        bool wg_tree   = tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32;
+        if (tree && !wg_plan->pro_a && !wg_plan->ws && !wg_plan->ctas && !wg_plan->is_tf32) wg_plan->tree = true;
         wg_plan->order = order;
         log().i(
             "tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, Stages={}, b_k_major={}{}{}{})",
-            wg_plan->dtype(), Sr,
-            wg_tree          ? "tc_run"
-            : wg_plan->aam() ? "aam_run"
-                             : "tc_wgmma_kernel",
-            wg_plan->BM, wg_plan->BN, wg_plan->BK(), wg_plan->Stages, wg_plan->b_k_major ? 1 : 0,
-            wg_plan->pro_a ? ", prologue on A" : "", wg_plan->ws ? ", warp-specialized" : "",
+            wg_plan->dtype(), Sr, wg_plan->aam() ? "aam_run" : "tc_wgmma_kernel", wg_plan->BM, wg_plan->BN,
+            wg_plan->BK(), wg_plan->Stages, wg_plan->b_k_major ? 1 : 0, wg_plan->pro_a ? ", prologue on A" : "",
+            wg_plan->ws ? ", warp-specialized" : "",
             wg_plan->ctas ? std::format(", persistent over {} CTAs", wg_plan->ctas) : std::string());
         auto Ta          = mr.Tis->proj(2, 0);
         auto a_point     = Axm::expect<mem::Ptr>(in_dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
@@ -4274,16 +4264,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         kernel_in_args   = {map_a, map_b};
         free_dptrs.push_back(map_a);
         free_dptrs.push_back(map_b);
-        grid = wg_plan->grid();
-        if (wg_tree) {
-            auto tt = TcTree{1,          wg_plan->BM,    wg_plan->BN,     64, wg_plan->BM / 64, 1, wg_plan->Stages,
-                             wg_plan->N, wg_plan->group, wg_plan->is_bf16};
-            kernel  = build_tc_tree_kernel(w, tt, Defs{map_a->type(), map_b->type()}, mr.Ro, Sr, mr.So, in_map, mr.Tis,
-                                           mr.To, post_map, global_post, out_dptr, grid);
-        } else {
-            kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
-                                        global_post, out_dptr, grid);
-        }
+        grid   = wg_plan->grid();
+        kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
+                                    global_post, out_dptr, grid);
     } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split)) {
         // `gpu.tc_run` multiplies 16-bit elements only, and over the whole reduction.
         tree = tree && !tc_plan->is_tf32;
@@ -4304,8 +4287,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         tc_plan->order  = order;
         auto dst        = split_dst(tc_plan->Split, tc_plan->atomic);
         grid            = tc_plan->grid();
-        auto tt         = TcTree{0,           tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,
-                                 tc_plan->WX, tc_plan->Stages, tc_plan->N,  8,           tc_plan->is_bf16};
+        auto tt         = TcTree{tc_plan->BM,     tc_plan->BN, tc_plan->BK, tc_plan->WY,     tc_plan->WX,
+                                 tc_plan->Stages, tc_plan->N,  8,           tc_plan->is_bf16};
         DefVec in_tys(in_dptrs.size(), [&](size_t i) { return in_dptrs[i]->type(); });
         kernel = tree ? build_tc_tree_kernel(w, tt, in_tys, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map,
                                              global_post, dst, grid)
