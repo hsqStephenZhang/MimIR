@@ -1144,11 +1144,12 @@ Lam* build_tc_kernel(World& w,
                     {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
                      w.lit_nat(plan.Stages), w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
         auto slots = aam_inputs(w, 2, 4, w.tuple({w.lit_ff(), w.lit_ff()}));
-        auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
-                                       {Sr4, outer, inner, core::op(core::trait::size, Ta), merge, order}),
-                                 slots),
-                           tree);
-        auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
+        auto cert
+            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
+                                {Sr4, outer, inner, core::op(core::trait::size, Ta), merge, order, w.lit_nat_0()}),
+                          slots),
+                    tree);
+        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr4, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr4, *broken)
@@ -1159,7 +1160,7 @@ Lam* build_tc_kernel(World& w,
         auto id             = w.mut_lam(Ta, Ta)->set("prologueId");
         id->set(true, id->var());
         tc = w.app(w.annex<gpu::aam_run>(), {two, Ta, three, four});
-        tc = w.app(tc, {Sr4, w.lit_nat(8), merge, order});
+        tc = w.app(tc, {Sr4, w.lit_nat(8), w.lit_nat_0(), merge, order});
         tc = w.app(tc, {wgmma_op, mma_op});
         tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                         w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
@@ -1208,7 +1209,7 @@ struct WgmmaPlan {
     /// The elements of `k` in a tile's row of 128 bytes.
     nat_t BK() const { return is_tf32 ? 32 : 64; }
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
-    bool aam() const { return tree && (ws ? ws_tree && !capped : !regs) && !ctas; }
+    bool aam() const { return tree && (ws ? ws_tree && !capped : !regs); }
 };
 
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
@@ -1485,12 +1486,12 @@ Lam* build_wgmma_kernel(World& w,
         auto tree
             = w.app(build, {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK()), w.lit_nat(plan.Stages)});
         auto slots = aam_inputs(w, 2, 3, w.tuple({map_a, map_b}));
-        auto cert
-            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
-                                {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff(), w.lit_nat(plan.order)}),
-                          slots),
-                    tree);
-        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
+        auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, three}),
+                                       {Sr, outer, inner, core::op(core::trait::size, Ta), w.lit_ff(),
+                                        w.lit_nat(plan.order), w.lit_nat(plan.ctas)}),
+                                 slots),
+                           tree);
+        auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, three}), two), cert);
         w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr, *broken).bail();
@@ -1507,7 +1508,7 @@ Lam* build_wgmma_kernel(World& w,
         write_at->set(
             true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
         wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
-        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_ff(), w.lit_nat(plan.order)});
+        wg = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_nat(plan.ctas), w.lit_ff(), w.lit_nat(plan.order)});
         wg = w.app(wg, {wgmma_op, mma_op});
         wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner,
                         pro, write_at});
@@ -2948,12 +2949,12 @@ Lam* build_attn_kernel(World& w,
         auto inner   = w.tuple({four, four, w.lit_nat(2), three});
         auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
         auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
-        auto cert
-            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
-                                {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(), w.lit_nat(order)}),
-                          slots),
-                    tree);
-        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
+        auto cert    = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
+                                         {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(),
+                                          w.lit_nat(order), w.lit_nat_0()}),
+                                   slots),
+                             tree);
+        auto mask    = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
         w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
         if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
             cert->blame("gpu.aam_check rejects the certificate of the attention over {}: rules {}", Sr5, *broken)
@@ -2964,7 +2965,7 @@ Lam* build_attn_kernel(World& w,
                      ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
                      : w.app(w.annex<gpu::aam_red_softmax>(), exl);
         tc       = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
-        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_ff(), w.lit_nat(order)});
+        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_nat_0(), w.lit_ff(), w.lit_nat(order)});
         tc       = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
         tc       = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                               w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
