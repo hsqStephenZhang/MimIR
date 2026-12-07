@@ -932,7 +932,8 @@ std::optional<std::string> Emitter::emit_mem(BB& bb, const std::string& name, co
         // Only `ll_rt.ll` carries the wrapper, not the runtime of a host emitter for another backend.
         if (bytes && *bytes >= 2 << 20 && rt_module_.contains("@mim_alloc_huge(")) {
             declare_rt("i8* @mim_alloc_huge(i64)");
-            i8ptr = bb.assign(name + "i8", "call i8* @mim_alloc_huge(i64 {})", *bytes);
+            // Kept out of line, its `noalias` result tells the vectorizers that a fresh buffer overlaps no other.
+            i8ptr = bb.assign(name + "i8", "call noalias i8* @mim_alloc_huge(i64 {}) noinline", *bytes);
         } else if (bytes && *bytes >= 4096) {
             declare("i8* @aligned_alloc(i64, i64)");
             i8ptr = bb.assign(name + "i8", "call i8* @aligned_alloc(i64 64, i64 {})", (*bytes + 63) / 64 * 64);

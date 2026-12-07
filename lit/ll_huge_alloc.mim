@@ -8,7 +8,7 @@
 
 // A buffer of 2 MiB or more comes from the runtime, which backs it with huge pages.
 // CHECK: define{{.*}}@mim_alloc_huge
-// CHECK-DAG: call i8* @mim_alloc_huge(i64 2097156)
+// CHECK-DAG: call noalias i8* @mim_alloc_huge(i64 2097156) noinline
 // CHECK-DAG: call i8* @aligned_alloc(i64 64, i64 4096)
 
 // The wrapper is only taken from an embedded runtime.
