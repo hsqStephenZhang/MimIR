@@ -2537,8 +2537,44 @@ anx lam cu_store_mma_c (M N BM BN WY WX: Nat)
             simt_when @GlobalM (core.bit2.and 2 (ok_m1, ok_n), m1,
                 λ (m1: GlobalM): GlobalM = write2 (m1, gm1, gn, v1))));
 
-/// Write-back of a warp's `WM × WN` `m16n8k16` F32 accumulator fragments in whole 32-byte sectors of a 2-byte output: for each pair of 8-column tiles,
-/// the four work-items of a quad exchange cells until each holds 8 adjacent cells of one row, which `write8` stores at once.
+/// Exchanges the `n` cells `v` with work-item `lane ^ off` of the warp.
+lam cu_quad_swap (n: Nat) (m1: GlobalM, v: «n; math.F32», off: Nat): [GlobalM, «n; math.F32»] =
+    simt_unroll @[GlobalM, «n; math.F32»] n (m1, v) (λ (e: Idx n, (m1: GlobalM, v: «n; math.F32»)): [GlobalM, «n; math.F32»] =
+        let (m1, x) = warp_shfl_xor @math.F32 (m1, v#e, core.conv.u i32 (core.bitcast I64 off));
+        (m1, v#e ← x));
+
+/// Pairs work-items `q` and `q ^ 1` of a quad over an `m16n8` fragment `c`, so the even one holds 4 adjacent cells of row `lane / 4` and the odd one of row `lane / 4 + 8`.
+lam cu_mma_row4 (lane: Nat) (m1: GlobalM, c: «4; math.F32»): [GlobalM, «4; math.F32»] =
+    let odd     = core.nat.rem (lane, 2) == 1;
+    let sel     = λ (a b: math.F32): math.F32 = core.select (odd, b, a);
+    let k       = (sel (c#0_4, c#2_4), sel (c#1_4, c#3_4));
+    let (m1, r) = cu_quad_swap 2 (m1, (sel (c#2_4, c#0_4), sel (c#3_4, c#1_4)), 1);
+    (m1, (sel (k#0_2, r#0_2), sel (k#1_2, r#1_2), sel (r#0_2, k#0_2), sel (r#1_2, k#1_2)));
+
+/// Write-back of a warp's `WM × WN` `m16n8k16` F32 accumulator fragments in 16-byte stores of a 4-byte output.
+/// The work-items of a quad exchange cells until each holds 4 adjacent cells of one row, which `write4` stores at once.
+anx lam cu_store_mma_c4 (M N BM BN WY WX: Nat)
+    (m1: GlobalM, block_m block_n wy wx lane: Nat,
+     acc: «core.nat.div (core.nat.div (BM, WY), 16); «core.nat.div (core.nat.div (BN, WX), 8); «4; math.F32»»»,
+     write4: [GlobalM, Nat, Nat, «4; math.F32»] → GlobalM): GlobalM =
+    let WM     = core.nat.div (core.nat.div (BM, WY), 16);
+    let WN     = core.nat.div (core.nat.div (BN, WX), 8);
+    let m_div  = core.nat.rem (M, BM) == 0;
+    let n_div  = core.nat.rem (N, BN) == 0;
+    let wm_off = core.nat.add (block_m, core.nat.mul (wy, core.nat.mul (WM, 16)));
+    let wn_off = core.nat.add (block_n, core.nat.mul (wx, core.nat.mul (WN, 8)));
+    let hi     = core.nat.rem (core.nat.div (lane, 2), 2) == 1;
+    simt_unroll @GlobalM WM m1 (λ (mi: Idx WM, m1: GlobalM): GlobalM =
+        let row  = core.nat.add (core.nat.add (core.nat.add (wm_off, core.nat.mul (core.idx2nat mi, 16)), core.nat.div (lane, 4)), core.select (core.nat.rem (lane, 2) == 1, 8, 0));
+        let ok_m = core.select (m_div, tt, core.ncmp.l (row, M));
+        simt_unroll @GlobalM WN m1 (λ (ni: Idx WN, m1: GlobalM): GlobalM =
+            let (m1, v) = cu_mma_row4 lane (m1, acc#mi#ni);
+            let col  = core.nat.add (wn_off, core.nat.add (core.nat.mul (8, core.idx2nat ni), core.select (hi, 4, 0)));
+            let ok_n = core.select (n_div, tt, core.ncmp.l (col, N));
+            simt_when @GlobalM (core.bit2.and 2 (ok_m, ok_n), m1, λ (m1: GlobalM): GlobalM = write4 (m1, row, col, v))));
+
+/// Write-back of a warp's `WM × WN` `m16n8k16` F32 accumulator fragments in 16-byte stores of a 2-byte output.
+/// For each pair of 8-column tiles, the work-items of a quad exchange cells until each holds 8 adjacent cells of one row, which `write8` stores at once.
 anx lam cu_store_mma_c8 (M N BM BN WY WX: Nat)
     (m1: GlobalM, block_m block_n wy wx lane: Nat,
      acc: «core.nat.div (core.nat.div (BM, WY), 16); «core.nat.div (core.nat.div (BN, WX), 8); «4; math.F32»»»,
@@ -2550,29 +2586,19 @@ anx lam cu_store_mma_c8 (M N BM BN WY WX: Nat)
     let n_div  = core.nat.rem (N, BN) == 0;
     let wm_off = core.nat.add (block_m, core.nat.mul (wy, core.nat.mul (WM, 16)));
     let wn_off = core.nat.add (block_n, core.nat.mul (wx, core.nat.mul (WN, 8)));
-    let odd    = core.nat.rem (lane, 2) == 1;
     let hi     = core.nat.rem (core.nat.div (lane, 2), 2) == 1;
-    let sel    = λ (c: Bool, a b: math.F32): math.F32 = core.select (c, b, a);
-    // Exchanges `n` cells with lane `lane ^ off`.
-    let swap   = λ (n: Nat) (m1: GlobalM, v: «n; math.F32», off: Nat): [GlobalM, «n; math.F32»] =
-        simt_unroll @[GlobalM, «n; math.F32»] n (m1, v) (λ (e: Idx n, (m1: GlobalM, v: «n; math.F32»)): [GlobalM, «n; math.F32»] =
-            let (m1, x) = warp_shfl_xor @math.F32 (m1, v#e, core.conv.u i32 (core.bitcast I64 off));
-            (m1, v#e ← x));
-    // Round 1 pairs lanes `q` and `q ^ 1` so each holds 4 adjacent cells of one row in both tiles; round 2 pairs `q` and `q ^ 2` so each holds 8 of one tile pair.
+    let sel    = λ (a b: math.F32): math.F32 = core.select (hi, b, a);
+    // Each work-item first holds 4 adjacent cells of one row in both tiles; pairing `q` and `q ^ 2` then gives each 8 of one tile pair.
     simt_unroll @GlobalM WM m1 (λ (mi: Idx WM, m1: GlobalM): GlobalM =
-        let row  = core.nat.add (core.nat.add (core.nat.add (wm_off, core.nat.mul (core.idx2nat mi, 16)), core.nat.div (lane, 4)), core.select (odd, 8, 0));
+        let row  = core.nat.add (core.nat.add (core.nat.add (wm_off, core.nat.mul (core.idx2nat mi, 16)), core.nat.div (lane, 4)), core.select (core.nat.rem (lane, 2) == 1, 8, 0));
         let ok_m = core.select (m_div, tt, core.ncmp.l (row, M));
         simt_unroll @GlobalM WP m1 (λ (p: Idx WP, m1: GlobalM): GlobalM =
-            let run = λ (m1: GlobalM, c: «4; math.F32»): [GlobalM, «4; math.F32»] =
-                let k       = (sel (odd, c#0_4, c#2_4), sel (odd, c#1_4, c#3_4));
-                let (m1, r) = swap 2 (m1, (sel (odd, c#2_4, c#0_4), sel (odd, c#3_4, c#1_4)), 1);
-                (m1, (sel (odd, k#0_2, r#0_2), sel (odd, k#1_2, r#1_2), sel (odd, r#0_2, k#0_2), sel (odd, r#1_2, k#1_2)));
-            let (m1, t0) = run (m1, acc#mi#(core.idx 0 WN (core.nat.mul (2, core.idx2nat p))));
-            let (m1, t1) = run (m1, acc#mi#(core.idx 0 WN (core.nat.add (core.nat.mul (2, core.idx2nat p), 1))));
-            let keep     = ‹e: 4; sel (hi, t0#e, t1#e)›;
-            let (m1, g)  = swap 4 (m1, ‹e: 4; sel (hi, t1#e, t0#e)›, 2);
-            let lo   = ‹e: 4; sel (hi, keep#e, g#e)›;
-            let up   = ‹e: 4; sel (hi, g#e, keep#e)›;
+            let (m1, t0) = cu_mma_row4 lane (m1, acc#mi#(core.idx 0 WN (core.nat.mul (2, core.idx2nat p))));
+            let (m1, t1) = cu_mma_row4 lane (m1, acc#mi#(core.idx 0 WN (core.nat.add (core.nat.mul (2, core.idx2nat p), 1))));
+            let keep     = ‹e: 4; sel (t0#e, t1#e)›;
+            let (m1, g)  = cu_quad_swap 4 (m1, ‹e: 4; sel (t1#e, t0#e)›, 2);
+            let lo   = ‹e: 4; sel (keep#e, g#e)›;
+            let up   = ‹e: 4; sel (g#e, keep#e)›;
             let v: «8; math.F32» = (lo#0_4, lo#1_4, lo#2_4, lo#3_4, up#0_4, up#1_4, up#2_4, up#3_4);
             let col  = core.nat.add (wn_off, core.nat.add (core.nat.mul (16, core.idx2nat p), core.select (hi, 8, 0)));
             let ok_n = core.select (n_div, tt, core.ncmp.l (col, N));
@@ -3897,7 +3923,7 @@ nom AamView (T: *) = [
 /// and a pack asks `packs#i` for what it takes of a column once and for each element's pointer; `pro` is what the kernel maps a slot by.
 /// `slots` says which slots `pro` maps and which are produced; `post` turns a product at loop coordinates into the element of a produced slot, and `red` is the kernel's reduction.
 /// The work-groups go down columns of `swizzle` tile rows of `m`, `groups` of them taking the tiles in turn if fewer than the tiles, and `write2` stores two cells of a row at the output's coordinates, merging if `merge`.
-/// With `wide`, the output's cells take 2 bytes and its last extent is a multiple of 8, and `write8` stores eight cells of a row at once, so each store fills whole 32-byte sectors.
+/// A nonzero `wide` is the number of adjacent cells of a row, 16 bytes of the output, that `write4` or `write8` stores at once, so a quad's stores cover 32 contiguous bytes of a row.
 /// The tree's certificate must pass `aam_check`, and the kernel takes its synchronization from it.
 anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     (Sr: «Rn; Nat», swizzle groups: Nat, merge: Bool, order: Nat)
@@ -3906,7 +3932,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     (maps: «N; GlobalPtr «16; I64»», ptrs: «N; [GlobalM, «Rn; Nat»] → [GlobalM, GlobalPtr T]»,
      packs: «N; [[GlobalM, «Rn; Nat»] → [GlobalM, Nat], [GlobalM, Nat, «Rn; Nat»] → [GlobalM, GlobalPtr T]]»,
      outer inner: «N; Nat», pro: T → T, write2: [GlobalM, «Ro; Nat», «2; math.F32»] → GlobalM,
-     wide: Bool, write8: [GlobalM, «Ro; Nat», «8; math.F32»] → GlobalM)
+     wide: Nat, write4: [GlobalM, «Ro; Nat», «4; math.F32»] → GlobalM, write8: [GlobalM, «Ro; Nat», «8; math.F32»] → GlobalM)
     (slots: AamSlots (N, Rn), post: [GlobalM, «Rn; Nat», math.F32] → [GlobalM, math.F32], red: AamRed)
     (sched: Tree (N, Rn))
     (m1: GlobalM, m3: SharedM, group item: Nat)
@@ -4108,7 +4134,11 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     let eights = λ (): GlobalM = cu_store_mma_c8 (Sr#mi, Sr#ni, BM, BN, WY, WX)
                         (m1, ((st#blk)#mi)#lo, ((st#blk)#ni)#lo, core.nat.div (warp, WX), core.nat.rem (warp, WX), lane, acc,
                          λ (m: GlobalM, r c: Nat, v: «8; math.F32»): GlobalM = write8 (m, at (r, c), v));
-                    let whole = (pairs, eights)#(core.select (wide, core.nat.rem (core.nat.div (core.nat.div (BN, WX), 8), 2) == 0, ff));
+                    let fours  = λ (): GlobalM = cu_store_mma_c4 (Sr#mi, Sr#ni, BM, BN, WY, WX)
+                        (m1, ((st#blk)#mi)#lo, ((st#blk)#ni)#lo, core.nat.div (warp, WX), core.nat.rem (warp, WX), lane, acc,
+                         λ (m: GlobalM, r c: Nat, v: «4; math.F32»): GlobalM = write4 (m, at (r, c), v));
+                    let eight = wide == 8;
+                    let whole = (pairs, (fours, eights)#eight)#(core.select (eight, core.nat.rem (core.nat.div (core.nat.div (BN, WX), 8), 2) == 0, wide == 4));
                     let normed = λ (): GlobalM =
                         let (_, _, ia, ib, oa, ob) = lrows st;
                         cu_frag_store NV4 fin (m1, sums, frags acc, oa, ob, ia, ib, lane, write);
