@@ -4053,8 +4053,10 @@ Lam* build_tree_kernel(World& w,
     auto [am, ao, av] = accum->vars<3>();
     auto aos          = out_at(ao, false);
     auto acoords = w.tuple(DefVec(ro + split, [&](size_t d) { return to_idx(So_w->proj(ro + split, d), aos[d]); }));
-    accum->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}),
-                           {am, mem::op_lea_tuple(arg(nis + nps), *Shape(acoords).fold(So_w)), av}));
+    // An epilogue may change the output's type, so only an accumulating kernel adds `To`s into it.
+    accum->set(true, accum_ok ? w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}),
+                                      {am, mem::op_lea_tuple(arg(nis + nps), *Shape(acoords).fold(So_w)), av})
+                              : w.bot(global_ty));
 
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
