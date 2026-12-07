@@ -1762,8 +1762,9 @@ SimtLevels simt_levels(World& w, const SimtPlan& p) {
     auto& d  = w.driver();
     nat_t ty = p.BM / p.TM, tx = p.BN / p.TN;
     nat_t gm = (p.M + p.BM - 1) / p.BM, gn = (p.N + p.BN - 1) / p.BN;
-    nat_t gr  = d.arg_nat("gpu", "band").value_or(8);
-    bool warp = d.arg_nat("gpu", "warp-tile").value_or(1) && ty % 4 == 0 && tx % 8 == 0;
+    nat_t gr = d.arg_nat("gpu", "band").value_or(8);
+    // Measured on H200: warp tiles cost 1.3 % at 1024³ with 4 × 8 cells and gain nothing with 8 × 8 or 8 × 16.
+    bool warp = d.arg_nat("gpu", "warp-tile").value_or(0) && ty % 4 == 0 && tx % 8 == 0;
     // A band of whole tiles only, since every work-group tile of a `Grid` is whole.
     bool band = gr > 1 && gm > gr && gn > gr && gm % gr == 0;
     return {warp ? 4 * p.TM : 0, warp ? 8 * p.TN : 0, band ? gr : 1};
@@ -3198,7 +3199,8 @@ Lam* build_cell_kernel(World& w,
 
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat_1(), T, n, n, T});
-    run = w.app(run, {w.lit_nat(grid.total), w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1()});
+    run = w.app(run, {w.lit_nat(grid.total), w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1(),
+                      w.lit_ff()});
     run = w.app(run, {take, w.bot(T), take});
     run = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
                       w.lit_nat_0(), wr, wr, w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(),
@@ -3959,8 +3961,10 @@ Lam* build_tree_kernel(World& w,
 
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat(nis), To, LRo, n, Tis});
-    run            = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw)});
-    run            = w.app(run, {global_comb, init, merge});
+    // Measured on H200: loading the next fragments early costs 2–18 % at 1024³ and 512 × 2048 × 8192.
+    run = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw),
+                      w.lit_bool(w.driver().arg_nat("gpu", "frag-pipe").value_or(0) != 0)});
+    run = w.app(run, {global_comb, init, merge});
     run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
                       w.lit_bool(accum_ok), w.lit_bool(w4ok), w.lit_nat(reduce_order(w, global_comb, To, init))});
     run = w.app(run, tree);

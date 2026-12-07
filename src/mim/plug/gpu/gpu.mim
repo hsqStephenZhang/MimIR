@@ -1689,8 +1689,9 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
 /// `write` stores an output cell, `write4` 4 cells along the last output loop if `w4ok`, and `accum` adds to a cell atomically if `accum_ok`.
 /// `order` is what `comb` permits: 0 its own fold order, 1 a fixed reassociation, such as a `Reduce` merging work-items, 2 also arrival order, such as `accum`.
 /// Shared boxes pad their contiguous loop's rows by `pad` to spread the reads over the banks.
+/// `frags` lets a `Leaf` whose slots are all staged load the next step's fragments while it computes, where its registers and work-items permit.
 anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
-    (Sr: «Rn; Nat», pad vw: Nat)
+    (Sr: «Rn; Nat», pad vw: Nat, frags: Bool)
     (comb: Fn [GlobalM, To, «i: N; Ts#i»] → [GlobalM, To], init: To, merge: Fn [GlobalM, To, To] → [GlobalM, To])
     (reads: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, Ts#i]», reads4: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, «4; Ts#i»]», v4: «N; Bool»,
      deps: «N; «Rn; Bool»», inner: «N; Nat»,
@@ -1827,19 +1828,19 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             let (m1, m3, fr) = load (kk, m1, m3);
             let (m1, acc)    = fma (m1, acc, fr);
             (m1, m3, acc));
-        // The fragments of step kk + 1 load while step kk computes; the last step reloads its own, since a step peeled after the loop would split its products from the adds.
+        // The fragments of step kk + 1 load while step kk computes, in a loop unrolled here: rolled, LLVM keeps it rolled and half its instructions are not FMAs (H200).
         let piped = λ (_: []): Out =
             let (m1, m3, fr) = load (0, m1, m3);
-            let (m1, m3, (acc, _)) = simt_k_loop @[Regs, Frags] K (m1, m3, (acc, fr))
-                (λ (kk: Nat, m1: GlobalM, m3: SharedM, (acc: Regs, fr: Frags)): [GlobalM, SharedM, [Regs, Frags]] =
-                    let nk           = core.nat.add (kk, 1);
-                    let (m1, m3, nf) = load (core.select (core.ncmp.l (nk, K), nk, kk), m1, m3);
+            let (m1, m3, acc, _) = simt_unroll @[GlobalM, SharedM, Regs, Frags] K (m1, m3, acc, fr)
+                (λ (kk: Idx K, (m1: GlobalM, m3: SharedM, acc: Regs, fr: Frags)): [GlobalM, SharedM, Regs, Frags] =
+                    let nk           = core.nat.add (core.idx2nat kk, 1);
+                    let (m1, m3, nf) = ((λ (_: []): FS = (m1, m3, fr), λ (_: []): FS = load (nk, m1, m3))#(nk < K)) ();
                     let (m1, acc)    = fma (m1, acc, fr);
-                    (m1, m3, (acc, nf)));
+                    (m1, m3, acc, nf));
             (m1, m3, acc);
-        // Measured on H200: two sets of fragments pay off for shared fragments of a work-group of at least four warps whose registers let two of them share an SM.
+        // Two sets of fragments need a work-group of at least four warps whose registers let two of them share an SM.
         let staged = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, acc, ff)) (‹i: N; (vs#i)#staged›, tt);
-        let pipe   = core.select (staged, core.select (R <= 32, core.select (128 <= NT, 1 < K, ff), ff), ff);
+        let pipe   = core.select (core.select (frags, staged, ff), core.select (R <= 32, core.select (128 <= NT, 1 < K, ff), ff), ff);
         (((plain, piped)#(pipe), λ (_: []): Out = (m1, m3, acc))#(skip)) ();
 
     let set = λ (ax: Axes, d: Idx Rn, a: SimtAxis): Axes = ax#d ← a;

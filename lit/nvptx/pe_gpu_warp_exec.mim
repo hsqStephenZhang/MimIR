@@ -1,8 +1,8 @@
 // RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
-// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=32 -X gpu:bn=32 -X gpu:tm=4 -X gpu:tn=4 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:warp-tile=1 -X gpu:bm=32 -X gpu:bn=32 -X gpu:tm=4 -X gpu:tn=4 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_warp_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=DEF
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:frag-pipe=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=DEF
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_warp_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
 // RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 -X gpu:bm=32 -X gpu:bn=32 -X gpu:tm=4 -X gpu:tn=4 -X gpu:warp-tile=0 -X gpu:band=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=OFF
@@ -15,7 +15,8 @@
 // A band needs whole bands of tiles: 12 tiles along m get none.
 // CHECK-DAG: tile the contraction over (384, 320, 32) on GPU with gpu.simt_run (BM=32, BN=32, BK=16, TM=4, TN=4, WM=16, WN=32, GM=1, split=1)
 // CHECK-DAG: tile the contraction over (200, 136, 40) on GPU with gpu.simt_run (BM=32, BN=32, BK=16, TM=4, TN=4, WM=16, WN=32, GM=1, split=1)
-// DEF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run (BM=32, BN=64, BK=16, TM=4, TN=4, WM=16, WN=32, GM=1, split=1)
+// The planner's default takes no warp tiles; 128 work-items of 16 registers each load the next step's fragments early.
+// DEF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run (BM=32, BN=64, BK=16, TM=4, TN=4, WM=0, WN=0, GM=1, split=1)
 // OFF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, GM=1, split=1)
 // OFF-DAG: tile the contraction over (507, 520, 48) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, GM=1, split=1)
 // EXEC: all warp-tile shapes passed
