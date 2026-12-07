@@ -1,0 +1,31 @@
+// RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log
+// RUN: %mim -VV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:aam=1 -X gpu:aam-ws=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %FileCheck %s --input-file=%t.log
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_pers_f16_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ timeout 120 %t %}
+// UNSUPPORTED: roundtrip
+
+// A persistent kernel narrows each tile's accumulators to F16 right after the wait for its last MMAs.
+// ptxas 12.9 hoisted those conversions above the wait here, so most of a tile missed its last block of k.
+// CHECK: tile the f16 contraction over (4096, 2000, 512) on GPU with gpu.aam_run (BM=128, BN=256, BK=64, Stages=4, b_k_major=0, warp-specialized, persistent over 132 CTAs)
+// DEV: call void @llvm.nvvm.wgmma.wait_group.sync.aligned(i64 0)
+// DEV-NEXT: fence.acq_rel.cta;
+plugin tensor;
+plugin core;
+plugin math;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+
+fun mac (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+fun narrow (_: F16, x: F32)@tt: F16 = return (math.conv.f2f math.f16 x);
+
+let id_2d = tensor.proj_map @(2, 2) (0, 1);
+
+extern fun pers_f16 (a: tensor.Tensor 2 (4096, 512) F16, b: tensor.Tensor 2 (512, 2000) F16): tensor.Tensor 2 (4096, 2000) F16 =
+    let c = tensor.map_reduce ((4096, 2000), (4096, 2000, 512)) @((F16, F16), (2, 2), ((4096, 512), (512, 2000))) (mac, 0:F32)
+            (tensor.proj_map @(3, 2) (0, 1)) (tensor.proj_map @(3, 2) (0, 2), tensor.proj_map @(3, 2) (2, 1)) (a, b);
+    return (tensor.map_reduce ((4096, 2000), (4096, 2000)) @(F32, 2, (4096, 2000)) (narrow, 0:F16) id_2d (id_2d,) c);
