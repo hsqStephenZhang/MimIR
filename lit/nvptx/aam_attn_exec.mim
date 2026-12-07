@@ -13,7 +13,7 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 -DARGMAX %S/pe_gpu_attn_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 %}
 
-// The fused attention of `pe_gpu_attn_exec.mim` as an `Aam` tree: queries and scores in registers, keys and values staged as padded rows by `cp.async`,
+// The fused attention of `pe_gpu_attn_exec.mim` as a `gpu.Tree`: queries and scores in registers, keys and values staged as padded rows by `cp.async`,
 // the scores a `Stage` of their producer, and the softmax the kernel's reduction.
 // Under `gpu:aam-test-red` the same tree runs with `gpu.aam_red_argmax` in the softmax's place, which the reference of `-DARGMAX` computes.
 

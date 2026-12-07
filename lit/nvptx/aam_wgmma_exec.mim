@@ -11,7 +11,7 @@
 // RUN: %if system-linux && cuda %{ %t2 %}
 // UNSUPPORTED: roundtrip
 
-// With -X gpu:aam=1 the wgmma contractions of two other tests run as `gpu.Aam` trees: a Pipeline of two TMA StageAsyncs and a LeafAsync.
+// With -X gpu:aam=1 the wgmma contractions of two other tests run as `gpu.Tree`s: a Pipeline of two TMA StageAsyncs and a LeafAsync.
 // Each kernel's certificate passes `gpu.aam_check`; its fields are those of `gpu.AamCert`, ending in the TMA engines, warpgroups of 128 work-items and the work-group's tile.
 // CHECK-COUNT-7: on GPU with gpu.aam_run (BM=64, BN=128, BK=64
 // CHECK-NOT: gpu.tc_wgmma_kernel

@@ -552,7 +552,7 @@ struct TcPlan {
     nat_t BM, BN, BK, WY, WX, Stages, Split;
     bool is_bf16, is_tf32, b_k_major, b_gather, b_split;
     Vector<nat_t> batch_dims;
-    bool tree   = false; ///< Run as an `Aam` tree.
+    bool tree   = false; ///< Run as a `gpu.Tree` through `gpu.aam_run`.
     bool atomic = false; ///< The parts of a split add into the output in arrival order.
     nat_t order = 0;     ///< What the combiner permits, as `reduce_order` says.
 
@@ -1195,8 +1195,8 @@ struct WgmmaPlan {
     nat_t up, down;   ///< What the consumers raise and the producer lowers their registers to, or `0`.
     nat_t ctas;       ///< The work-groups of a persistent kernel, or `0`.
     nat_t group;      ///< The tile rows the tiles are numbered down.
-    bool tree;        ///< Run as an `Aam` tree where it has the nodes for the kernel.
-    bool ws_tree;     ///< Run a warp-specialized plan as an `Aam` tree too.
+    bool tree;        ///< Run as a `gpu.Tree` through `gpu.aam_run` where it has the nodes for the kernel.
+    bool ws_tree;     ///< Run a warp-specialized plan through `gpu.aam_run` too.
     bool capped;      ///< `-X gpu:maxnreg` set `regs`, which a tree derives itself.
     nat_t order = 0;  ///< What the combiner permits, as `reduce_order` says.
 

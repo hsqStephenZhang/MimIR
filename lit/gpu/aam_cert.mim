@@ -1,6 +1,6 @@
 // RUN: %mim %s -o -
 
-// The certificate `gpu.aam_cert` reads off an `Aam` tree, and the rules `gpu.aam_check` reports for certificates with one fact changed.
+// The certificate `gpu.aam_cert` reads off a `gpu.Tree`, and the rules `gpu.aam_check` reports for certificates with one fact changed.
 plugin gpu;
 plugin core;
 plugin refly;
@@ -103,10 +103,10 @@ let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 16), (1, 3), (3
 let _ = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((1, 64, 64, 48), (1, 3), (3, 2), 4, ff, 1, 0) none4 (gpu.aam_mma_tree (32, 32, 12, 1, 2, 2, 48, ff, ff))), 384);
 
 // 2048 and 128: a Ws Pipeline whose units are warps, copying by cp.async in chunks that do not fall evenly to the work-items with one more warpgroup.
-let T4   = gpu.Aam (2, 4);
-let ws4  = T4#Pipeline (3, 8, 4, gpu.AamPlace#Ws, T4#StageAsync (0₂, gpu.AamEngine#Cp16, T4#StageAsync (1₂, gpu.AamEngine#Cp16, T4#Leaf (0₂, 1₂))));
+let T4   = gpu.Tree (2, 4);
+let ws4  = T4#Pipeline (3, 8, 4, gpu.Place#Ws, T4#StageAsync (0₂, gpu.Copy#Cp16, T4#StageAsync (1₂, gpu.Copy#Cp16, T4#Mma (0₂, 1₂))));
 let ws4  = T4#Split (1, 32, tensor.SplitMode#Threads, T4#Split (2, 16, tensor.SplitMode#Threads, ws4));
-let ws4  = T4#Split (0, 1, tensor.SplitMode#Grid, T4#Split (1, 32, tensor.SplitMode#Grid, T4#Split (2, 32, tensor.SplitMode#Grid, T4#Alloc (0₂, gpu.AamSpace#Shared, T4#Alloc (1₂, gpu.AamSpace#Shared, ws4)))));
+let ws4  = T4#Split (0, 1, tensor.SplitMode#Grid, T4#Split (1, 32, tensor.SplitMode#Grid, T4#Split (2, 32, tensor.SplitMode#Grid, T4#Alloc (0₂, gpu.Space#Shared, T4#Alloc (1₂, gpu.Space#Shared, ws4)))));
 let _    = refly.struc.e (rules4 (gpu.aam_cert @(2, 4) ((2, 64, 200, 144), (1, 2), (3, 3), 4, ff, 1, 0) none4 ws4), 2176);
 
 // A contraction over (b, q, v | t, d) = (4, 100, 64, 100, 64) of a produced slot 3 with slot 2, slot 3 being the contraction of slots 0 and 1 over d:
@@ -128,7 +128,7 @@ let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, n
 // 1024: the producer's tile has other columns than the rows in registers, or a warp takes 32 rows.
 let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, 3, ws), 1024);
 let _ = refly.struc.e (rules5 (gx, 64, 2, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, (1, 32, 64, 64, 64), en, un, (1, 2, 1, 1, 1), gr, mg, od, ro, fd, ws), 1024);
-// 1 and 1024: a tile of swizzled chunks is not what a producer's Leaf reads.
+// 1 and 1024: a tile of swizzled chunks is not what a producer's Mma reads.
 let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, lg, es, nr, nc, on, mp, ch, tx, sm, fe, lf, (0, 2, 4, 0), un, al, gr, mg, od, ro, fd, ws), 1041);
 // 8: a step of the Pipeline leaves nothing in flight.
 let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr, nc, on, mp, ch, tx, sm, fe, lf, en, un, al, gr, mg, od, ro, fd, ws), 8);
@@ -136,15 +136,15 @@ let _ = refly.struc.e (rules5 (gx, bx, cs, ex, tl, ax, sp, bl, st, ah, 1, es, nr
 let _ = refly.struc.e (rules5 (cert5 made (gpu.aam_attn_tree (64, 64, 8))), 257);
 
 // 1024, and 16 for the mapped slot 0: the same tree with slot 3 or slot 0 in shared memory, which no Stage fills, and with no slot produced, which leaves two inputs in registers.
-let T    = gpu.Aam (4, 5);
-let tree5 = λ (s0 s3: gpu.AamSpace): T =
-    let t = T#Stage (3₄, T#Leaf (3₄, 2₄));
-    let t = T#StageAsync (1₄, gpu.AamEngine#Row16, T#StageAsync (2₄, gpu.AamEngine#Row16, t));
-    let t = T#Alloc (3₄, s3, T#Pipeline (3, 64, 2, gpu.AamPlace#Coop, t));
+let T    = gpu.Tree (4, 5);
+let tree5 = λ (s0 s3: gpu.Space): T =
+    let t = T#Stage (3₄, T#Mma (3₄, 2₄));
+    let t = T#StageAsync (1₄, gpu.Copy#Row16, T#StageAsync (2₄, gpu.Copy#Row16, t));
+    let t = T#Alloc (3₄, s3, T#Pipeline (3, 64, 2, gpu.Place#Coop, t));
     let t = T#Split (1, 16, tensor.SplitMode#Threads, T#Alloc (0₄, s0, T#Stage (0₄, t)));
-    let t = T#Alloc (1₄, gpu.AamSpace#Shared, T#Alloc (2₄, gpu.AamSpace#Shared, t));
+    let t = T#Alloc (1₄, gpu.Space#Shared, T#Alloc (2₄, gpu.Space#Shared, t));
     T#Split (0, 1, tensor.SplitMode#Grid, T#Split (1, 64, tensor.SplitMode#Grid, t));
-let _ = refly.struc.e (cert5 made (tree5 (gpu.AamSpace#Regs, gpu.AamSpace#Regs)), good5);
-let _ = refly.struc.e (rules5 (cert5 made (tree5 (gpu.AamSpace#Regs, gpu.AamSpace#Shared))), 1024);
-let _ = refly.struc.e (rules5 (cert5 made (tree5 (gpu.AamSpace#Shared, gpu.AamSpace#Regs))), 1040);
+let _ = refly.struc.e (cert5 made (tree5 (gpu.Space#Regs, gpu.Space#Regs)), good5);
+let _ = refly.struc.e (rules5 (cert5 made (tree5 (gpu.Space#Regs, gpu.Space#Shared))), 1024);
+let _ = refly.struc.e (rules5 (cert5 made (tree5 (gpu.Space#Shared, gpu.Space#Regs))), 1040);
 let _ = refly.struc.e (rules5 (cert5 (gpu.aam_inputs @(4, 5) (tt, tt, tt, ff)) attn), 1024);

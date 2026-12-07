@@ -24,7 +24,7 @@
 // RUN: %if system-linux && cuda %{ timeout 60 %t5 %}
 // UNSUPPORTED: roundtrip
 
-// With -X gpu:aam-ws=1 the warp-specialized wgmma plans run as `gpu.Aam` trees whose Pipeline is Ws.
+// With -X gpu:aam-ws=1 the warp-specialized wgmma plans run as `gpu.Tree`s whose Pipeline is Ws.
 // A certificate with `ws` counts one more warpgroup of work-items and 16 bytes of mbarriers a stage, and runs the copies `depth - lag` fills ahead.
 // CHECK-COUNT-7: on GPU with gpu.aam_run (BM=128, BN={{128|256}}, BK=64, Stages={{[0-9]}}, b_k_major={{[01]}}{{.*}}, warp-specialized)
 // CHECK-NOT: gpu.tc_wgmma_kernel

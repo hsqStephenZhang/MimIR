@@ -20,8 +20,8 @@
 // RUN: %if system-linux && cuda %{ %t3 %}
 // UNSUPPORTED: roundtrip
 
-// With -X gpu:aam=1 the mma.sync contractions of three other tests run as `gpu.Aam` trees:
-// a Pipeline of cp.async StageAsyncs (or a PackAsync for a gathered input) and a Leaf, under warps bound by Threads Splits.
+// With -X gpu:aam=1 the mma.sync contractions of three other tests run as `gpu.Tree`s:
+// a Pipeline of cp.async StageAsyncs (or a PackAsync for a gathered input) and an Mma, under warps bound by Threads Splits.
 // CHECK-COUNT-6: on GPU with gpu.aam_run (BM=
 // CHECK-NOT: gpu.tc_tiled_kernel_m16n8k16
 // A split reduction is an output loop of 2 parts, each taking 4 of the 8 steps; a cell kernel sums the parts in order.
