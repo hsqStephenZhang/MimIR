@@ -167,6 +167,9 @@ private:
     size_t fuse_depth_ = 0;
     /// A fresh memory after one read of each of the anchors_, so they are computed where the consumer is.
     const Def* anchored_mem();
+    /// A fresh memory after one read of each computed buffer among the operands @p args (old @p old_args), so that an
+    /// allocation on it is not hoisted above them and lives only while the op runs.
+    const Def* mem_after(const Def* old_args, const Def* args);
     /// Whether the loops that read @p old_def, a tensor operand, could end up computing it.
     bool floats(const Def* old_def);
 };
