@@ -1503,7 +1503,7 @@ anx lam simt_tiled_kernel_v4 {Ta Tb To: *}
 /// ## GPU Schedule Tree
 ///
 /// One tree type for every GPU interpreter; whether a node is synchronous or asynchronous is the node's own property.
-/// - `Leaf engine`: the operator's leaf computation by `engine`.
+/// - `Leaf engine`: the operator's leaf computation by `engine`; an `Mma` or `Wgmma` leaf multiplies the two operands of a contraction, which the operator names.
 /// - `Split d ts mode body`: cut loop `d` into tiles of `ts`; `mode` binds them to work-groups, work-items or warps, or makes a serial loop.
 /// - `Reduce d w body`: `w` work-items each take every `w`-th element of reduction loop `d`, and the combiner merges them.
 /// - `Switch d c small big`: `small` where loop `d` has fewer than `c` iterations, `big` elsewhere.
@@ -1512,7 +1512,6 @@ anx lam simt_tiled_kernel_v4 {Ta Tb To: *}
 /// - `StageAsync slot copy body`: copy `slot`'s box asynchronously by `copy`.
 /// - `PackAsync slot copy body`: copy `slot`'s box element by element through its access map, asynchronously.
 /// - `Pipeline d ts depth place body`: run the tiles of loop `d` through `depth` buffers, the stages below filling them ahead; `place` says who copies.
-/// - `Mma lhs rhs`: `mma.sync` of two slots, and `LeafAsync lhs rhs` a `wgmma` of them.
 /// `tree_run` picks the interpreter from the nodes: a tree with asynchronous copies runs through `aam_run`, any other through `simt_run` if its leaves are scalar, else through `tc_run`.
 
 /// How a `StageAsync` or `PackAsync` copies: 16-byte `cp.async` into swizzled chunks, TMA, 4-byte `cp.async`, or 16-byte `cp.async` into padded rows.
@@ -1538,12 +1537,10 @@ anx nom Engine =
     | Wgmma:  [];
 
 anx nom Tree (N Rn: Nat) =
-    | LeafAsync:  [lhs rhs: Idx N]
     | Split:      [d ts: Nat, mode: tensor.SplitMode, body: Tree (N, Rn)]
     | Alloc:      [slot: Idx N, space: Space, body: Tree (N, Rn)]
     | StageAsync: [slot: Idx N, engine: Copy, body: Tree (N, Rn)]
     | Pipeline:   [d ts depth: Nat, place: Place, body: Tree (N, Rn)]
-    | Mma:        [lhs rhs: Idx N]
     | PackAsync:  [slot: Idx N, engine: Copy, body: Tree (N, Rn)]
     | Stage:      [slot: Idx N, body: Tree (N, Rn)]
     | Leaf:       Engine
@@ -1557,24 +1554,22 @@ lam simt_never {X: *} (x: X)@(core.pe.is_closed x): Bool = ff;
 lam tree_engine (e: Engine): Nat = match e with | Scalar _ => 0 | Mma _ => 1 | Wgmma _ => 2;
 lam tree_shared (s: Space): Bool = match s with | Shared _ => tt | Regs _ => ff;
 
-/// What picks a tree's interpreter: `async` an asynchronous copy, `loose` one outside a `Pipeline`, `named` an `Mma` or `LeafAsync` node,
+/// What picks a tree's interpreter: `async` an asynchronous copy, `loose` one outside a `Pipeline`,
 /// `sync` a `Reduce`, `Switch` or `Warps` `Split`, `tma` a TMA copy, and which engines the leaves use.
-let TreeFacts = [async loose named sync tma: Bool, engines: «3; Bool»];
+let TreeFacts = [async loose sync tma: Bool, engines: «3; Bool»];
 
 lam tree_or (a b: TreeFacts): TreeFacts =
-    let (a0, a1, a2, a3, a4, ae) = a;
-    let (b0, b1, b2, b3, b4, be) = b;
-    (core.select (a0, tt, b0), core.select (a1, tt, b1), core.select (a2, tt, b2), core.select (a3, tt, b3), core.select (a4, tt, b4),
-     ‹i: 3; core.select (ae#i, tt, be#i)›);
+    let (a0, a1, a2, a3, ae) = a;
+    let (b0, b1, b2, b3, be) = b;
+    (core.select (a0, tt, b0), core.select (a1, tt, b1), core.select (a2, tt, b2), core.select (a3, tt, b3), ‹i: 3; core.select (ae#i, tt, be#i)›);
 
 lam tree_facts {N Rn: Nat} (piped: Bool, t: Tree (N, Rn))@(core.pe.is_closed t): TreeFacts =
     let go   = λ (p: Bool, b: Tree (N, Rn)): TreeFacts = tree_facts @(N, Rn) (p, b);
-    let only = λ (sync: Bool, b: TreeFacts): TreeFacts = tree_or ((ff, ff, ff, sync, ff, ‹3; ff›), b);
+    let only = λ (sync: Bool, b: TreeFacts): TreeFacts = tree_or ((ff, ff, sync, ff, ‹3; ff›), b);
     let copy = λ (c: Copy, b: Tree (N, Rn)): TreeFacts =
         let tma = match c with | Tma _ => tt | Cp16 _ => ff | Cp4 _ => ff | Row16 _ => ff;
-        tree_or ((tt, core.select (piped, ff, tt), ff, ff, tma, ‹3; ff›), go (piped, b));
+        tree_or ((tt, core.select (piped, ff, tt), ff, tma, ‹3; ff›), go (piped, b));
     match t with
-        | LeafAsync _  => (ff, ff, tt, ff, ff, (ff, ff, tt))
         | Split n      =>
             let warps = match n#mode with
                 | Warps _ => tt | Fixed _ => ff | Loop _ => ff | Peel _ => ff | Grid _ => ff | Threads _ => ff | Strided _ => ff | Chunked _ => ff | Piped _ => ff;
@@ -1582,25 +1577,23 @@ lam tree_facts {N Rn: Nat} (piped: Bool, t: Tree (N, Rn))@(core.pe.is_closed t):
         | Alloc n      => go (piped, n#body)
         | StageAsync n => copy (n#engine, n#body)
         | Pipeline n   => go (tt, n#body)
-        | Mma _        => (ff, ff, tt, ff, ff, (ff, tt, ff))
         | PackAsync n  => copy (n#engine, n#body)
         | Stage n      => go (piped, n#body)
-        | Leaf e       => (ff, ff, ff, ff, ff, ‹i: 3; core.idx2nat i == tree_engine e›)
+        | Leaf e       => (ff, ff, ff, ff, ‹i: 3; core.idx2nat i == tree_engine e›)
         | Reduce n     => only (tt, go (piped, n#body))
         | Switch n     => only (tt, tree_or (go (piped, n#small), go (piped, n#big)));
 
 /// The interpreter that runs `t`: 2 `aam_run` if it copies asynchronously, else 0 `simt_run` if its leaves are scalar, else 1 `tc_run`.
 /// A tree no interpreter accepts is rejected here.
 anx lam tree_class {N Rn: Nat} (t: Tree (N, Rn)): Nat =
-    let (async, loose, named, sync, tma, eng) = tree_facts @(N, Rn) (ff, t);
+    let (async, loose, sync, tma, eng) = tree_facts @(N, Rn) (ff, t);
     let n = core.nat.add (core.nat.add (core.select (eng#0₃, 1, 0), core.select (eng#1₃, 1, 0)), core.select (eng#2₃, 1, 0));
     let c = core.select (async, 2, core.select (eng#0₃, 0, 1));
     let c = refly.check (n == 1, c, "gpu.tree_run: the leaves of a tree compute by one engine");
     let c = refly.check (core.select (async, core.select (loose, ff, tt), tt), c, "gpu.tree_run: an asynchronous copy lies below a Pipeline");
     let c = refly.check (core.select (async, core.select (eng#0₃, ff, tt), tt), c, "gpu.tree_run: no interpreter copies asynchronously for a Scalar Leaf");
     let c = refly.check (core.select (async, core.select (sync, ff, tt), tt), c, "gpu.tree_run: a tree with asynchronous copies has no Reduce, Switch or Warps Split");
-    let c = refly.check (core.select (tma, core.select (eng#1₃, ff, tt), tt), c, "gpu.tree_run: a TMA copy feeds wgmma only");
-    refly.check (core.select (named, async, tt), c, "gpu.tree_run: an Mma or LeafAsync node names its slots, which only a tree with asynchronous copies does");
+    refly.check (core.select (tma, core.select (eng#1₃, ff, tt), tt), c, "gpu.tree_run: a TMA copy feeds wgmma only");
 
 /// The body of a kernel: a work-item's memory, its work-group and its index in it.
 let TreeKernel = [GlobalM, SharedM, Nat, Nat] → [GlobalM, SharedM];
@@ -1701,8 +1694,6 @@ lam simt_binds {N Rn: Nat} (t: Tree (N, Rn))@(core.pe.is_closed t): Bool =
     let go = λ (b: Tree (N, Rn)): Bool = simt_binds @(N, Rn) b;
     match t with
         | Leaf _   => ff
-        | Mma _ => ff
-        | LeafAsync _ => ff
         | Split n  => core.select ((simt_binding (n#mode))#0₂, tt, go (n#body))
         | Reduce _ => tt
         | StageAsync n => go (n#body)
@@ -1719,8 +1710,6 @@ lam simt_shape {N Rn: Nat} (Ro: Nat) (caps: «Rn; Nat», t: Tree (N, Rn))@(core.
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
         | Leaf _   => (1, 1, simt_prod @Rn (caps, ‹e: Rn; core.idx2nat e < Ro›))
-        | Mma _ => (1, 1, simt_prod @Rn (caps, ‹e: Rn; core.idx2nat e < Ro›))
-        | LeafAsync _ => (1, 1, simt_prod @Rn (caps, ‹e: Rn; core.idx2nat e < Ro›))
         | Split n  =>
             let c = cap (n#d);
             let (bind, _) = simt_binding (n#mode);
@@ -1754,8 +1743,6 @@ lam simt_warp_tiles {N Rn: Nat} (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
         | Leaf _   => 1
-        | Mma _ => 1
-        | LeafAsync _ => 1
         | Split n  =>
             let c = cap (n#d);
             let w = go (at (n#d, (simt_min (c, n#ts), n#ts)#((simt_binding (n#mode))#0₂)), n#body);
@@ -1785,8 +1772,6 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
     let own = λ (s: Idx N, other mine: Nat): Nat = (other, mine)#(core.icmp.e (s, want));
     match t with
         | Leaf _   => 0
-        | Mma _ => 0
-        | LeafAsync _ => 0
         | Split n  =>
             let cut = at (n#d, simt_min (cap (n#d), n#ts));
             let seq = (cut, caps)#(bound#(core.idx 0 Rn (n#d)));
@@ -2213,7 +2198,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     let all  = λ (h: SharedM): SharedM = mine (pend h);
                     let last = match sub with
                         | Stage _ => ff | Leaf _ => tt | Split _ => tt | Reduce _ => tt | Alloc _ => tt | Switch _ => tt
-                        | StageAsync _ => tt | PackAsync _ => tt | Pipeline _ => tt | Mma _ => tt | LeafAsync _ => tt;
+                        | StageAsync _ => tt | PackAsync _ => tt | Pipeline _ => tt;
                     let chain = λ (_: []): Out = into (st#buf, λ (s: State): Out = k (s#pend ← all), m1, st#sm, st#acc, ff);
                     let close = λ (_: []): Out =
                         let (m1, m3, acc) = into (st#buf, λ (s: State): Out = k (s#pend ← λ (h: SharedM): SharedM = h), m1, st#sm, st#acc, ff);
@@ -2243,9 +2228,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big))
             | StageAsync n  => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
             | PackAsync n   => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run pipelines by a Piped Split, so its tree has no Pipeline")
-            | Mma n         => refly.check (simt_never n, exec_leaf, "Tree: a Leaf of gpu.simt_run takes its operands from the operator, so its tree has no Mma or LeafAsync")
-            | LeafAsync n   => refly.check (simt_never n, exec_leaf, "Tree: a Leaf of gpu.simt_run takes its operands from the operator, so its tree has no Mma or LeafAsync");
+            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run pipelines by a Piped Split, so its tree has no Pipeline");
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
@@ -3088,8 +3071,6 @@ lam tc_shape {N Rn: Nat} (caps: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
         | Leaf _   => (1, 1, caps)
-        | Mma _ => (1, 1, caps)
-        | LeafAsync _ => (1, 1, caps)
         | Split n  =>
             let c = cap (n#d);
             let (g, w, l) = go (at (n#d, (simt_min (c, n#ts), n#ts)#((simt_binding (n#mode))#0₂)), n#body);
@@ -3114,8 +3095,6 @@ lam tc_box {N Rn: Nat} (want: Idx N) (caps: «Rn; Nat», piped: Bool, t: Tree (N
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
         | Leaf _   => (caps, piped)
-        | Mma _ => (caps, piped)
-        | LeafAsync _ => (caps, piped)
         | Split n  =>
             let cut = at (n#d, simt_min (cap (n#d), n#ts));
             let res = match n#mode with
@@ -3140,8 +3119,6 @@ lam tc_smem {N Rn: Nat} (tma: Bool, stages esz: Nat, outer inner: «N; Nat») (c
     let cap = λ (d: Nat): Nat = caps#(core.idx 0 Rn d);
     match t with
         | Leaf _   => 0
-        | Mma _ => 0
-        | LeafAsync _ => 0
         | Split n  =>
             let cut = at (n#d, simt_min (cap (n#d), n#ts));
             let res = match n#mode with
@@ -3433,9 +3410,7 @@ anx lam tc_run {N: Nat, T: *, Ro Rn: Nat}
             | Switch n => refly.check (n#c == 0, eval (n#big), "Tree: a Tensor Core tree has no Switch")
             | StageAsync n  => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync")
             | PackAsync n   => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run pipelines by a Piped Split, so its tree has no Pipeline")
-            | Mma n         => refly.check (simt_never n, exec_leaf, "Tree: a Leaf of gpu.tc_run takes its operands from the operator, so its tree has no Mma or LeafAsync")
-            | LeafAsync n   => refly.check (simt_never n, exec_leaf, "Tree: a Leaf of gpu.tc_run takes its operands from the operator, so its tree has no Mma or LeafAsync");
+            | Pipeline n    => refly.check (simt_never n, eval (n#body), "Tree: gpu.tc_run pipelines by a Piped Split, so its tree has no Pipeline");
 
     let outer = ‹i: N; vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, acc: Nat): Nat =
         core.select (core.select ((deps#i)#e, core.select (core.idx2nat e != inner#i, core.nat.sub (Ro, 2) < core.idx2nat e + 1, ff), ff), core.idx2nat e, acc)) (‹e: Rn; e›, inner#i)›;
@@ -3659,31 +3634,29 @@ lam cu_frag_store (NV4: Nat) (fin: [math.F32, math.F32] → math.F32)
 /// `aam_run` runs a `Tree` with asynchronous copies as the body of a kernel, as `tc_run` runs one without them; its nodes add the abstract machine's asynchronous instructions.
 /// - A `Grid` `Split` picks the work-group's tile; over the reduction it gives each work-group a run of it, whose partial results the kernel's write merges.
 ///   With fewer work-groups than tiles, which needs a `Ws` Pipeline, a work-group takes its tiles in rounds and the ring runs on across them.
-/// - A `Threads` `Split` picks the unit's tile: a warpgroup above a `LeafAsync`, a warp above an `Mma`. The outermost one holds the accumulators and writes them out at its end.
+/// - A `Threads` `Split` picks the unit's tile: a warpgroup above a `Wgmma` `Leaf`, a warp above an `Mma` one. The outermost one holds the accumulators and writes them out at its end.
 /// - `Alloc` gives a slot its storage in a space: shared tiles, one per stage of the `Pipeline` below, or a unit's registers.
 /// - `Pipeline` runs the tiles of its loop through a ring of `depth` stages: the asynchronous nodes of its body start a tile's copies `depth - 1` tiles ahead, and the rest of the body runs once they have landed.
 ///   A `Ws` one gives its asynchronous copies to one more warpgroup, which fills a stage once the units have freed it, `lag` steps after reading it; the units run the rest of the tree.
 /// - `StageAsync` copies the work-group's box of its slot into the stage by `engine`: one TMA box per 128-byte panel, or 16-byte `cp.async` chunks that the work-items share.
 /// - `PackAsync` copies the box element by element through the slot's access map, into rows along the slot's outer loop.
 /// - `Stage` fills its slot's box synchronously: from the slot's producer, a tree over the other slots that runs where the `Stage` stands, or else from global memory.
-/// - `LeafAsync` issues a group of `wgmma` over the staged tiles of its two slots, and leaves `lag` groups in flight.
-/// - `Mma` multiplies its two slots by `mma.sync` and folds the product into the unit's result by the kernel's reduction.
-/// Erasing the asynchrony (`StageAsync` and `PackAsync` to `Stage`, `LeafAsync` to `Mma`, `Pipeline` to a `Fixed` `Split`) gives the tree its value.
+/// - A `Wgmma` `Leaf` issues a group of `wgmma` over the staged tiles of the contraction's two operands, and leaves `lag` groups in flight.
+/// - An `Mma` `Leaf` multiplies them by `mma.sync` and folds the product into the unit's result by the kernel's reduction.
+/// Erasing the asynchrony (`StageAsync` and `PackAsync` to `Stage`, `Pipeline` to a `Fixed` `Split`) gives the tree its value.
 /// What the nodes do not say, the interpreter derives: a slot the kernel maps (`AamSlots`) is mapped where its copy lands or loads;
-/// an `Mma` reads an operand from registers or from a shared tile by the operand's space, and an `Mma` inside a producer leaves its product in the produced slot's space;
-/// a reduction with a statistic (`AamRed`) folds each product the `Mma` under the `Pipeline` takes from registers.
+/// an `Mma` `Leaf` reads an operand from registers or from a shared tile by the operand's space, and one inside a producer leaves its product in the produced slot's space;
+/// a reduction with a statistic (`AamRed`) folds each product the `Leaf` under the `Pipeline` takes from registers.
 
-/// What a kernel says of its slots: which ones it maps by its prologue, which ones are produced rather than read from global memory, and their producers' trees.
-lam AamSlots (N Rn: Nat): * = [«N; Bool», «N; Bool», «N; Tree (N, Rn)»];
+/// What a kernel says of its slots: which ones it maps by its prologue, which ones are produced rather than read from global memory, their producers' trees,
+/// the two operands of the kernel's contraction, and those of each producer's.
+lam AamSlots (N Rn: Nat): * = [«N; Bool», «N; Bool», «N; Tree (N, Rn)», [Idx N, Idx N], «N; [Idx N, Idx N]»];
 
-/// Whether `t` is an `Mma`, and its operands.
-lam aam_leaf {N Rn: Nat} (t: Tree (N, Rn)): [Bool, Idx N, Idx N] =
-    let z = core.idx 0 N 0;
+/// Whether `t` is an `Mma` `Leaf`.
+lam aam_leaf {N Rn: Nat} (t: Tree (N, Rn)): Bool =
     match t with
-        | Mma n => (tt, n#lhs, n#rhs)
-        | LeafAsync _ => (ff, z, z) | Split _ => (ff, z, z) | Alloc _ => (ff, z, z) | StageAsync _ => (ff, z, z)
-        | Pipeline _ => (ff, z, z) | PackAsync _ => (ff, z, z) | Stage _ => (ff, z, z)
-        | Leaf _ => (ff, z, z) | Reduce _ => (ff, z, z) | Switch _ => (ff, z, z);
+        | Leaf e => tree_engine e == 1
+        | Split _ => ff | Alloc _ => ff | StageAsync _ => ff | Pipeline _ => ff | PackAsync _ => ff | Stage _ => ff | Reduce _ => ff | Switch _ => ff;
 
 /// An engine as the certificate names it: 1 is TMA, 2 `cp.async` of 16 bytes into swizzled chunks, 3 `cp.async` of 4 bytes and 4 `cp.async` of 16 bytes into padded rows.
 lam aam_engine (e: Copy): Nat = match e with | Cp16 _ => 2 | Tma _ => 1 | Cp4 _ => 3 | Row16 _ => 4;
@@ -3696,14 +3669,14 @@ lam AamFacts (N Rn: Nat): * =
     [groups: Nat, units: Nat, pipe: «5; Nat», box: «N; «Rn; Nat»», staged: «N; Bool», leaf: «Rn; Nat»,
      engine: «N; Nat», unit: Nat, along: «Rn; Nat», grid: «Rn; Nat», role: «N; Nat»];
 
-lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Tree (N, Rn)») (cut blk: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed t): AamFacts (N, Rn) =
-    let go = λ (cut blk: «Rn; Nat», b: Tree (N, Rn)): AamFacts (N, Rn) = aam_facts @(N, Rn) (made, prods) (cut, blk, b);
+lam aam_facts {N Rn: Nat} (slots: AamSlots (N, Rn)) (cut blk: «Rn; Nat», t: Tree (N, Rn))@(core.pe.is_closed t): AamFacts (N, Rn) =
+    let (_, made, prods, (lhs, rhs), ops) = slots;
+    let go = λ (cut blk: «Rn; Nat», b: Tree (N, Rn)): AamFacts (N, Rn) = aam_facts @(N, Rn) slots (cut, blk, b);
     let at = λ (caps: «Rn; Nat», d: Nat, c: Nat): «Rn; Nat» = ‹e: Rn; core.select (core.idx2nat e == d, c, caps#e)›;
     let copy = λ (slot: Idx N, code: Nat, body: Tree (N, Rn)): AamFacts (N, Rn) =
         let (g, u, p, bx, sg, lf, en, un, al, gr, ro) = go (cut, blk, body);
         (g, u, p, bx#slot ← blk, sg#slot ← tt, lf, en#slot ← code, un, al, gr, ro);
     match t with
-        | LeafAsync _  => (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 128, ‹Rn; 1›, blk, ‹N; 0›)
         | Split n      =>
             let c   = cut#(core.idx 0 Rn (n#d));
             let res = match n#mode with
@@ -3725,22 +3698,23 @@ lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Tree (N, Rn)») (cut b
             let (g, u, _, bx, sg, lf, en, un, al, _, ro) = go (at (cut, n#d, n#ts), at (blk, n#d, n#ts), n#body);
             let place = match n#place with | Coop _ => 0 | Ws _ => 1;
             (g, u, (n#d, n#ts, n#depth, simt_up (c, n#ts), place), bx, sg, lf, en, un, al, blk, ro)
-        | Mma n        => (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 32, ‹Rn; 1›, blk, ‹N; 0›#(n#rhs) ← (0, 3)#(made#(n#lhs)))
         | PackAsync n  => copy (n#slot, aam_engine (n#engine), n#body)
         | Stage n      =>
             let (g, u, p, bx, sg, lf, en, un, al, gr, ro) = go (cut, blk, n#body);
-            let (is_leaf, _, rhs) = aam_leaf @(N, Rn) (prods#(n#slot));
             let ro = ro#(n#slot) ← 5;
-            let ro = (ro, ro#rhs ← 2)#(core.select (made#(n#slot), is_leaf, ff));
+            let ro = (ro, ro#((ops#(n#slot))#1₂) ← 2)#(core.select (made#(n#slot), aam_leaf @(N, Rn) (prods#(n#slot)), ff));
             (g, u, p, bx#(n#slot) ← blk, sg, lf, en, un, al, gr, ro)
-        | Leaf _       => (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 0, ‹Rn; 1›, blk, ‹N; 0›)
+        | Leaf e       =>
+            let mma = (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 32, ‹Rn; 1›, blk, ‹N; 0›#rhs ← (0, 3)#(made#lhs));
+            let wg  = (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 128, ‹Rn; 1›, blk, ‹N; 0›);
+            ((1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 0, ‹Rn; 1›, blk, ‹N; 0›), mma, wg)#(core.idx 0 3 (tree_engine e))
         | Reduce n     => go (cut, blk, n#body)
         | Switch n     => go (cut, blk, n#big);
 
 /// The protocol certificate of a kernel that runs a `Tree` through `aam_run`: everything its synchronization depends on.
 /// `extent`, `grid` and `tile` are the loops' extents, the work-group's tile of them and its box at a copy, `rows × cols` a slot's box of elements of `esz` bytes;
 /// each of `blocks` fills starts `chunks` copies by the slots' `engine`s and expects `tx_bytes` on its stage's mbarrier, `ahead` tiles before the leaf that reads it, which leaves `lag` groups in flight;
-/// `smem` are the bytes of shared memory, and `fenced` says that the `LeafAsync` publishes the `mapped` tiles first.
+/// `smem` are the bytes of shared memory, and `fenced` says that the `Wgmma` `Leaf` publishes the `mapped` tiles first.
 /// A work-group has `consumers` units of `unit` work-items, `along#d` of them along loop `d`, and `merge` says that the kernel's write accumulates into an output that starts at the reduction's identity.
 /// `order` is what the reduction's combiner permits: 0 its own fold order, 1 a fixed reassociation, 2 also arrival order.
 /// `role` is a slot's role as in `AamFacts`, and `feed` the loop a producer's `Mma` reduces, or 0.
@@ -3764,8 +3738,8 @@ lam aam_bytes (code role nr nc esz: Nat): Nat =
 
 /// The certificate of `t` over loops of extents `Sr`, slot `i` holding rows along loop `outer#i` and elements of `esz` bytes along `inner#i`, run by `groups` work-groups or, if 0, one per tile.
 anx lam aam_cert {N Rn: Nat} (Sr: «Rn; Nat», outer inner: «N; Nat», esz: Nat, merge: Bool, order groups: Nat) (slots: AamSlots (N, Rn)) (t: Tree (N, Rn)): AamCert (N, Rn) =
-    let (mapped, made, prods) = slots;
-    let (tiles, units, pipe, boxes, on, leaf, engine, unit, along, grid, role) = aam_facts @(N, Rn) (made, prods) (Sr, Sr, t);
+    let (mapped, _, _, _, _) = slots;
+    let (tiles, units, pipe, boxes, on, leaf, engine, unit, along, grid, role) = aam_facts @(N, Rn) slots (Sr, Sr, t);
     let feed   = aam_sum @N ‹i: N; core.select (role#i == 2, inner#i, 0)›;
     let (d, ts, depth, blocks, place) = pipe;
     let ws     = place == 1;
@@ -3858,7 +3832,7 @@ nom AamView (T: *) = [
 ];
 
 /// Runs `sched` as the work-item `item` of the work-group `group` of a kernel that contracts two slots over loops of extents `Sr`, the last two outputs `(m, n)` and the reduction `k`,
-/// by `wgmma_op` under a `LeafAsync` and `mma_op` under an `Mma`.
+/// by `wgmma_op` at a `Wgmma` `Leaf` and `mma_op` at an `Mma` one.
 /// TMA copies slot `i` through `maps#i`, with rows along loop `outer#i` and 128-byte runs along `inner#i`; `cp.async` copies from `ptrs#i` at loop coordinates,
 /// and a pack asks `packs#i` for what it takes of a column once and for each element's pointer; `pro` is what the kernel maps a slot by.
 /// `slots` says which slots `pro` maps and which are produced; `post` turns a product at loop coordinates into the element of a produced slot, and `red` is the kernel's reduction.
@@ -3877,7 +3851,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     : [GlobalM, SharedM] =
     let esz    = core.trait.size T;
     let cert   = aam_cert @(N, Rn) (Sr, outer, inner, esz, merge, order, groups) slots sched;
-    let (_, made, prods) = slots;
+    let (_, made, _, (lhs, rhs), ops) = slots;
     let (stateful, stat0, _, _, _, fin) = red;
     let cert   = refly.check (aam_check @(N, Rn) Ro cert == 0, cert, "gpu.aam_run: the tree's certificate fails gpu.aam_check");
     let (G, NT, units, _, _, axis, step, blocks, S, ahead, lag, _, nrs, ncs, _, mapped, _, tx_bytes, _, fenced, _, engines, unit, along, grid, _, _, roles, feed, ws) = cert;
@@ -3973,7 +3947,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                 core.select (core.icmp.e (e, ni), core.nat.mul (core.nat.div (in_grp, grp_m), BN),
                 core.select (is_lead e, core.nat.mul (lead_at e, grid#e), core.nat.mul (run, grid#e))))›;
 
-    let exec_leaf_async = λ (lhs rhs: Idx N) (st: State): Out =
+    let exec_leaf_async = λ (st: State): Out =
         let a   = (st#views)#lhs;
         let b   = (st#views)#rhs;
         let bkm = inner#rhs == Ro;
@@ -3988,7 +3962,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
             (m1, m3, (acc#(core.idx 0 WM 0) ← core.bitcast «WN; «4; math.F32»» row, st#stat, st#sums));
         ((λ (_: []): Out = skip st, mma)#(st#phase == 2)) ();
 
-    let exec_leaf = λ (lhs rhs: Idx N) (st: State): Out =
+    let exec_leaf = λ (st: State): Out =
         let a   = (st#views)#lhs;
         let b   = (st#views)#rhs;
         let bkm = inner#rhs == Ro;
@@ -4239,22 +4213,18 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     let mapk       = λ (slot: Idx N, k: Body): Body = ((λ (): Body = k, λ (): Body = exec_map (slot, k))#(mapped#slot)) ();
     let exec_space = λ (slot: Idx N, space: Space, k: Body): Body = match space with | Shared _ => exec_alloc (slot, k) | Regs _ => k;
     let exec_stage = λ (slot: Idx N, k: Body): Body =
-        let (_, _, rhs) = aam_leaf @(N, Rn) (prods#slot);
-        ((λ (): Body = exec_load (slot, k), λ (): Body = exec_feed (rhs, k))#(made#slot)) ();
-    let exec_mul   = λ (lhs rhs: Idx N): Body =
-        ((λ (): Body = exec_leaf (lhs, rhs), λ (): Body = exec_scan (exec_leaf_reg rhs))#(roles#lhs == 4)) ();
+        ((λ (): Body = exec_load (slot, k), λ (): Body = exec_feed ((ops#slot)#1₂, k))#(made#slot)) ();
+    let exec_mul   = ((λ (): Body = exec_leaf, λ (): Body = exec_scan (exec_leaf_reg rhs))#(roles#lhs == 4)) ();
 
     lam eval (node: Tree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
-            | LeafAsync n  => exec_leaf_async (n#lhs, n#rhs)
             | Split n      => exec_split (n#d, n#ts, n#mode, eval (n#body))
             | Alloc n      => exec_space (n#slot, n#space, eval (n#body))
             | StageAsync n => exec_copy (n#slot, n#engine, ff, mapk (n#slot, eval (n#body)))
             | Pipeline n   => exec_pipeline (n#d, n#ts, n#depth, n#place, eval (n#body))
-            | Mma n        => exec_mul (n#lhs, n#rhs)
             | PackAsync n  => exec_copy (n#slot, n#engine, tt, mapk (n#slot, eval (n#body)))
             | Stage n      => exec_stage (n#slot, eval (n#body))
-            | Leaf n       => refly.check (simt_never n, skip, "Aam: a tree of gpu.aam_run multiplies by Mma or LeafAsync")
+            | Leaf e       => refly.check (tree_engine e != 0, (skip, exec_mul, exec_leaf_async)#(core.idx 0 3 (tree_engine e)), "Aam: a Leaf of gpu.aam_run multiplies by Mma or Wgmma")
             | Reduce n     => refly.check (simt_never n, skip, "Aam: a tree of gpu.aam_run has no Reduce")
             | Switch n     => refly.check (simt_never n, skip, "Aam: a tree of gpu.aam_run has no Switch");
 
@@ -4309,7 +4279,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
 /// that copies both slots by TMA in steps of `BK` along `k`.
 lam aam_wgmma_at (place: Place) (BM BN BK stages: Nat): Tree (2, 3) =
     let T = Tree (2, 3);
-    let t = T#StageAsync (0₂, Copy#Tma, T#StageAsync (1₂, Copy#Tma, T#LeafAsync (0₂, 1₂)));
+    let t = T#StageAsync (0₂, Copy#Tma, T#StageAsync (1₂, Copy#Tma, T#Leaf Engine#Wgmma));
     let t = T#Pipeline (2, BK, stages, place, t);
     let t = T#Alloc (0₂, Space#Shared, T#Alloc (1₂, Space#Shared, T#Split (0, 64, tensor.SplitMode#Threads, t)));
     T#Split (0, BM, tensor.SplitMode#Grid, T#Split (1, BN, tensor.SplitMode#Grid, t));
@@ -4322,7 +4292,7 @@ anx lam aam_wgmma_ws_tree (BM BN BK stages: Nat): Tree (2, 3) = aam_wgmma_at Pla
 /// With `K < extent of k`, the work-groups split the reduction into runs of `K`.
 anx lam aam_mma_tree (BM BN BK WY WX stages K: Nat, pack_b split: Bool): Tree (2, 4) =
     let T = Tree (2, 4);
-    let t = T#Mma (0₂, 1₂);
+    let t = T#Leaf Engine#Mma;
     let t = (T#StageAsync (1₂, Copy#Cp16, t), T#PackAsync (1₂, Copy#Cp4, t))#(pack_b);
     let t = T#StageAsync (0₂, Copy#Cp16, t);
     let t = T#Pipeline (3, BK, stages, Place#Coop, t);
@@ -4336,7 +4306,7 @@ anx lam aam_mma_tree (BM BN BK WY WX stages K: Nat, pack_b split: Bool): Tree (2
 /// and a `Pipeline` of `stages` copies `BK` rows of slot 1 and slot 2 a step into padded rows.
 anx lam aam_attn_tree (BM BK stages: Nat): Tree (4, 5) =
     let T = Tree (4, 5);
-    let t = T#Stage (3₄, T#Mma (3₄, 2₄));
+    let t = T#Stage (3₄, T#Leaf Engine#Mma);
     let t = T#StageAsync (1₄, Copy#Row16, T#StageAsync (2₄, Copy#Row16, t));
     let t = T#Alloc (3₄, Space#Regs, T#Pipeline (3, BK, stages, Place#Coop, t));
     let t = T#Split (1, 16, tensor.SplitMode#Threads, T#Alloc (0₄, Space#Regs, T#Stage (0₄, t)));
@@ -4354,16 +4324,18 @@ anx lam simt_cell_tree {N: Nat} (Rn Ro: Nat) (tiles: «Rn; Nat», NT: Nat): Tree
     let t   = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (d, 1, tensor.SplitMode#Threads, t))#(core.select (out d, 1 < tiles#d, ff))) (‹d: Rn; d›, t);
     vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, sp (d, tiles#d, tensor.SplitMode#Grid, t))#(out d)) (‹d: Rn; d›, t);
 
-/// The slots of a kernel that produces none of them and maps those of `mapped`.
+/// The slots of a kernel that contracts slot 0 with slot 1, produces none of them and maps those of `mapped`.
 anx lam aam_inputs {N Rn: Nat} (mapped: «N; Bool»): AamSlots (N, Rn) =
     let T = Tree (N, Rn);
-    (mapped, ‹N; ff›, ‹N; T#Mma (core.idx 0 N 0, core.idx 0 N 0)›);
+    let z = core.idx 0 N 0;
+    (mapped, ‹N; ff›, ‹N; T#Leaf Engine#Mma›, (z, core.idx 0 N 1), ‹N; (z, z)›);
 
-/// The slots of `aam_attn_tree`: the inputs, mapped if `map`, and slot 3 as the contraction of slot 0 and slot 1.
+/// The slots of `aam_attn_tree`: the inputs, mapped if `map`, slot 3 as the contraction of slot 0 and slot 1, and the kernel's contraction of slot 3 and slot 2.
 anx lam aam_attn_slots (map: Bool): AamSlots (4, 5) =
     let T = Tree (4, 5);
-    let d = T#Mma (0₄, 0₄);
-    ((map, map, map, ff), (ff, ff, ff, tt), (d, d, d, T#Mma (0₄, 1₄)));
+    let d = T#Leaf Engine#Mma;
+    let z = (0₄, 0₄);
+    ((map, map, map, ff), (ff, ff, ff, tt), (d, d, d, d), (3₄, 2₄), (z, z, z, (0₄, 1₄)));
 
 /// A reduction without a statistic: a sum.
 anx lam aam_red_sum (_: []): AamRed =
