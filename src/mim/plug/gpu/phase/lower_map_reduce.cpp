@@ -1,5 +1,6 @@
 #include "mim/plug/gpu/phase/lower_map_reduce.h"
 
+#include <charconv>
 #include <cmath>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <mim/check.h>
 #include <mim/driver.h>
 #include <mim/lam.h>
+#include <mim/plugin.h>
 #include <mim/rewrite.h>
 
 #include <mim/plug/affine/affine.h>
@@ -695,6 +697,16 @@ std::optional<const Def*> mac_prologue_a(World& w, Lam* global_comb, const Def* 
     return g;
 }
 
+/// Whether the device `-X nvptx:sm=<cc>` names, e.g. `86` or `90a`, has compute capability @p cc; any device does if
+/// none is named.
+bool target_has(World& w, nat_t cc) {
+    std::string_view sm = arg_value(w.driver().args("nvptx"), "sm").value_or("");
+    if (sm.starts_with("sm_")) sm.remove_prefix(3);
+    nat_t have   = 0;
+    auto [_, ec] = std::from_chars(sm.data(), sm.data() + sm.size(), have);
+    return ec != std::errc() || have >= cc;
+}
+
 std::optional<TcPlan> plan_tc_contraction(World& w,
                                           const btensor::MapRedPost& mr,
                                           nat_t nis,
@@ -708,6 +720,8 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
         return std::nullopt;
     };
     if (!w.driver().arg_nat("gpu", "pe-tc").value_or(1)) return reject("disabled");
+    // `mma.sync … m16n8k16` and `cp.async`.
+    if (!target_has(w, 80)) return reject("target");
     if (nis != 2 || ro < 2 || rr != 1) return reject("ranks");
     auto [Ta, Tb] = mr.Tis->projs<2>();
     bool is_f16   = math::isa_f(Ta) == 16 && math::isa_f(Tb) == 16;
@@ -1286,6 +1300,8 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
         return std::nullopt;
     };
     if (!w.driver().arg_nat("gpu", "pe-wgmma").value_or(1)) return reject("disabled");
+    // `wgmma` and TMA.
+    if (!target_has(w, 90)) return reject("target");
     if (nis != 2 || ro != 2 || rr != 1) return reject("ranks");
 
     auto [Ta, Tb] = mr.Tis->projs<2>();
@@ -4597,7 +4613,9 @@ const Def* LowerMapReduce::lower_rows(const App* app) {
 
 void LowerMapReduce::fold_attn() {
     auto& w = old_world();
-    if (!w.driver().arg_nat("gpu", "attn").value_or(1) || !w.driver().arg_nat("gpu", "tf32").value_or(0)) return;
+    if (!w.driver().arg_nat("gpu", "attn").value_or(1) || !w.driver().arg_nat("gpu", "tf32").value_or(0)
+        || !target_has(w, 80))
+        return;
     auto map_reduce = [&](const Def* def) -> const App* {
         auto app = def ? def->isa<App>() : nullptr;
         return app && kernels_.contains(app) && Axm::isa<btensor::map_reduce_post>(app) ? app : nullptr;
