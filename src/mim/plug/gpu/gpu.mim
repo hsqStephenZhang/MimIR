@@ -3462,6 +3462,7 @@ lam cu_frag_store (NV4: Nat) (fin: [math.F32, math.F32] → math.F32)
 /// - A `Threads` `Split` picks the unit's tile: a warpgroup above a `LeafAsync`, a warp above a `Leaf`. The outermost one holds the accumulators and writes them out at its end.
 /// - `Alloc` gives a slot its storage in a space: shared tiles, one per stage of the `Pipeline` below, or a unit's registers.
 /// - `Pipeline` runs the tiles of its loop through a ring of `depth` stages: the asynchronous nodes of its body start a tile's copies `depth - 1` tiles ahead, and the rest of the body runs once they have landed.
+///   A `Ws` one gives its asynchronous copies to one more warpgroup, which fills a stage once the units have freed it, `lag` steps after reading it; the units run the rest of the tree.
 /// - `StageAsync` copies the work-group's box of its slot into the stage by `engine`: one TMA box per 128-byte panel, or 16-byte `cp.async` chunks that the work-items share.
 /// - `PackAsync` copies the box element by element through the slot's access map, into rows along the slot's outer loop.
 /// - `Stage` fills its slot's box synchronously: from the slot's producer, a tree over the other slots that runs where the `Stage` stands, or else from global memory.
@@ -3510,12 +3511,12 @@ lam aam_leaf {N Rn: Nat} (t: Aam (N, Rn)): [Bool, Idx N, Idx N] =
 /// An engine as the certificate names it: 1 is TMA, 2 `cp.async` of 16 bytes into swizzled chunks, 3 `cp.async` of 4 bytes and 4 `cp.async` of 16 bytes into padded rows.
 lam aam_engine (e: AamEngine): Nat = match e with | Cp16 _ => 2 | Tma _ => 1 | Cp4 _ => 3 | Row16 _ => 4;
 
-/// What a tree says, given which slots are `made` by the producers `prods`: its work-groups and units, its `Pipeline` as `(loop, step, depth, tiles)`, the work-group's box at each slot's copy,
+/// What a tree says, given which slots are `made` by the producers `prods`: its work-groups and units, its `Pipeline` as `(loop, step, depth, tiles, place)` with place 1 for `Ws`, the work-group's box at each slot's copy,
 /// the extents of the leaf's loops, each slot's engine, the work-items of a unit, the units along each loop and the work-group's tile,
 /// and each slot's role: 1 an input in registers, 4 a produced slot in registers, 2 the tile a producer's `Leaf` multiplies registers by, 3 the tile a `Leaf` multiplies a produced slot by,
 /// 5 a `Stage` outside registers, 0 a leaf's shared tile.
 lam AamFacts (N Rn: Nat): * =
-    [groups: Nat, units: Nat, pipe: «4; Nat», box: «N; «Rn; Nat»», staged: «N; Bool», leaf: «Rn; Nat»,
+    [groups: Nat, units: Nat, pipe: «5; Nat», box: «N; «Rn; Nat»», staged: «N; Bool», leaf: «Rn; Nat»,
      engine: «N; Nat», unit: Nat, along: «Rn; Nat», grid: «Rn; Nat», role: «N; Nat»];
 
 lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Aam (N, Rn)») (cut blk: «Rn; Nat», t: Aam (N, Rn))@(core.pe.is_closed t): AamFacts (N, Rn) =
@@ -3525,7 +3526,7 @@ lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Aam (N, Rn)») (cut bl
         let (g, u, p, bx, sg, lf, en, un, al, gr, ro) = go (cut, blk, body);
         (g, u, p, bx#slot ← blk, sg#slot ← tt, lf, en#slot ← code, un, al, gr, ro);
     match t with
-        | LeafAsync _  => (1, 1, ‹4; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 128, ‹Rn; 1›, blk, ‹N; 0›)
+        | LeafAsync _  => (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 128, ‹Rn; 1›, blk, ‹N; 0›)
         | Split n      =>
             let c   = cut#(core.idx 0 Rn (n#d));
             let res = match n#mode with
@@ -3545,8 +3546,9 @@ lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Aam (N, Rn)») (cut bl
         | Pipeline n   =>
             let c = cut#(core.idx 0 Rn (n#d));
             let (g, u, _, bx, sg, lf, en, un, al, _, ro) = go (at (cut, n#d, n#ts), at (blk, n#d, n#ts), n#body);
-            (g, u, (n#d, n#ts, n#depth, simt_up (c, n#ts)), bx, sg, lf, en, un, al, blk, ro)
-        | Leaf n       => (1, 1, ‹4; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 32, ‹Rn; 1›, blk, ‹N; 0›#(n#rhs) ← (0, 3)#(made#(n#lhs)))
+            let place = match n#place with | Coop _ => 0 | Ws _ => 1;
+            (g, u, (n#d, n#ts, n#depth, simt_up (c, n#ts), place), bx, sg, lf, en, un, al, blk, ro)
+        | Leaf n       => (1, 1, ‹5; 0›, ‹N; ‹Rn; 0››, ‹N; ff›, cut, ‹N; 0›, 32, ‹Rn; 1›, blk, ‹N; 0›#(n#rhs) ← (0, 3)#(made#(n#lhs)))
         | PackAsync n  => copy (n#slot, aam_engine (n#engine), n#body)
         | Stage n      =>
             let (g, u, p, bx, sg, lf, en, un, al, gr, ro) = go (cut, blk, n#body);
@@ -3562,11 +3564,12 @@ lam aam_facts {N Rn: Nat} (made: «N; Bool», prods: «N; Aam (N, Rn)») (cut bl
 /// A work-group has `consumers` units of `unit` work-items, `along#d` of them along loop `d`, and `merge` says that the kernel's write accumulates into an output that starts at the reduction's identity.
 /// `order` is what the reduction's combiner permits: 0 its own fold order, 1 a fixed reassociation, 2 also arrival order.
 /// `role` is a slot's role as in `AamFacts`, and `feed` the loop a producer's `Leaf` reduces, or 0.
+/// With `ws` a warpgroup of its own issues the copies, `ahead` fills at most before the units free a stage, and meets the units only at each stage's full and empty mbarriers.
 anx lam AamCert (N Rn: Nat): * =
     [grid_x: Nat, block_x: Nat, consumers: Nat, extent: «Rn; Nat», tile: «Rn; Nat», axis: Nat, step: Nat, blocks: Nat,
      stages: Nat, ahead: Nat, lag: Nat, esz: Nat, rows: «N; Nat», cols: «N; Nat», staged: «N; Bool», mapped: «N; Bool»,
      chunks: Nat, tx_bytes: Nat, smem: Nat, fenced: Bool, leaf: «Rn; Nat»,
-     engine: «N; Nat», unit: Nat, along: «Rn; Nat», grid: «Rn; Nat», merge: Bool, order: Nat, role: «N; Nat», feed: Nat];
+     engine: «N; Nat», unit: Nat, along: «Rn; Nat», grid: «Rn; Nat», merge: Bool, order: Nat, role: «N; Nat», feed: Nat, ws: Bool];
 
 lam aam_sum {N: Nat} (xs: «N; Nat»): Nat = vec.fold.r @(Nat, Nat) @N (λ (x: Nat, n: Nat): Nat = core.nat.add (n, x)) (xs, 0);
 lam aam_all {N: Nat} (bs: «N; Bool»): Bool = vec.fold.r @(Bool, Bool) @N (λ (b: Bool, r: Bool): Bool = core.select (b, r, ff)) (bs, tt);
@@ -3584,26 +3587,28 @@ anx lam aam_cert {N Rn: Nat} (Sr: «Rn; Nat», outer inner: «N; Nat», esz: Nat
     let (mapped, made, prods) = slots;
     let (groups, units, pipe, boxes, on, leaf, engine, unit, along, grid, role) = aam_facts @(N, Rn) (made, prods) (Sr, Sr, t);
     let feed   = aam_sum @N ‹i: N; core.select (role#i == 2, inner#i, 0)›;
-    let (d, ts, depth, blocks) = pipe;
+    let (d, ts, depth, blocks, place) = pipe;
+    let ws     = place == 1;
+    let lag    = core.select (core.select (1 < depth, unit == 128, ff), 1, 0);
     let nr     = ‹i: N; (boxes#i)#(core.idx 0 Rn (outer#i))›;
     let nc     = ‹i: N; (boxes#i)#(core.idx 0 Rn (inner#i))›;
     let bytes  = ‹i: N; aam_bytes (engine#i, role#i, nr#i, nc#i, esz)›;
     let tma    = aam_any @N ‹i: N; engine#i == 1›;
     let tx     = aam_sum @N ‹i: N; core.select (engine#i == 1, bytes#i, 0)›;
     let chunks = aam_sum @N ‹i: N; aam_chunks (engine#i, nr#i, nc#i, esz)›;
-    let smem   = core.nat.mul (depth, core.nat.add (aam_sum @N bytes, core.select (tma, 8, 0)));
+    let smem   = core.nat.mul (depth, core.nat.add (aam_sum @N bytes, core.select (tma, core.select (ws, 16, 8), 0)));
     let fenced = aam_any @N mapped;
-    (groups, core.nat.mul (units, unit), units, Sr, boxes#(core.idx 0 N 0), d, ts, blocks,
-     depth, core.nat.sub (depth, 1), core.select (core.select (1 < depth, unit == 128, ff), 1, 0), esz, nr, nc, on, mapped,
-     chunks, tx, smem, fenced, leaf, engine, unit, along, grid, merge, order, role, feed);
+    (groups, core.nat.add (core.nat.mul (units, unit), core.select (ws, 128, 0)), units, Sr, boxes#(core.idx 0 N 0), d, ts, blocks,
+     depth, core.nat.sub (depth, core.select (ws, lag, 1)), lag, esz, nr, nc, on, mapped,
+     chunks, tx, smem, fenced, leaf, engine, unit, along, grid, merge, order, role, feed, ws);
 
 /// The rules a certificate breaks, as a bit mask; 0 accepts it.
-/// - 1: the tiles are whole 128-byte rows for TMA and whole 16-byte chunks for `cp.async`, and fit the shared memory of a work-group together with the mbarriers.
+/// - 1: the tiles are whole 128-byte rows for TMA and whole 16-byte chunks for `cp.async`, and fit the shared memory of a work-group together with the mbarriers, a full and with `ws` an empty one a stage.
 /// - 2: a fill expects the bytes of its TMA copies, within an mbarrier's count, and starts the copies its engines take.
-/// - 4: a stage's next fill arrives after the previous one was waited for.
+/// - 4: a stage's next fill arrives after the previous one was waited for; with `ws` a stage is freed `lag` steps after it was read and the copies run `depth - lag` fills ahead.
 /// - 8: a stage is filled again after the leaf that read it has retired: a `wgmma` group may stay in flight, an `mma.sync` has none.
 /// - 16: a mapped tile is a TMA-staged one that is published before it is read, a tile of padded rows whose chunks the work-items that copied them map before the work-group's barrier, or held rows.
-/// - 32: the work-items are whole units, warpgroups of 64 rows each or warps of 16 × 16 tiles that tile the work-group's.
+/// - 32: the work-items are whole units, warpgroups of 64 rows each or warps of 16 × 16 tiles that tile the work-group's, and with `ws` one more warpgroup that copies.
 /// - 64: the work-groups are the tiles of the loops.
 /// - 128: a copy is a TMA box of 128-byte rows for a `wgmma`, or `cp.async` chunks that the work-items share evenly for an `mma.sync`.
 /// - 256: the loops are positive and countable in 32 bits, and the `Pipeline` steps along the reduction by what its leaf multiplies, with a tile for each fill it starts ahead.
@@ -3611,8 +3616,9 @@ anx lam aam_cert {N Rn: Nat} (Sr: «Rn; Nat», outer inner: «N; Nat», esz: Nat
 /// - 1024: with a produced slot, one input and the produced slot are in registers, the producer's `Leaf` multiplies the input's whole 16-column steps by one tile of padded rows of as many columns,
 ///   the `Leaf` multiplies the produced slot by one tile of padded rows of whole 32-column groups, both tiles hold the `Pipeline`'s step of whole 8 rows, and a warp takes 16 rows;
 ///   without one, no slot is in registers or in padded rows, and no `Stage` fills shared memory.
+/// - 2048: a `Ws` Pipeline's units are warpgroups that run `wgmma`, and its copies are TMA boxes.
 anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
-    let (grid_x, block_x, consumers, extent, tile, axis, step, blocks, S, ahead, lag, esz, nr, nc, on, pk, chunks, tx, smem, fenced, leaf, engine, unit, along, grid, merge, order, role, feed) = c;
+    let (grid_x, block_x, consumers, extent, tile, axis, step, blocks, S, ahead, lag, esz, nr, nc, on, pk, chunks, tx, smem, fenced, leaf, engine, unit, along, grid, merge, order, role, feed, ws) = c;
     let bit   = λ (ok: Bool, b: Nat): Nat = core.select (ok, 0, b);
     let C     = core.nat.div (128, esz);
     let E     = core.nat.div (16, esz);
@@ -3623,17 +3629,17 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
     let tma   = aam_any @N ‹i: N; engine#i == 1›;
     let bytes = ‹i: N; aam_bytes (engine#i, role#i, nr#i, nc#i, esz)›;
     let count = λ (r: Nat): Nat = aam_sum @N ‹i: N; core.select (role#i == r, 1, 0)›;
-    let r1    = aam_all @3 (smem == core.nat.mul (S, core.nat.add (aam_sum @N bytes, core.select (tma, 8, 0))), smem <= smem_max,
+    let r1    = aam_all @3 (smem == core.nat.mul (S, core.nat.add (aam_sum @N bytes, core.select (tma, core.select (ws, 16, 8), 0))), smem <= smem_max,
                             aam_all @N ‹i: N; core.nat.rem (bytes#i, core.select (engine#i == 1, 128, 16)) == 0›);
     let r2    = aam_all @3 (tx == aam_sum @N ‹i: N; core.select (engine#i == 1, bytes#i, 0)›, core.select (tma, core.select (0 < tx, tx < 1048576, ff), tt),
                             chunks == aam_sum @N ‹i: N; aam_chunks (engine#i, nr#i, nc#i, esz)›);
-    let r3    = aam_all @2 (1 < S, core.nat.add (ahead, 1) == S);
+    let r3    = core.select (ws, aam_all @2 (core.nat.add (lag, 1) <= S, core.nat.add (ahead, lag) == S), aam_all @2 (1 < S, core.nat.add (ahead, 1) == S));
     let r4    = aam_all @2 (core.nat.add (ahead, lag) <= S, lag <= core.select (wg, 1, 0));
     let r5    = aam_all @N ‹i: N; core.select (pk#i, core.select (engine#i == 1, core.select (nc#i == C, fenced, ff), core.select (engine#i == 4, tt, role#i == 1)), tt)›;
     let r6wg  = aam_all @4 (leaf#mi == 64, core.nat.mul (consumers, 64) == tile#mi, along#ni == 1, aam_all @3 (leaf#ni == tile#ni, tile#ni <= 256, core.nat.rem (tile#ni, 8) == 0));
     let r6w   = aam_all @5 (0 < leaf#mi, core.nat.rem (leaf#mi, 16) == 0, 0 < leaf#ni, core.nat.rem (leaf#ni, core.select (feed == 0, 16, 32)) == 0,
                             aam_all @2 (core.nat.mul (along#mi, leaf#mi) == tile#mi, core.nat.mul (along#ni, leaf#ni) == tile#ni));
-    let r6    = aam_all @5 (block_x == core.nat.mul (consumers, unit), 0 < consumers, block_x <= 1024, consumers == core.nat.mul (along#mi, along#ni),
+    let r6    = aam_all @5 (block_x == core.nat.add (core.nat.mul (consumers, unit), core.select (ws, 128, 0)), 0 < consumers, block_x <= 1024, consumers == core.nat.mul (along#mi, along#ni),
                             core.select (wg, r6wg, core.select (unit == 32, r6w, ff)));
     let r7    = grid_x == vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, n: Nat): Nat = core.nat.mul (n, simt_up (extent#e, grid#e))) (‹e: Rn; e›, 1);
     let r8    = aam_all @3 (core.nat.mul (E, esz) == 16, core.nat.mul (C, esz) == 128,
@@ -3646,7 +3652,7 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
                                 core.select (engine#i == 1, tm, core.select (engine#i == 2, cp, core.select (engine#i == 3, pa, core.select (engine#i == 4, rw, core.select (on#i, ff, tt)))))›);
     let r9    = aam_all @4 (aam_all @Rn ‹e: Rn; core.select (0 < extent#e, extent#e < 2147483648, ff)›, axis == Ro,
                             core.select (wg, core.nat.mul (step, esz) == 128, core.select (0 < step, core.nat.rem (step, core.select (feed == 0, core.nat.mul (2, E), 8)) == 0, ff)),
-                            core.select (ahead <= blocks, blocks == simt_up (grid#ki, step), ff));
+                            core.select (core.select (ws, tt, ahead <= blocks), blocks == simt_up (grid#ki, step), ff));
     let r10   = aam_all @3 (core.select (grid#ki < extent#ki, aam_all @3 (merge, core.nat.rem (extent#ki, grid#ki) == 0, core.nat.rem (grid#ki, step) == 0), tt),
                             core.select (merge, order == 2, tt), 0 < order);
     let fed   = aam_all @4 (aam_all @5 (count 1 == 1, count 2 == 1, count 3 == 1, count 4 == 1, count 5 == 0), core.select (unit == 32, core.select (esz == 4, leaf#mi == 16, ff), ff), feed != axis,
@@ -3655,7 +3661,8 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
                                               core.select (role#i == 3, aam_all @3 (engine#i == 4, nr#i == step, nc#i == tile#ni), tt)))›);
     let plain = aam_all @N ‹i: N; core.select (role#i == 0, engine#i != 4, ff)›;
     let r11   = core.select (feed == 0, plain, fed);
-    aam_sum @11 (bit (r1, 1), bit (r2, 2), bit (r3, 4), bit (r4, 8), bit (r5, 16), bit (r6, 32), bit (r7, 64), bit (r8, 128), bit (r9, 256), bit (r10, 512), bit (r11, 1024));
+    let r12   = core.select (ws, core.select (wg, aam_all @N ‹i: N; engine#i <= 1›, ff), tt);
+    aam_sum @12 (bit (r1, 1), bit (r2, 2), bit (r3, 4), bit (r4, 8), bit (r5, 16), bit (r6, 32), bit (r7, 64), bit (r8, 128), bit (r9, 256), bit (r10, 512), bit (r11, 1024), bit (r12, 2048));
 
 /// A slot as the nodes below its `Alloc` see it: `depth` tiles of `rows × cols` elements, of which a copy filled `turn`.
 /// A packed slot keeps what a work-item's column takes of the access map in `pre`, valid if `ok`.
@@ -3692,7 +3699,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     let (_, made, prods) = slots;
     let (stateful, stat0, _, _, _, fin) = red;
     let cert   = refly.check (aam_check @(N, Rn) Ro cert == 0, cert, "gpu.aam_run: the tree's certificate fails gpu.aam_check");
-    let (_, NT, _, _, _, axis, step, blocks, S, ahead, lag, _, nrs, ncs, _, mapped, _, tx_bytes, _, fenced, _, engines, unit, along, grid, _, _, roles, feed) = cert;
+    let (_, NT, units, _, _, axis, step, blocks, S, ahead, lag, _, nrs, ncs, _, mapped, _, tx_bytes, _, fenced, _, engines, unit, along, grid, _, _, roles, feed, ws) = cert;
     let C      = core.nat.div (128, esz);
     let E      = core.nat.div (16, core.trait.size T);
     let mi     = core.idx 0 Rn (core.nat.sub (Ro, 2));
@@ -3720,7 +3727,8 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     let frags  = λ (acc: Acc): Frags = ‹q: NV4; ‹h: 4; (acc#(core.idx 0 WM 0))#(core.idx 0 WN (core.nat.add (core.nat.mul (4, core.idx2nat q), core.idx2nat h)))››;
     let unfrag = λ (o: Frags): Acc = ‹WM; ‹n: WN; (o#(core.idx 0 NV4 (core.nat.div (core.idx2nat n, 4))))#(core.idx 0 4 (core.nat.rem (core.idx2nat n, 4)))››;
     let f32    = λ (x: math.F32): math.F32 = core.bitcast math.F32 (pro (core.bitcast T x));
-    let issuer = core.ncmp.e (item, 0);
+    let CT     = core.nat.mul (units, unit);
+    let issuer = core.ncmp.e (item, core.select (ws, CT, 0));
     let warp   = core.nat.div (item, 32);
     let lane   = core.nat.rem (item, 32);
     let to_i32 = λ (n: Nat): I32 = core.conv.u i32 (core.bitcast I64 n);
@@ -3730,8 +3738,9 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     // `phase` is 1 while the stage `turn` fills and 2 while the body computes from it; `uy` and `ux` are the unit along `m` and `n`, `bound` says that a `Threads` `Split` above holds the accumulators,
     // and `dirty` that a mapping wrote a tile no one published yet; `phase` 3 is between a fill's landing and the work-group's barrier.
     // `held` and `mid` are the registers of an input and of a produced slot, `stat` and `sums` the reduction's statistics and sums of the unit's rows.
+    // With `ws`, each role runs the whole tree from its root once per step `nth` of the `Pipeline`, and phase 4 writes the unit's results out.
     let State  = [ax: Axes, blk: Axes, views: Views, gm: GlobalM, sm: SharedM, acc: Acc, phase: Nat, turn: Nat, uy: Nat, ux: Nat, bars: Bars, dirty: Bool, bound: Bool,
-                  held: Held, mid: Mid, stat: Pair, sums: Pair];
+                  held: Held, mid: Mid, stat: Pair, sums: Pair, nth: Nat];
     let Out    = [GlobalM, SharedM, Regs];
     let Body   = State → Out;
     let mems   = λ (st: State, g: GlobalM, h: SharedM, (a: Acc, x: Pair, l: Pair)): State = ((((st#gm ← g)#sm ← h)#acc ← a)#stat ← x)#sums ← l;
@@ -3783,7 +3792,10 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
         let b   = (st#views)#rhs;
         let bkm = inner#rhs == Ro;
         let mma = λ (_: []): Out =
-            let (m1, m3) = ((λ (): KMem = (st#gm, st#sm), λ (): KMem = sync_work_items (fence_proxy_async (st#gm, st#sm)))#(st#dirty)) ();
+            let published = λ (): KMem =
+                let (m1, m3) = fence_proxy_async (st#gm, st#sm);
+                ((λ (): KMem = sync_work_items (m1, m3), λ (): KMem = sync_named (m1, m3, 1I32, to_i32 CT))#(ws)) ();
+            let (m1, m3) = ((λ (): KMem = (st#gm, st#sm), published)#(st#dirty)) ();
             let row      = core.bitcast «NT8; «4; math.F32»» ((st#acc)#(core.idx 0 WM 0));
             let (m1, m3, row) = cu_wgmma_m64nNk16 BN bkm wgmma_op (lag, ff, 0) (m1, m3, addr a, addr b, st#uy, row);
             let acc = st#acc;
@@ -3861,10 +3873,10 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                 let y  = core.nat.div (u, WX);
                 let x  = core.nat.rem (u, WX);
                 let w  = core.select (core.icmp.e (d, mi), y, x);
+                let unbound = st;
                 let st = ((st#ax ← set (st#ax, d, (core.nat.add (a#lo, core.nat.mul (w, ts)), ts)))#uy ← y)#ux ← x;
                 let inner = λ (_: []): Out = k st;
-                let bind  = λ (_: []): Out =
-                    let (m1, m3, (acc, stat, sums)) = k ((((st#acc ← acc0)#bound ← tt)#stat ← ‹2; stat0›)#sums ← ‹2; 0:math.F32›);
+                let store = λ (m1: GlobalM, acc: Acc, sums: Pair): GlobalM =
                     let write = λ (m: GlobalM, r c: Nat, v: «2; math.F32»): GlobalM =
                         write2 (m, ‹o: Ro; core.select (core.idx2nat o == core.nat.sub (Ro, 2), r, core.select (core.idx2nat o == core.nat.sub (Ro, 1), c, ((st#blk)#(core.idx 0 Rn (core.idx2nat o)))#lo))›, v);
                     let whole = λ (): GlobalM = cu_store_mma_c (Sr#mi, Sr#ni, BM, BN, WY, WX)
@@ -3872,14 +3884,21 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     let normed = λ (): GlobalM =
                         let (_, _, ia, ib, oa, ob) = lrows st;
                         cu_frag_store NV4 fin (m1, sums, frags acc, oa, ob, ia, ib, lane, write);
-                    (((whole, normed)#(fed)) (), m3, (acc, stat, sums));
-                ((bind, inner)#(st#bound)) ();
+                    ((whole, normed)#(fed)) ();
+                let bind  = λ (_: []): Out =
+                    let (m1, m3, (acc, stat, sums)) = k ((((st#acc ← acc0)#bound ← tt)#stat ← ‹2; stat0›)#sums ← ‹2; 0:math.F32›);
+                    (store (m1, acc, sums), m3, (acc, stat, sums));
+                // Under Ws the copying role has no unit, and phase 4 is the unit's exit.
+                let leave = λ (_: []): Out = (store (st#gm, st#acc, st#sums), st#sm, regs st);
+                let roled = λ (_: []): Out = ((λ (_: []): Out = k unbound, (inner, leave)#(st#phase == 4))#(st#phase != 1)) ();
+                ((λ (_: []): Out = ((bind, inner)#(st#bound)) (), roled)#(ws)) ();
             let run = match mode with
                 | Grid _ => tile | Threads _ => threads | Fixed _ => tile | Loop _ => tile | Peel _ => tile | Strided _ => tile | Chunked _ => tile | Piped _ => tile;
             run ();
 
     let exec_alloc = λ (slot: Idx N, k: Body): Body =
-        λ (st: State): Out =
+        let entry = λ (st: State): Out = k (refly.check (0 < ((st#views)#slot)#depth, st, "Aam: under a Ws Pipeline a shared slot is a TMA-staged one, allocated at the kernel's entry"));
+        let here = λ (st: State): Out =
             let nr   = nrs#slot;
             let nc   = ncs#slot;
             let code = engines#slot;
@@ -3908,6 +3927,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     let vs = st#views;
                     k ((st#views ← (vs#slot ← v))#sm ← m3));
             ((chunked, boxes, chunked, chunked, padded)#(core.idx 0 5 code)) ();
+        (here, entry)#(ws);
 
     let exec_copy = λ (slot: Idx N, engine: AamEngine, pack: Bool, k: Body): Body =
         let code = aam_engine engine;
@@ -3939,7 +3959,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                 let (m1, m3) = simt_unroll @KMem P (st#gm, st#sm) (λ (p: Idx P, (m1: GlobalM, m3: SharedM)): KMem =
                     let q   = core.idx2nat p;
                     let dst = core.wrap.add 0 (base, to_i32 (core.nat.mul (q, core.nat.mul (v#rows, 128))));
-                    tma_load_if (m1, m3, dst, maps#slot, to_i32 (core.nat.add (bi#lo, core.nat.mul (q, C))), to_i32 (bo#lo), bar, issuer));
+                    tma_load_if (m1, m3, dst, maps#slot, core.wrap.add 0 (to_i32 (bi#lo), to_i32 (core.nat.mul (q, C))), to_i32 (bo#lo), bar, issuer));
                 k ((st#gm ← m1)#sm ← m3);
             let by_cp16 = λ (_: []): Out =
                 let p  = core.bitcast (SharedPtr «v#rows; «core.nat.div (v#cols, core.nat.div (16, core.trait.size T)); «core.nat.div (16, core.trait.size T); T»»») here;
@@ -3967,7 +3987,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                 "Aam: a kernel maps a staged tile of 128-byte rows or one of padded rows");
             let map  = λ (_: []): Out =
                 let p  = core.bitcast (SharedPtr «v#rows; «C; T»») ((v#ring)#(core.idx 0 (v#depth) (v#turn)));
-                let m3 = simt_map_tile @T (v#rows, NT) pro (st#sm, p, item);
+                let m3 = simt_map_tile @T (v#rows, CT) pro (st#sm, p, item);
                 k ((st#sm ← m3)#dirty ← tt);
             // A work-item maps the chunks it copied itself, so the work-group's barrier after the fill has landed hands the mapped tile on.
             let own  = λ (_: []): Out =
@@ -3979,9 +3999,17 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
 
     let exec_pipeline = λ (d ts depth: Nat, place: AamPlace, k: Body): Body =
         let coop = match place with | Coop _ => tt | Ws _ => ff;
-        let d    = refly.check (core.select (d < Rn, core.select (depth == S, coop, ff), ff), core.idx 0 Rn d,
-            "Aam: a Pipeline runs a loop below Rn through the certificate's stages, all units computing");
-        λ (st: State): Out =
+        let d    = refly.check (core.select (d < Rn, core.select (depth == S, core.select (coop, core.bit2.xor 0 (ws, tt), ws), ff), ff), core.idx 0 Rn d,
+            "Aam: a Pipeline runs a loop below Rn through the certificate's stages and place");
+                let roled = λ (st: State): Out =
+            let a    = (st#ax)#d;
+            let a2   = (core.nat.add (a#lo, core.nat.mul (st#nth, ts)), ts);
+            let st2  = (st#ax ← set (st#ax, d, a2))#blk ← set (st#blk, d, a2);
+            let fill = λ (_: []): Out =
+                let (m1, m3) = mbar_expect_tx_if (st#gm, st#sm, (st#bars)#(core.idx 0 S (st#turn)), to_i32 tx_bytes, issuer);
+                k ((st2#gm ← m1)#sm ← m3);
+            ((λ (_: []): Out = k st2, fill)#(st#phase == 1)) ();
+        let here = λ (st: State): Out =
             let a   = (st#ax)#d;
             let box = λ (t: Nat): State = let a2 = (core.nat.add (a#lo, core.nat.mul (t, ts)), ts); (st#ax ← set (st#ax, d, a2))#blk ← set (st#blk, d, a2);
             let by_mbar = λ (_: []): Out =
@@ -4020,6 +4048,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     ((st#gm, st#sm), regs st, ‹s: S; core.idx2nat s›) (fill, step);
                 (m1, m3, acc);
             ((by_group, by_mbar)#(tma)) ();
+        (here, roled)#(ws);
 
     let mapk       = λ (slot: Idx N, k: Body): Body = ((λ (): Body = k, λ (): Body = exec_map (slot, k))#(mapped#slot)) ();
     let exec_space = λ (slot: Idx N, space: AamSpace, k: Body): Body = match space with | Shared _ => exec_alloc (slot, k) | Regs _ => k;
@@ -4043,19 +4072,61 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     let whole = ‹e: Rn; (0, Sr#e)›;
     let none  = ‹i: N; (0, 0, 0, ⊥:«0; SharedPtr «0; «0; T»»», 0, 0, ff) inj AamView T›;
     let st0   = refly.check (core.select (2 <= Ro, Rn == core.nat.add (Ro, core.select (fed, 2, 1)), ff),
-        (whole, whole, none, m1, m3, acc0, 0, 0, 0, 0, ‹S; 0I32›, ff, ff, ‹KD2; ‹2; ‹4; 0:math.F32›››, ‹NS; ‹4; 0:math.F32››, ‹2; 0:math.F32›, ‹2; 0:math.F32›),
+        (whole, whole, none, m1, m3, acc0, 0, 0, 0, 0, ‹S; 0I32›, ff, ff, ‹KD2; ‹2; ‹4; 0:math.F32›››, ‹NS; ‹4; 0:math.F32››, ‹2; 0:math.F32›, ‹2; 0:math.F32›, 0),
         "gpu.aam_run: a tree contracts slots over loops that end in (m, n | k), or (m, n | k, d) with a producer over d");
-    let (m1, m3, _) = (eval sched) st0;
-    (m1, m3);
+    let coop = λ (): KMem = let (m1, m3, _) = (eval sched) st0; (m1, m3);
+    // A Ws Pipeline's roles branch after the shared slots, the rings' mbarriers and one barrier of the work-group; a sub-partition's 16384 registers
+    // go to the launch, 40 to the copying warpgroup and the rest to the units.
+    let split = λ (): KMem =
+        let groups   = core.nat.add (units, 1);
+        let launch   = simt_min (255, core.nat.mul (core.nat.div (core.nat.div (16384, core.nat.mul (32, groups)), 8), 8));
+        let down     = 40;
+        let up       = simt_min (240, core.nat.mul (core.nat.div (core.nat.div (core.nat.sub (512, down), units), 8), 8));
+        let producer = CT <= item;
+        let (m1, m3) = reg_budget launch (m1, m3);
+        let Res      = [SharedM, Views] → KMem;
+        let staged   = vec.fold.r @(Res, Idx N) @N (λ (i: Idx N, inner: Res): Res =
+            λ (m3: SharedM, vs: Views): KMem =
+                let nr = nrs#i;
+                let nc = ncs#i;
+                let alloc = λ (): KMem = simt_with_shared_ring @(«nr; «nc; T»», KMem) S m3 (λ (m3: SharedM, ring: «S; SharedPtr «nr; «nc; T»»»): KMem =
+                    inner (m3, vs#i ← (nr, nc, S, ring, 0, 0, ff) inj AamView T));
+                ((λ (): KMem = inner (m3, vs), alloc)#(engines#i == 1)) ()) (‹i: N; i›, λ (m3: SharedM, vs: Views): KMem =
+            simt_with_shared_ring @(I64, KMem) S m3 (λ (m3: SharedM, fulls: «S; SharedPtr I64»): KMem =
+                simt_with_shared_ring @(I64, KMem) S m3 (λ (m3: SharedM, empties: «S; SharedPtr I64»): KMem =
+                    let brs    = ‹s: S; shared_addr @I64 (fulls#s)›;
+                    let ems    = ‹s: S; shared_addr @I64 (empties#s)›;
+                    let full   = mbar_ring @S (brs, λ (n: Nat): Nat = core.nat.rem (core.nat.div (n, S), 2), issuer);
+                    let vacant = λ (n: Nat): Nat = core.nat.rem (core.nat.add (core.nat.div (n, S), 1), 2);
+                    let sync   = fenced_ring @S (consumer_ring @S (full, ems, units, producer, item, vacant, issuer));
+                    let state  = λ (st: State) (ph: Nat, (m1: GlobalM, m3: SharedM), i s: Nat, r: Regs): State =
+                        (((((mems (st, m1, m3, r))#views ← vs)#phase ← ph)#nth ← i)#turn ← s)#bars ← brs;
+                    // Only the accumulators cross a step: a Ws tree has no statistics.
+                    let held = λ (acc: Acc): Regs = (acc, ‹2; stat0›, ‹2; 0:math.F32›);
+                    fun fill (m: KMem, _: Nat, i s: Nat)@tt: KMem =
+                        let (m1, m3, _) = (eval sched) (state st0 (1, m, i, s, regs st0));
+                        return (m1, m3);
+                    fun step (m: KMem, acc: Acc, _: Nat, i s: Nat)@tt: [KMem, Acc] =
+                        let (m1, m3, (acc, _, _)) = (eval sched) (state st0 (2, m, i, s, held acc));
+                        return ((m1, m3), acc);
+                    let leave = λ (m: KMem, _: Nat, acc: Acc): KMem = let (m1, m3, _) = (eval sched) (state st0 (4, m, 0, 0, held acc)); (m1, m3);
+                    let regs_to = λ (inc: Bool, n: Nat) ((m1: GlobalM, m3: SharedM)): KMem = setmaxnreg (m1, m3, inc, n);
+                    ws_fold @(Acc, Nat, S) (sync, core.bitcast I64 blocks, 1I64, producer, lag) ((m1, m3), acc0, ‹s: S; core.idx2nat s›) (fill, step)
+                        (regs_to (ff, down), regs_to (tt, up), leave))));
+        staged (m3, none);
+    ((coop, split)#(ws)) ();
 
 /// The tree of a `wgmma` contraction over the loops `(m, n | k)`: `BM × BN` work-group tiles, a warpgroup per 64 rows, and a `Pipeline` of `stages`
 /// that copies both slots by TMA in steps of `BK` along `k`.
-anx lam aam_wgmma_tree (BM BN BK stages: Nat): Aam (2, 3) =
+lam aam_wgmma_at (place: AamPlace) (BM BN BK stages: Nat): Aam (2, 3) =
     let T = Aam (2, 3);
     let t = T#StageAsync (0₂, AamEngine#Tma, T#StageAsync (1₂, AamEngine#Tma, T#LeafAsync (0₂, 1₂)));
-    let t = T#Pipeline (2, BK, stages, AamPlace#Coop, t);
+    let t = T#Pipeline (2, BK, stages, place, t);
     let t = T#Alloc (0₂, AamSpace#Shared, T#Alloc (1₂, AamSpace#Shared, T#Split (0, 64, tensor.SplitMode#Threads, t)));
     T#Split (0, BM, tensor.SplitMode#Grid, T#Split (1, BN, tensor.SplitMode#Grid, t));
+anx lam aam_wgmma_tree (BM BN BK stages: Nat): Aam (2, 3) = aam_wgmma_at AamPlace#Coop (BM, BN, BK, stages);
+/// The same tree with a warp-specialized `Pipeline`.
+anx lam aam_wgmma_ws_tree (BM BN BK stages: Nat): Aam (2, 3) = aam_wgmma_at AamPlace#Ws (BM, BN, BK, stages);
 
 /// The tree of an `mma.sync` contraction over the loops `(b, m, n | k)`: a work-group per `b` and `BM × BN` tile of `WY × WX` warps, and a `Pipeline` of `stages`
 /// that copies slot 0 by 16-byte `cp.async` in steps of `BK` along `k` and slot 1 likewise, or packs it by 4-byte ones if `pack_b`.
