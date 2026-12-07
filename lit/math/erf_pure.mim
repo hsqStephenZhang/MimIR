@@ -3,9 +3,13 @@
 // RUN: clang++ -O2 %S/erf_aux.cpp %t.ll -o %t.exec -Wno-override-module
 // RUN: %t.exec
 
-// A float `erf` is a polynomial in double that a loop vectorizes; `erfc` calls libm, which may set `errno` on underflow.
+// A float `erf` is a polynomial in double that a loop vectorizes, or one in float under `afn`; `erfc` calls libm, which may set `errno` on underflow.
 // CHECK-DAG: declare float @erfcf(float){{$}}
 // CHECK-NOT: @erff(
+// CHECK-LABEL: define float @aerf_f32(
+// CHECK-NOT: double
+// CHECK: llvm.fma.f32
+// CHECK-NOT: double
 // CHECK-LABEL: define float @erf_f32(
 // CHECK-NOT: @erff(
 // CHECK: llvm.fma.f64
@@ -14,5 +18,7 @@ plugin math;
 let F32 = math.F32;
 
 extern fun erf_f32 (x: F32): F32 = return (math.er.f 0 x);
+
+extern fun aerf_f32 (x: F32): F32 = return (math.er.f math.mode.afn x);
 
 extern fun erfc_f32 (x: F32): F32 = return (math.er.fc 0 x);
