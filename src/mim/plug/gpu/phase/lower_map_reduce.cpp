@@ -1063,12 +1063,12 @@ Lam* build_tc_kernel(World& w,
         k_post_dptrs[j] = k_args->proj(nis + nps + 1, nis + j);
     auto k_out_dptr = k_args->proj(nis + nps + 1, nis + nps);
 
-    auto m_lit  = w.lit_nat(plan.M);
-    auto n_lit  = w.lit_nat(plan.N);
-    auto k_lit  = w.lit_nat(plan.K);
-    auto to_idx = [&](const Def* size, const Def* nat_val) {
-        return w.call(core::conv::u, size, w.call<core::bitcast>(i64_ty, nat_val));
-    };
+    auto m_lit = w.lit_nat(plan.M);
+    auto n_lit = w.lit_nat(plan.N);
+    auto k_lit = w.lit_nat(plan.K);
+    // The kernel calls its access functions only at coordinates within the loops, so their indices take no remainder.
+    auto to_idx
+        = [&](const Def* size, const Def* nat_val) { return w.call<core::idx>(core::Mode::nuw, size, nat_val); };
 
     auto gptr_ty  = w.app(w.annex<gpu::GlobalPtr>(), Ta);
     auto make_ptr = [&](size_t slot, bool is_a, const char* name) -> Lam* {
