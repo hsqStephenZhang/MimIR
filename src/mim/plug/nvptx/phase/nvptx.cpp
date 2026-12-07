@@ -950,8 +950,9 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         bb.assign(name + ".old", "atomicrmw {} {} {}, {} {} monotonic", op, convert(ptr_ty), v_ptr, convert(T, false),
                   v_val);
         return std::string();
-    } else if (auto vstore2 = Axm::isa<gpu::vstore2>(def)) {
-        auto [m_def, ptr_def, val_def] = vstore2->args<3>();
+    } else if (Axm::isa<gpu::vstore2>(def) || Axm::isa<gpu::vstore8>(def)) {
+        auto n                         = Axm::isa<gpu::vstore2>(def) ? 2 : 8;
+        auto [m_def, ptr_def, val_def] = def->as<App>()->args<3>();
         emit_unsafe(m_def);
         auto v_ptr      = emit(ptr_def);
         auto v_val      = emit(val_def);
@@ -960,17 +961,17 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
         auto t_elem     = convert(T, false);
         auto t_ptr      = convert(ptr_ty);
         auto as_lit     = Lit::expect(as, "an address space");
-        auto arr_ty     = std::format("[2 x {}]", t_elem);
-        auto t_vptr     = std::format("<2 x {}> addrspace({})*", t_elem, as_lit);
+        auto arr_ty     = std::format("[{} x {}]", n, t_elem);
+        auto t_vptr     = std::format("<{} x {}> addrspace({})*", n, t_elem, as_lit);
         std::string vec = "undef";
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < n; ++i) {
             auto el = bb.assign(std::format("{}.e{}", name, i), "extractvalue {} {}, {}", arr_ty, v_val, i);
-            vec     = bb.assign(std::format("{}.v{}", name, i), "insertelement <2 x {}> {}, {} {}, i32 {}", t_elem, vec,
-                                t_elem, el, i);
+            vec = bb.assign(std::format("{}.v{}", name, i), "insertelement <{} x {}> {}, {} {}, i32 {}", n, t_elem, vec,
+                            t_elem, el, i);
         }
         auto vp    = bb.assign(name + ".vp", "bitcast {} {} to {}", t_ptr, v_ptr, t_vptr);
-        auto align = 2 * Lit::isa(core::op(core::trait::size, T)).value_or(4);
-        std::print(bb.body().emplace_back(), "store <2 x {}> {}, {} {}, align {}", t_elem, vec, t_vptr, vp, align);
+        auto align = n * Lit::isa(core::op(core::trait::size, T)).value_or(4);
+        std::print(bb.body().emplace_back(), "store <{} x {}> {}, {} {}, align {}", n, t_elem, vec, t_vptr, vp, align);
         return std::string();
     } else if (auto cp = Axm::isa<gpu::cp_async_cg_16>(def)) {
         auto [m1_def, m3_def, dst_def, src_def] = cp->args<4>();

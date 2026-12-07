@@ -1,10 +1,10 @@
 // RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
 // RUN: %mim -p opt -p gpu -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
-// RUN: %FileCheck %s --input-file=%t_dev.ll
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefixes=CHECK,WIDE
 // RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
-// RUN: %FileCheck %s --input-file=%t2_dev.ll
+// RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefixes=CHECK,WIDE
 // RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
-// RUN: %FileCheck %s --input-file=%t3_dev.ll
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefixes=CHECK,PAIR
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_narrow_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_narrow_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
@@ -13,10 +13,11 @@
 // RUN: %if system-linux && cuda %{ %t3 %}
 // UNSUPPORTED: roundtrip
 
-// A Tensor Core contraction with a pointwise epilogue that narrows to F16 writes each work-item's two adjacent cells of a row as one 4-byte aligned store,
-// with the epilogue, and its inputs, applied to each cell first.
+// A Tensor Core contraction with a pointwise epilogue that narrows to F16 applies the epilogue, and its inputs, to each cell and stores adjacent cells of a row at once.
+// Under gpu.aam_run the work-items of a quad exchange cells so that each stores 8 of them, 16 bytes, and every store fills whole 32-byte sectors; tc_run stores pairs.
 // CHECK-NOT: store half
-// CHECK: store <2 x half> {{.*}}, align 4
+// WIDE: store <8 x half> {{.*}}, align 16
+// PAIR: store <2 x half> {{.*}}, align 4
 // CHECK-NOT: store half
 plugin tensor;
 plugin core;
