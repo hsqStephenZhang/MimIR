@@ -144,12 +144,10 @@ static bool wants_split(World& w, const btensor::MapRedPost& im) {
 
 /// On a GPU, a pointwise producer of a half-float contraction's first input `(i, k)` is mapped tile by tile inside the
 /// Tensor Core kernel (`gpu.tc_wgmma_kernel`'s prologue), so it is fused although the product reads it `N` times.
-/// `-X gpu:prologue=2` always fuses; the default `1` fuses only where the producer's own pass would cost more than the
-/// kernel's per-tile map, both fitted on an H200 (3.6 µs per million elements, 0.15 µs per K step and wave of 128×128
-/// tiles at 2 per SM).
+/// It is fused only where the producer's own pass would cost more than the kernel's per-tile map, both fitted on an
+/// H200 (3.6 µs per million elements, 0.15 µs per K step and wave of 128×128 tiles at 2 per SM).
 static bool gpu_prologue(World& w, const btensor::MapRedPost& mr, u64 nis, u64 k, const btensor::MapRedPost& im) {
-    auto mode = w.driver().arg_nat("gpu", "prologue").value_or(1);
-    if (!w.driver().is_loaded("gpu") || mode == 0 || nis != 2 || k != 0) return false;
+    if (!w.driver().is_loaded("gpu") || nis != 2 || k != 0) return false;
     if (Lit::isa<u64>(mr.Ro) != 2 || Lit::isa<u64>(mr.Rn) != 3 || Lit::isa<u64>(im.nis) != 1) return false;
     if (!half_float(mr.Tis->proj(2, 0)) || im.To != im.Tis) return false;
     if (!aff_identity(im.maps->proj(1, 0), im.Rn, im.Ris->proj(1, 0))) return false;
@@ -158,7 +156,6 @@ static bool gpu_prologue(World& w, const btensor::MapRedPost& mr, u64 nis, u64 k
     if (!data) return false;
     auto loops = lit_projs(w.app(w.app(w.annex<tensor::aff_perm_raw>(), {mr.Rn, R}), data)->proj(2, 1), 2);
     if (!loops || (*loops)[0] != 0 || (*loops)[1] != 2) return false;
-    if (mode == 2) return true;
     auto [M, N, K] = mr.Sr->projs<3>([](const Def* d) { return Lit::isa<u64>(d); });
     if (!M || !N || !K) return false;
     double tiles = double((*M + 127) / 128 * ((*N + 127) / 128));

@@ -1338,7 +1338,6 @@ struct WgmmaPlan {
     nat_t group;      ///< The tile rows the tiles are numbered down.
     bool tree;        ///< Run as a `gpu.Tree` through `gpu.aam_run` where it has the nodes for the kernel.
     bool ws_tree;     ///< Run a warp-specialized plan through `gpu.aam_run` too.
-    bool capped;      ///< `-X gpu:maxnreg` set `regs`, which a tree derives itself.
     nat_t order = 0;  ///< What the combiner permits, as `reduce_order` says.
 
     Vector<nat_t> rows; ///< The output loops that make up `M`, row-major, if more than one.
@@ -1352,7 +1351,7 @@ struct WgmmaPlan {
     /// The elements of `k` in a tile's row of 128 bytes.
     nat_t BK() const { return is_tf32 ? 32 : 64; }
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
-    bool aam() const { return tree && (ws ? ws_tree && !capped : !regs); }
+    bool aam() const { return tree && (!ws || ws_tree); }
 };
 
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
@@ -1383,7 +1382,6 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
                : is_canonical_f32_mac(global_comb, mr.init) ? std::optional<const Def*>(nullptr)
                                                             : std::nullopt;
     if (!pro_a) return reject("not_mac");
-    if (*pro_a && !w.driver().arg_nat("gpu", "prologue").value_or(1)) return reject("prologue disabled");
 
     // A tile's row holds 128 bytes of `k`, and TMA steps through rows 16 bytes at a time.
     nat_t bk   = is_tf32 ? 32 : 64;
@@ -1478,8 +1476,6 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
         down = 40;
         up   = std::min<nat_t>(240, (16384 / 32 - down) / (groups - 1) / 8 * 8);
     }
-    auto cap = w.driver().arg_nat("gpu", "maxnreg");
-    if (cap) regs = *cap;
     nat_t tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
     nat_t ctas  = persistent ? std::min<nat_t>(tiles, w.driver().arg_nat("gpu", "sms").value_or(132)) : 0;
     // The tiles a persistent kernel's work-groups run at the same time share panels in L2 best when they make one group
@@ -1494,8 +1490,8 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     bool aam    = w.driver().arg_nat("gpu", "aam").value_or(0) != 0;
     bool aam_ws = w.driver().arg_nat("gpu", "aam-ws").value_or(0) != 0;
     auto rows   = lead == 0 ? Vector<nat_t>() : Vector<nat_t>(out_dims.begin(), out_dims.begin() + lead + 1);
-    return WgmmaPlan{M,    N,  K,    bm,   bn,    st,  is_bf16, is_tf32,         b_nt, *pro_a,         ws,
-                     regs, up, down, ctas, group, aam, aam_ws,  cap.has_value(), 0,    std::move(rows)};
+    return WgmmaPlan{M,  N,    K,  bm,   bn,   st,    is_bf16, is_tf32, b_nt, *pro_a,
+                     ws, regs, up, down, ctas, group, aam,     aam_ws,  0,    std::move(rows)};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.tc_wgmma_kernel`.
@@ -1844,9 +1840,8 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t tn     = w.driver().arg_nat("gpu", "tn").value_or(0);
     nat_t pad    = w.driver().arg_nat("gpu", "pad").value_or(1);
     nat_t dbuf   = w.driver().arg_nat("gpu", "dbuf").value_or(1);
-    bool want_v4 = w.driver().arg_nat("gpu", "vec4").value_or(1) != 0;
     // Split-K adds partial sums into C, so it needs a float sum and no epilogue.
-    bool split_ok = want_v4 && bytes == 4 && may_split && math::isa_f(mr.To) && K % 16 == 0;
+    bool split_ok = bytes == 4 && may_split && math::isa_f(mr.To) && K % 16 == 0;
     nat_t sms     = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
     nat_t split   = 1;
     // Under half a wave of output tiles, or for a handful of rows whose tiles do little work each, equal runs of at
@@ -1894,9 +1889,8 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     auto ba       = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), Ta));
     auto bb       = Lit::isa<nat_t>(w.app(w.annex(core::trait::size), Tb));
     nat_t nt      = (bm / tm) * (bn / tn);
-    bool vec4     = want_v4 && bytes == 4 && ba == 4 && bb == 4 && (bm % 4 == 0) && (bn % 4 == 0) && (bk % 4 == 0)
-                 && (tm % 4 == 0) && (tn % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0)
-                 && ((bk * (bn / 4)) % nt == 0);
+    bool vec4     = bytes == 4 && ba == 4 && bb == 4 && (bm % 4 == 0) && (bn % 4 == 0) && (bk % 4 == 0) && (tm % 4 == 0)
+                 && (tn % 4 == 0) && (nt > 0) && ((bm * (bk / 4)) % nt == 0) && ((bk * (bn / 4)) % nt == 0);
 
     auto is_inner_contig = [&](size_t slot, size_t ax, nat_t ext) -> bool {
         if (ext % 4 != 0) return false;
@@ -2303,8 +2297,7 @@ std::optional<SimtReducePlan> plan_simt_reduction(World& w,
         RedK *= *l;
     }
 
-    nat_t nt_override = w.driver().arg_nat("gpu", "reduce-nt").value_or(0);
-    if (nt_override == 0 && RedK < 32) return std::nullopt;
+    if (RedK < 32) return std::nullopt;
 
     auto merge = extract_merge_fn(w, global_comb, mr.To, mr.init);
     if (!merge) return std::nullopt;
@@ -2316,13 +2309,11 @@ std::optional<SimtReducePlan> plan_simt_reduction(World& w,
     // A thread that reads a long row of its own does not coalesce, though, so then a warp per cell does.
     // Against a thread per cell on H200, rows of 128 take 0.6x the time, of 512 0.3x, of 4096 0.03x, and of 40 4.5x.
     bool many = OutN >= w.driver().arg_nat("gpu", "reduce-cells").value_or(8192);
-    if (nt_override == 0 && many && (RedK < 128 || !reads_rows(w, mr, rn))) return std::nullopt;
+    if (many && (RedK < 128 || !reads_rows(w, mr, rn))) return std::nullopt;
 
-    nat_t NT = nt_override;
-    if (NT == 0 && many) NT = 32;
-    if (NT == 0) {
+    nat_t NT = 32;
+    if (!many) {
         nat_t max_nt = OutN <= 16 ? 512 : 256;
-        NT           = 32;
         while (NT * 2 <= max_nt && NT * 2 <= RedK)
             NT *= 2;
     }
@@ -4396,8 +4387,8 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     DefVec free_dptrs;
     for (size_t i = 0, e = dptrs.size(); i != e; ++i)
         if (site.owns[i]) free_dptrs.emplace_back(dptrs[i]);
-    auto pe_tree  = w.driver().arg_nat("gpu", "pe-tree");
-    bool tree     = pe_tree.value_or(0) != 0;
+    auto pe_tree  = w.driver().arg_nat("gpu", "pe-tree").value_or(0);
+    bool tree     = pe_tree != 0;
     auto in_map   = Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps};
     auto post_map = Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps};
     auto rn       = ro + rr;
@@ -4494,7 +4485,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                // Measured: a tile of a single row (a depthwise convolution) is slower than a thread per cell.
                plan
                && (pe_tree == 2 || (tree && (!plan->permuted() || plan->M >= 16))
-                   || (!pe_tree && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
+                   || (pe_tree == 0 && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
         {
             auto p  = *plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split, false, true);
             auto lv = simt_levels(w, p);
@@ -4515,7 +4506,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                                        nullptr, post_map, global_post, dst, p.atomic, p.vec4 ? 4 : 1, p.out_loops,
                                        "mapReduceTreeKernel", false, runs4, np);
         }
-    } else if (auto plan = pe_tree == 0 || !w.driver().arg_nat("gpu", "pe-window").value_or(0)
+    } else if (auto plan = !w.driver().arg_nat("gpu", "pe-window").value_or(0)
                              ? std::nullopt
                              : plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, false, true)) {
         // A window: the reduction loops after the first one stay whole below the steps.

@@ -104,7 +104,7 @@
 | 实际用到的寄存器号 | `cuobjdump -sass` 后统计最大的 `R` 编号 |
 | 两个版本的差别 | SASS 指令计数（HGMMA、BAR、SYNCS、LDS/STS）；规范化后的操作码序列 diff |
 | GPU 计数器 | 这台机器上 ncu 没有权限（ERR_NVGPUCTRPERM），只能靠控制变量的实验 |
-| 控制变量的开关 | `-X gpu:bm/bn/wgmma-stages/ws/persistent/maxnreg/sms/prologue`；`-X tensor:cpu-*`、`pe-fuse`、`pe-generic` |
+| 控制变量的开关 | `-X gpu:bm/bn/wgmma-stages/ws/persistent/sms`；`-X tensor:cpu-*`、`pe-fuse`、`pe-generic` |
 
 ### 3.4 PE 相关的检查清单
 1. **栈或本地内存不为 0**：先找对静态数组的动态下标。槽号、相位、轮次这类值应该作为静态参数传入（G1、G6）。
