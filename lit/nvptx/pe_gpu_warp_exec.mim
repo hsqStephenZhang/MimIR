@@ -19,6 +19,8 @@
 // DEF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run (BM=32, BN=64, BK=16, TM=4, TN=4, WM=0, WN=0, GM=1, split=1)
 // OFF-DAG: tile the contraction over (512, 512, 64) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, GM=1, split=1)
 // OFF-DAG: tile the contraction over (507, 520, 48) on GPU with gpu.simt_run ({{.*}}WM=0, WN=0, GM=1, split=1)
+// A grid of 128 × 128 tiles that fills the SMs takes 128 work-items of 8 × 16 cells each, in bands of 8 tiles.
+// DEF-DAG: tile the contraction over (2048, 2048, 16) on GPU with gpu.simt_run (BM=128, BN=128, BK=16, TM=8, TN=16, WM=0, WN=0, GM=8, split=1)
 // EXEC: all warp-tile shapes passed
 
 plugin tensor;
@@ -38,4 +40,7 @@ extern fun gemm_200 (a: tensor.Tensor 2 (200, 40) F32, b: tensor.Tensor 2 (40, 1
     return (tensor.product_2d R (a, b));
 
 extern fun gemm_384 (a: tensor.Tensor 2 (384, 32) F32, b: tensor.Tensor 2 (32, 320) F32): tensor.Tensor 2 (384, 320) F32 =
+    return (tensor.product_2d R (a, b));
+
+extern fun gemm_2048 (a: tensor.Tensor 2 (2048, 16) F32, b: tensor.Tensor 2 (16, 2048) F32): tensor.Tensor 2 (2048, 2048) F32 =
     return (tensor.product_2d R (a, b));

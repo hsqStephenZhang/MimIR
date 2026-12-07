@@ -8,6 +8,7 @@ float* gemm_512(float*, float*);
 float* gemm_507(float*, float*);
 float* gemm_200(float*, float*);
 float* gemm_384(float*, float*);
+float* gemm_2048(float*, float*);
 }
 
 static int check(const char* name, float* c, const std::vector<float>& a, const std::vector<float>& b, int m, int k, int n) {
@@ -46,6 +47,10 @@ int main() {
     {
         auto a = values(384 * 32, 5), b = values(32 * 320, 9);
         bad += check("384", gemm_384(a.data(), b.data()), a, b, 384, 32, 320);
+    }
+    {
+        auto a = values(2048 * 16, 7), b = values(16 * 2048, 11);
+        bad += check("2048", gemm_2048(a.data(), b.data()), a, b, 2048, 16, 2048);
     }
     if (!bad) std::printf("all warp-tile shapes passed\n");
     return bad != 0;

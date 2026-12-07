@@ -1578,7 +1578,8 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               nat_t rr,
                                               const Vector<nat_t>& out_dims,
                                               bool may_split,
-                                              bool window = false) {
+                                              bool window = false,
+                                              bool tree   = false) {
     auto reject = [&](const char* why) -> std::optional<SimtPlan> {
         w.log().d("gpu.pe-simt skip {}: {}", mr.Sr, why);
         return std::nullopt;
@@ -1677,8 +1678,11 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
             {128, 128, 8, 8, 0.86}, {64, 128, 4, 8, 0.76}, {64, 64, 4, 4, 0.64},
             {32, 64, 4, 4, 0.62},   {32, 32, 4, 4, 0.55},
         };
+        Vector<Tile> cands(std::begin(tiles), std::end(tiles));
+        // Only `gpu.simt_run` takes the 128 × 128 tile with 128 work-items of 8 × 16 cells.
+        if (tree && w.driver().arg_nat("gpu", "wide-tile").value_or(1)) cands[0] = {128, 128, 8, 16, 0.89};
         double best = -1;
-        for (auto t : tiles) {
+        for (auto t : cands) {
             if (bytes > 4 && t.bn > 64) continue;
             nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
             nat_t s     = pick_split(blocks);
@@ -4299,7 +4303,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                && (pe_tree == 2 || (tree && (!plan->permuted() || plan->M >= 16))
                    || (!pe_tree && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
         {
-            auto p  = *plan;
+            auto p  = *plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split, false, true);
             auto lv = simt_levels(w, p);
             log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, "
                     "WM={}, WN={}, GM={}, split={})",
