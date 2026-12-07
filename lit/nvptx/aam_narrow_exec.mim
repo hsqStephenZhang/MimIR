@@ -6,7 +6,8 @@
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefixes=CHECK,WIDE
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefixes=ONLY
 // RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
-// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefixes=CHECK,PAIR
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefixes=CHECK,WIDE
+// RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefixes=ONLY
 // RUN: %mim -VV -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tc=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll 2>&1 | %FileCheck %s --check-prefix=SIMT
 // RUN: %mim -VV -p opt -p gpu %s -p nvptx -X nvptx:sm=86 -X nvptx:o=%t5.ll -X nvptx:o-dev=%t5_dev.ll 2>&1 | %FileCheck %s --check-prefix=SM86
 // RUN: %FileCheck %s --input-file=%t5_dev.ll --check-prefix=NOWG
@@ -27,12 +28,10 @@
 // UNSUPPORTED: roundtrip
 
 // A Tensor Core contraction with a pointwise epilogue applies the epilogue, and its inputs, to each cell and stores adjacent cells of a row at once.
-// Under gpu.aam_run the work-items of a quad exchange cells so that each stores 16 bytes of a row, 8 F16 or 4 F32 cells; tc_run stores pairs.
+// The work-items of a quad exchange cells so that each stores 16 bytes of a row, 8 F16 or 4 F32 cells.
 // CHECK-NOT: store half
 // WIDE-DAG: store <8 x half> {{.*}}, align 16
 // WIDE-DAG: store <4 x float> {{.*}} addrspace(1)* {{.*}}, align 16
-// PAIR-DAG: store <2 x half> {{.*}}, align 4
-// PAIR-DAG: store <2 x float> {{.*}} addrspace(1)* {{.*}}, align 8
 // ONLY-NOT: store {{(<2 x )?}}{{half|float}}{{>?}} {{.*}} addrspace(1)*
 
 // A narrowing epilogue writes F16 cells under gpu.simt_run as well.

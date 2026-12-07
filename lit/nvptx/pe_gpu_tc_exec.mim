@@ -13,7 +13,7 @@
 // CHECK-DAG: tile the f16 contraction over (53, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=3, b_k_major=0)
 // CHECK-DAG: tile the f16 contraction over (3, 32, 32, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=2, b_k_major=0)
 
-// TREE-COUNT-6: on GPU with gpu.tc_run
+// TREE-COUNT-6: on GPU with gpu.aam_run
 // TREE-NOT: gpu.tc_tiled_kernel_m16n8k16
 
 // DEV-DAG: define ptx_kernel void @mapReduceTcKernel

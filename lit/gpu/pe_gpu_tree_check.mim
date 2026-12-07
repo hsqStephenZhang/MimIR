@@ -9,7 +9,6 @@ plugin core;
 plugin math;
 plugin tensor;
 
-let F16 = math.F16;
 let F32 = math.F32;
 let T   = gpu.Tree (2, 3);
 let sp  = λ (d ts: Nat, mode: tensor.SplitMode, b: T): T = T#Split (d, ts, mode, b);
@@ -22,24 +21,13 @@ lam wr4 (m: gpu.GlobalM, _: «2; Nat», _: «4; F32»): gpu.GlobalM = m;
 let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1, ff) (mac, 0:F32, gpu.simt_take @F32)
     ((rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
 
-lam ptr16 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, gpu.GlobalPtr F16] = (m, ⊥:(gpu.GlobalPtr F16));
-lam wr2 (m: gpu.GlobalM, _: «2; Nat», _: «2; F32»): gpu.GlobalM = m;
-let tc = gpu.tc_run @(2, F16, 2, 3) ((512, 512, 512), 0) (gpu.mma_m16n8k16_f16, gpu.wgmma_f16)
-    ((ptr16, ptr16), ⊥:«2; gpu.GlobalPtr «16; I64»», ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr2);
-
 // CHECK-NOT: Tree:
 lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (gpu.simt_gemm_tree 3 (128, 128, 32, 8, 8, 32, 64, 1, 1, 512, tt)) (m1, m3, g, i);
-lam probe_tc_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (gpu.tc_gemm_tree 3 (128, 128, 32, 2, 4, 2, ff)) (m1, m3, g, i);
 
 // CHECK: Tree: a GPU tree takes more shared memory than a work-group has
 lam probe_simt_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (gpu.simt_gemm_tree 3 (256, 256, 128, 16, 16, 0, 0, 1, 1, 512, ff)) (m1, m3, g, i);
-
-// CHECK: Tree: a Tensor Core tree takes more shared memory than a work-group has
-lam probe_tc_smem (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (gpu.tc_gemm_tree 3 (256, 256, 256, 2, 4, 1, ff)) (m1, m3, g, i);
 
 // The interpreters reject what they do not run: an asynchronous copy, a Leaf of another engine, and a Split of a run-time extent.
 // CHECK: Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync
@@ -62,30 +50,6 @@ lam probe_simt_piped (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM,
 lam probe_simt_depth (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (sp (0, 1, tensor.SplitMode#Grid, sp (1, 1, tensor.SplitMode#Grid, T#Pipeline (2, 32, 3, gpu.Place#Coop, T#Leaf gpu.Engine#Scalar)))) (m1, m3, g, i);
 
-let tc_tree = λ (inner: T): T =
-    let t = sp (2, 32, tensor.SplitMode#Fixed, T#Stage (0₂, T#Stage (1₂, inner)));
-    let t = sp (0, 64, tensor.SplitMode#Threads, sp (1, 32, tensor.SplitMode#Threads, t));
-    let t = T#Alloc (0₂, gpu.Space#Shared, T#Alloc (1₂, gpu.Space#Shared, t));
-    sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, t));
-
-// CHECK: Tree: gpu.tc_run stages synchronously, so its tree has no StageAsync or PackAsync
-lam probe_tc_async (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (T#PackAsync (1₂, gpu.Copy#Cp4, T#Leaf gpu.Engine#Mma))) (m1, m3, g, i);
-
-// CHECK: Tree: the Leaves of gpu.tc_run compute by Mma or by Wgmma
-lam probe_tc_leaf (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (T#Leaf gpu.Engine#Scalar)) (m1, m3, g, i);
-
-// CHECK: Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel
-lam probe_tc_peel (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (tc_tree (sp (2, 16, tensor.SplitMode#Peel, T#Leaf gpu.Engine#Mma))) (m1, m3, g, i);
-
-// CHECK: Tree: gpu.tc_run fills one ring by the warps that compute, so its Pipeline is the one above slot 0 and its place is Coop
-lam probe_tc_ws (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    let t = T#Pipeline (2, 32, 2, gpu.Place#Ws, T#Stage (0₂, T#Stage (1₂, T#Leaf gpu.Engine#Mma)));
-    let t = sp (0, 64, tensor.SplitMode#Threads, sp (1, 32, tensor.SplitMode#Threads, t));
-    tc (sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, T#Alloc (0₂, gpu.Space#Shared, T#Alloc (1₂, gpu.Space#Shared, t))))) (m1, m3, g, i);
-
 // A Warps Split binds tiles of an output loop to warps: 4 × 8 work-items of 8 × 8 cells each hold a 32 × 64 tile.
 // CHECK: Tree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items
 lam probe_simt_warp_items (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
@@ -95,6 +59,3 @@ lam probe_simt_warp_items (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.Glo
 lam probe_simt_warp_red (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
     simt (sp (0, 1, tensor.SplitMode#Grid, sp (1, 1, tensor.SplitMode#Grid, sp (2, 16, tensor.SplitMode#Warps, T#Leaf gpu.Engine#Scalar)))) (m1, m3, g, i);
 
-// CHECK: Tree: a Tensor Core tree binds no Strided, Chunked or Warps Split
-lam probe_tc_warps (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
-    tc (sp (0, 128, tensor.SplitMode#Grid, sp (1, 128, tensor.SplitMode#Grid, sp (0, 64, tensor.SplitMode#Warps, T#Leaf gpu.Engine#Mma)))) (m1, m3, g, i);
