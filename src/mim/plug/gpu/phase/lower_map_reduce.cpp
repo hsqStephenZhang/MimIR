@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <numeric>
 
@@ -1713,6 +1714,74 @@ bool is_identity_post(Lam* post, nat_t nps) {
     return false;
 }
 
+/// A SIMT contraction tile of `bm × bn` cells, `tm × tn` of them per work-item.
+struct SimtTile {
+    nat_t bm, bn, tm, tn;
+    double eff;     ///< Fraction of cuBLAS a full grid of this tile reaches.
+    nat_t resident; ///< Work-groups of this tile an SM holds at once, by their registers and shared memory.
+};
+
+/// Measured SIMT contraction policy data of a device.
+struct SimtDevice {
+    std::array<SimtTile, 6> tiles;
+    double item_rate;  ///< Share of an SM's peak that one work-item reaches while the SM has issue slots to spare.
+    double split_rate; ///< Share of the speed left after zeroing C and adding partial sums atomically.
+};
+
+/// H200: `eff` at 4096³, `resident` from the 1024³ kernels, `split_rate` at 1024³, `item_rate` from 120 work-groups of
+/// 128 × 128 × 112 on 132 SMs, where 128 work-items of 8 × 16 cells took 1.78 times as long as 256 of 8 × 8.
+constexpr SimtDevice simt_h200 = {
+    {{{128, 128, 8, 16, 0.89, 2},
+      {128, 128, 8, 8, 0.86, 1},
+      {64, 128, 4, 8, 0.76, 2},
+      {64, 64, 4, 4, 0.64, 3},
+      {32, 64, 4, 4, 0.62, 7},
+      {32, 32, 4, 4, 0.55, 14}}},
+    0.0038,
+    0.85,
+};
+
+struct SimtTiling {
+    nat_t bm, bn, tm, tn, split;
+};
+
+/// The tile of @p dev and the split of K by @p pick_split that finish a `B × M × N` contraction of @p bytes cells
+/// soonest on @p sms SMs.
+/// An SM runs at a tile's `eff` or at what its resident work-items reach at `item_rate` each, whichever is less.
+/// Unless @p wide, tiles of more than 64 cells per work-item do not compete.
+template<class PickSplit>
+SimtTiling choose_simt_tile(const SimtDevice& dev,
+                            nat_t B,
+                            nat_t M,
+                            nat_t N,
+                            nat_t bytes,
+                            nat_t sms,
+                            bool wide,
+                            PickSplit pick_split) {
+    SimtTiling best_t{};
+    double best = -1, best_fill = -1;
+    for (auto t : dev.tiles) {
+        if ((bytes > 4 && t.bn > 64) || (!wide && t.tm * t.tn > 64)) continue;
+        nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
+        nat_t s     = pick_split(blocks);
+        nat_t items = (t.bm / t.tm) * (t.bn / t.tn);
+        auto rate   = [&](nat_t groups) { return std::min(t.eff, double(groups * items) * dev.item_rate); };
+        // The busiest SM runs its work-groups in waves of `resident`.
+        nat_t per_sm = (blocks * s + sms - 1) / sms, waves = per_sm / t.resident, rest = per_sm % t.resident;
+        double time = double(waves * t.resident) / rate(t.resident) + (rest ? double(rest) / rate(rest) : 0.0);
+        double cost = s > 1 ? dev.split_rate : 1.0;
+        // Rows and columns past M and N still load and multiply, which costs less than full tiles (M = 1, 8).
+        cost *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
+        double score = double(blocks * s) / double(sms) / time * cost;
+        // Tiles the model rates equal, such as small ones on SMs with issue slots to spare, go by `eff` and how much of
+        // the SMs their waves fill.
+        double fill = t.eff * double(blocks * s) / double((blocks * s + sms - 1) / sms * sms) * cost;
+        bool tie    = std::abs(score - best) <= 1e-9 * score;
+        if (tie ? fill > best_fill : score > best) best = score, best_fill = fill, best_t = {t.bm, t.bn, t.tm, t.tn, s};
+    }
+    return best_t;
+}
+
 std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               const btensor::MapRedPost& mr,
                                               nat_t nis,
@@ -1808,29 +1877,9 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
         return s;
     };
     if (bm == 0 && bn == 0 && tm == 0 && tn == 0) {
-        // A bigger tile computes faster per block but leaves SMs idle in a partial last wave.
-        struct Tile {
-            nat_t bm, bn, tm, tn;
-            double eff; // fraction of cuBLAS a full grid of this tile reaches (H200, 4096³)
-        };
-        static constexpr Tile tiles[] = {
-            {128, 128, 8, 8, 0.86}, {64, 128, 4, 8, 0.76}, {64, 64, 4, 4, 0.64},
-            {32, 64, 4, 4, 0.62},   {32, 32, 4, 4, 0.55},
-        };
-        Vector<Tile> cands(std::begin(tiles), std::end(tiles));
-        if (w.driver().arg_nat("gpu", "wide-tile").value_or(1)) cands[0] = {128, 128, 8, 16, 0.89};
-        double best = -1;
-        for (auto t : cands) {
-            if (bytes > 4 && t.bn > 64) continue;
-            nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
-            nat_t s     = pick_split(blocks);
-            nat_t slots = (blocks * s + sms - 1) / sms * sms;
-            // Zeroing C and adding partial sums atomically cost about a sixth (H200, 1024³).
-            double score = t.eff * double(blocks * s) / double(slots) * (s > 1 ? 0.85 : 1.0);
-            // Rows and columns past M and N still load and multiply, which costs less than full tiles (M = 1, 8).
-            score *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
-            if (score > best) best = score, bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = s;
-        }
+        bool wide = w.driver().arg_nat("gpu", "wide-tile").value_or(1);
+        auto t    = choose_simt_tile(simt_h200, B, M, N, bytes, sms, wide, pick_split);
+        bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = t.split;
     }
     if (bm == 0) bm = pick_b(M, bm_cap);
     if (bn == 0) bn = pick_b(N, bn_cap);
