@@ -105,7 +105,6 @@ const Def* Rewriter::rewrite_imm_Idx    (const Idx*      ) { return world().type
 const Def* Rewriter::rewrite_imm_Nat    (const Nat*      ) { return world().type_nat();                                   }
 const Def* Rewriter::rewrite_imm_Level  (const Level*    ) { return world().type_level();                                 }
 const Def* Rewriter::rewrite_imm_Lit    (const Lit*     d) { return world().lit    (rewrite(d->type()),   d->get());      }
-const Def* Rewriter::rewrite_imm_Match  (const Match*   d) { return world().match  (rewrite(d->ops()));                   }
 const Def* Rewriter::rewrite_imm_Sigma  (const Sigma*   d) { return world().sigma  (rewrite(d->ops()));                   }
 const Def* Rewriter::rewrite_imm_Type   (const Type*    d) { return world().type   (rewrite(d->level()));                 }
 const Def* Rewriter::rewrite_imm_LSucc  (const LSucc*   d) { return world().lsucc  (rewrite(d->op()),     d->offset());   }
@@ -219,6 +218,17 @@ const Def* Rewriter::rewrite_imm_Axm(const Axm* a) {
         return world().axm(a->normalizer(), a->curry(), a->trip(), type, a->plugin(), a->tag(), a->sub());
     }
     return a;
+}
+
+const Def* Rewriter::rewrite_imm_Match(const Match* d) {
+    auto new_scrutinee = rewrite(d->scrutinee());
+    if (auto inj = new_scrutinee->isa<Inj>()) return world().app(rewrite(d->arm(inj->index())), inj->value());
+
+    auto new_ops = DefVec(d->num_ops());
+    new_ops[0]   = new_scrutinee;
+    for (size_t i = 1, e = d->num_ops(); i != e; ++i)
+        new_ops[i] = rewrite(d->op(i));
+    return world().match(new_ops);
 }
 
 const Def* Rewriter::rewrite_imm_Extract(const Extract* ex) {
