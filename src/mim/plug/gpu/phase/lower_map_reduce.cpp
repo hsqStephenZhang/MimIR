@@ -2995,9 +2995,8 @@ Lam* build_cell_kernel(World& w,
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat_1(), T, n, n, T});
     run = w.app(run, {w.lit_nat(grid.total), w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1(),
-                      w.lit_ff()});
-    run = w.app(run, {take, w.bot(T), take});
-    run = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
+                      w.lit_ff(), take, w.bot(T), take, rd,
+                      w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
                       w.lit_nat_0(), wr, wr, w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(),
                       w.lit_ff(), w.lit_nat_0()});
     run = w.app(run, tree);
@@ -3745,13 +3744,66 @@ Lam* build_tree_kernel(World& w,
     run            = w.app(run, {w.lit_nat(nis), To, LRo, n, Tis});
     // Measured on H200: loading the next fragments early costs 2–18 % at 1024³ and 512 × 2048 × 8192.
     run = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw),
-                      w.lit_bool(w.driver().arg_nat("gpu", "frag-pipe").value_or(0) != 0)});
-    run = w.app(run, {global_comb, init, merge});
-    run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
+                      w.lit_bool(w.driver().arg_nat("gpu", "frag-pipe").value_or(0) != 0), global_comb, init, merge,
+                      w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
                       w.lit_bool(accum_ok), w.lit_bool(w4ok), w.lit_nat(reduce_order(w, global_comb, To, init))});
     run = run_tree(w, w.lit_nat(nis), n, run, 0, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
+    return kernel;
+}
+
+/// build_tree_kernel, shared with an earlier kernel of @p memo built from alpha-equal inputs.
+Lam* shared_tree_kernel(fe::Vector<std::pair<DefVec, Lam*>>& memo,
+                        World& w,
+                        const Def* tree,
+                        const Grid& grid,
+                        nat_t rn,
+                        const Def* Ro,
+                        const Def* Sr,
+                        const Def* So,
+                        const Mapped& ins,
+                        const Def* Tis,
+                        const Def* To,
+                        const Def* init,
+                        Lam* global_comb,
+                        const Def* merge,
+                        const Mapped& post_ins,
+                        Lam* global_post,
+                        const Def* out_dptr,
+                        bool accum_ok,
+                        nat_t vw,
+                        const Vector<nat_t>& loops,
+                        const char* name          = "mapReduceTreeKernel",
+                        bool flat                 = false,
+                        const Vector<bool>& runs4 = {},
+                        nat_t n_parts             = 1) {
+    auto types
+        = [&](const DefVec& defs) { return w.tuple(DefVec(defs.size(), [&](size_t i) { return defs[i]->type(); })); };
+    auto key
+        = DefVec{tree,
+                 w.tuple({w.lit_nat(grid.n_groups), w.lit_nat(grid.n_items), w.lit_nat(grid.total), w.lit_nat(rn)}),
+                 Ro,
+                 Sr,
+                 So,
+                 w.tuple({w.tuple(ins.rs), w.tuple(ins.ss), w.tuple(ins.maps), types(ins.dptrs)}),
+                 Tis,
+                 To,
+                 init,
+                 global_comb,
+                 merge ? merge : static_cast<const Def*>(w.tuple()),
+                 w.tuple({w.tuple(post_ins.rs), w.tuple(post_ins.ss), w.tuple(post_ins.maps), types(post_ins.dptrs)}),
+                 global_post ? static_cast<const Def*>(global_post) : w.tuple(),
+                 out_dptr->type(),
+                 w.tuple({w.lit_bool(accum_ok), w.lit_nat(vw), w.lit_bool(flat), w.lit_nat(n_parts)}),
+                 w.tuple(DefVec(loops.size(), [&](size_t i) { return w.lit_nat(loops[i]); })),
+                 w.tuple(DefVec(runs4.size(), [&](size_t i) { return w.lit_bool(runs4[i]); }))};
+    for (auto& [k, kernel] : memo)
+        if (std::ranges::equal(k, key, [](const Def* a, const Def* b) { return Check::test_alpha(a, b); }))
+            return kernel;
+    auto kernel = build_tree_kernel(w, tree, grid, rn, Ro, Sr, So, ins, Tis, To, init, global_comb, merge, post_ins,
+                                    global_post, out_dptr, accum_ok, vw, loops, name, flat, runs4, n_parts);
+    memo.emplace_back(std::move(key), kernel);
     return kernel;
 }
 
@@ -3927,9 +3979,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             grid       = p.grid();
             auto runs4 = Vector<bool>(
                 nis_n, [&](size_t i) { return p.vec4 && nis_n == 2 && rr == 1 && steps_flat(w, mr, i, rn - 1, p.K); });
-            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       nullptr, post_map, global_post, dst, p.atomic, p.vec4 ? 4 : 1, p.out_loops,
-                                       "mapReduceTreeKernel", false, runs4, np);
+            kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                        global_comb, nullptr, post_map, global_post, dst, p.atomic, p.vec4 ? 4 : 1,
+                                        p.out_loops, "mapReduceTreeKernel", false, runs4, np);
         }
     } else if (auto plan = !w.driver().arg_nat("gpu", "pe-window").value_or(0)
                              ? std::nullopt
@@ -3950,8 +4002,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                        {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(bc), w.lit_nat(p.TM), w.lit_nat(p.TN),
                         w.lit_nat(lv.WM), w.lit_nat(lv.WN), w.lit_nat(lv.GM), w.lit_bool(p.Dbuf != 0 && p.vec4)});
         grid   = p.grid();
-        kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                   nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1, p.out_loops);
+        kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                    global_comb, nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1,
+                                    p.out_loops);
     } else if (tree) {
         if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
             rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
@@ -3959,9 +4012,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
-            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       rplan->merge, post_map, global_post, out_dptr, false, 1,
-                                       Vector<nat_t>(ro, [](size_t d) { return d; }));
+            kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                        global_comb, rplan->merge, post_map, global_post, out_dptr, false, 1,
+                                        Vector<nat_t>(ro, [](size_t d) { return d; }));
         }
     }
     if (kernel) {
@@ -3984,9 +4037,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                             })),
              w.lit_nat(nt)});
         grid   = Grid{ct.grid.n_groups, ct.grid.n_items * nt, ct.grid.total};
-        kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                   nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr, false, 1, *loops,
-                                   "mapReduceCellTreeKernel", flat);
+        kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                    global_comb, nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr,
+                                    false, 1, *loops, "mapReduceCellTreeKernel", flat);
     } else if (rplan) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);

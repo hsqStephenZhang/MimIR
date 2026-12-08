@@ -1346,9 +1346,9 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
 /// Shared boxes pad their contiguous loop's rows by `pad` to spread the reads over the banks.
 /// `frags` lets a `Leaf` whose slots are all staged load the next step's fragments while it computes, where its registers and work-items permit.
 anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
-    (Sr: «Rn; Nat», pad vw: Nat, frags: Bool)
-    (comb: Fn [GlobalM, To, «i: N; Ts#i»] → [GlobalM, To], init: To, merge: Fn [GlobalM, To, To] → [GlobalM, To])
-    (reads: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, Ts#i]», reads4: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, «4; Ts#i»]», v4: «N; Bool»,
+    (Sr: «Rn; Nat», pad vw: Nat, frags: Bool,
+     comb: Fn [GlobalM, To, «i: N; Ts#i»] → [GlobalM, To], init: To, merge: Fn [GlobalM, To, To] → [GlobalM, To],
+     reads: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, Ts#i]», reads4: «i: N; [GlobalM, «Rn; Nat»] → [GlobalM, «4; Ts#i»]», v4: «N; Bool»,
      deps: «N; «Rn; Bool»», inner: «N; Nat»,
      write accum: [GlobalM, «Ro; Nat», To] → GlobalM, write4: [GlobalM, «Ro; Nat», «4; To»] → GlobalM, accum_ok w4ok: Bool, order: Nat)
     (sched: Tree (N, Rn))

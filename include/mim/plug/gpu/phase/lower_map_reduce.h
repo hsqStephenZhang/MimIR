@@ -63,6 +63,7 @@ private:
     Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty);
 
     DefSet kernels_;
+    fe::Vector<std::pair<DefVec, Lam*>> tree_kernels_;
     DefMap<Uses> uses_;
     DefMap<Pos> pos_;
     DefMap<const App*> next_;

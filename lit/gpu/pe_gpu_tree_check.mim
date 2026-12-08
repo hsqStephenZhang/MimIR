@@ -18,8 +18,8 @@ lam rd (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, F32] = (m, 0:F32);
 lam rd4 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›);
 lam wr (m: gpu.GlobalM, _: «2; Nat», _: F32): gpu.GlobalM = m;
 lam wr4 (m: gpu.GlobalM, _: «2; Nat», _: «4; F32»): gpu.GlobalM = m;
-let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1, ff) (mac, 0:F32, gpu.simt_take @F32)
-    ((rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
+let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1, ff, mac, 0:F32, gpu.simt_take @F32,
+    (rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
 
 // CHECK-NOT: Tree:
 lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
