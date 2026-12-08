@@ -32,7 +32,8 @@
 // WS-DAG: tile the f16 contraction over ‹3; 128› on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=2, b_k_major=1, warp-specialized)
 
 // A persistent kernel on one SM runs every tile in turn on one ring.
-// PERSIST-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=128, BN=256, BK=64, Stages=4, b_k_major=0, warp-specialized, persistent over 1 CTAs)
+// PERSIST-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, persistent over 3 CTAs)
+// PERSIST-DAG: tile the f16 contraction over (768, 128, 128) on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=2, b_k_major=0, prologue on A, persistent over 4 CTAs)
 
 // WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=4, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)

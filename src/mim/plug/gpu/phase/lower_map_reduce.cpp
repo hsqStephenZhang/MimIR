@@ -1398,8 +1398,7 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t bm        = w.driver().arg_nat("gpu", "bm").value_or(0);
     nat_t bn        = w.driver().arg_nat("gpu", "bn").value_or(0);
     nat_t st        = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
-    bool persistent = w.driver().arg_nat("gpu", "persistent").value_or(0) != 0;
-    bool ws         = persistent || w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
+    bool ws         = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
     // A producer warp frees the two consumer warpgroups' registers for 64×256 accumulators each.
     if (ws && bm == 0 && bn == 0) {
         bm = M >= 128 ? 128 : 64;
@@ -1438,17 +1437,14 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t pref_stages = std::min<nat_t>(4, smem_sm / (resident * bytes_per_stage));
     // `gpu.ring_fold` needs two slots even for a single K tile.
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
-    // A persistent ring runs on across tiles, so its slots stay literal only if a tile's blocks fill whole turns.
-    if (persistent && !w.driver().arg_nat("gpu", "wgmma-stages"))
-        for (nat_t s = st; s >= 2; --s)
-            if (k_tiles % s == 0) {
-                st = s;
-                break;
-            }
     if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
     if (ws && (bm / 64 + 1) * 128 > 1024) return reject("ws_threads");
-    nat_t ctas = persistent ? std::min(tiles, sms) : 0;
+    // A grid of more tiles than the SMs hold at once runs them in rounds on as many work-groups as they hold;
+    // a producer-warp plan's launch takes all registers of an SM.
+    nat_t held      = sms * (ws ? 1 : std::max<nat_t>(1, smem_sm / (st * bytes_per_stage)));
+    bool persistent = w.driver().arg_nat("gpu", "persistent").value_or(tiles > held ? 1 : 0) != 0;
+    nat_t ctas      = persistent ? std::min(tiles, held) : 0;
     // The tiles a persistent kernel's work-groups run at the same time share panels in L2 best when they make one group
     // of rows (measured on an H200).
     nat_t group = 8;
