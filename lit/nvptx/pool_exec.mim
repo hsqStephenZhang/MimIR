@@ -1,4 +1,4 @@
-// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t
 // RUN: %mim -p opt -p gpu %S/resident_exec.mim -p nvptx -X nvptx:pool=1 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
 // RUN: %FileCheck %s --input-file=%t.ll
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/resident_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
