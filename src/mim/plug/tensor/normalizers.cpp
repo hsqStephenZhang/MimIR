@@ -969,7 +969,7 @@ const Def* normalize_cpu_knobs(const Def*, const Def* c, const Def*) {
                     knob("cpu-mr", 0), knob("cpu-nr", 0), knob("cpu-mc", 0), knob("cpu-nc", 0), knob("cpu-kc", 0),
                     knob("cpu-order", 0), knob("cpu-dyn-k", 1), knob("cpu-pack-b", 0),
                     knob("cpu-conv", w.driver().is_loaded("gpu") ? 3 : 0), knob("cpu-pack-a", 0), knob("cpu-laps", 0),
-                    knob("cpu-short", 0)});
+                    knob("cpu-short", 0), knob("cpu-epi", 0)});
 }
 
 /// A tuple by its elements, since a tuple of equal elements would print as a pack.

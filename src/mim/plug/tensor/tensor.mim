@@ -753,8 +753,8 @@ axm if_static: {T: *} → [k: Nat, s d: T] → T, normalize_if_static;
 ///
 /// ### cpu_knobs
 ///
-/// The CPU blocking knobs `(vec_bytes, registers, cache, mr, nr, mc, nc, kc, order, dyn_k, pack_b, conv, pack_a, laps, short)` from `-X btensor:vec-bytes`, `-X tensor:group-registers`, `group-cache` and `cpu-{mr,nr,mc,nc,kc,order,dyn-k,pack-b,conv,pack-a,laps,short}`; a block size of `0` is derived, and `0` leaves a rule to its default.
-axm cpu_knobs: [] → «15; Nat», normalize_cpu_knobs;
+/// The CPU blocking knobs `(vec_bytes, registers, cache, mr, nr, mc, nc, kc, order, dyn_k, pack_b, conv, pack_a, laps, short, epi)` from `-X btensor:vec-bytes`, `-X tensor:group-registers`, `group-cache` and `cpu-{mr,nr,mc,nc,kc,order,dyn-k,pack-b,conv,pack-a,laps,short,epi}`; a block size of `0` is derived, and `0` leaves a rule to its default.
+axm cpu_knobs: [] → «16; Nat», normalize_cpu_knobs;
 ///
 /// ### vec_width
 ///
@@ -1465,7 +1465,7 @@ priv anx lam conv_impl (R: Ring) {n cin cout h w kh kw: Nat}
             (aff_projn @(4, 2) (1, 3), conv2d_pixel_aff (stride, dilation, ow, kh, kw))
             (reshape (cout, cin, kh, kw) (cout, cin * taps) weight, padded);
     let flat_c = materialize flat;
-    let (_, _, _, _, _, _, _, _, _, _, _, how, _, _, _) = cpu_knobs ();
+    let (_, _, _, _, _, _, _, _, _, _, _, how, _, _, _, _) = cpu_knobs ();
     let small  = core.bit2.or 2 (ow < 32, how == 3);
     let out    = (canonical, reshape (n, cout, oh * ow) s_out flat_c)#(small);
     // A direct convolution keeps the window loops; `co` next to `ow` lets a register tile take the outer product of a weight column and an input row.
@@ -2430,12 +2430,17 @@ anx lam sched_size {N Rn: Nat} (t: SchedTree (N, Rn)): Nat =
          λ (_: Nat, _: Nat, _: Idx N, _: «Rn; Bool», _: PackOrd Rn, b: Nat): Nat = one b, λ (_: Idx N, _: StageLay Rn, b: Nat): Nat = one b, λ (_: Idx N, b: Nat): Nat = one b,
          λ (_: Nat, _: Nat, a: Nat, b: Nat): Nat = one (core.nat.add (a, b))) t;
 
+/// The loop an epilogue over `Ro` output loops runs as its vector loop: the last, along which a tile's cells are contiguous, or none (`Ro`) if `how = 1`.
+/// `btensor.mr_nest` runs it as a scalar loop where its extent is 1.
+anx lam epilogue_vdim (Ro: Nat) (how: Nat): Nat = core.select (core.select (how == 1, tt, Ro == 0), Ro, core.nat.sub (Ro, 1));
+
 /// `post` with its epilogue inputs as a map over a tile of the result: the cells `cells` gives for the coordinates below `ext`.
 anx lam levels_epilogue {To: *, Ro: Nat, So: «Ro; Nat»} {nps: Nat, Tps: «nps; *», Rps: «j: nps; Nat», Sps: «j: nps; «Rps#j; Nat»»}
     (post: Fn [mem.M 0, To, «j: nps; Tps#j»] → [mem.M 0, To], post_maps: «j: nps; «Ro; affine.Index» → «Rps#j; affine.Index»»,
      post_is: «j: nps; buffer.Buf (Rps#j, Sps#j, Tps#j)»)
     (m: mem.M 0, dst: buffer.Buf (Ro, So, To), cells: «Ro; affine.Index» → «Ro; affine.Index», ext: «Ro; Nat»): [mem.M 0, buffer.Buf (Ro, So, To)] =
-    btensor.map_reduce_post @(1, nps) @(To, To, Ro, Ro, btensor.SchedT) (So, ext, btensor.mk_sched (Ro, 0))
+    let (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, how) = cpu_knobs ();
+    btensor.map_reduce_post @(1, nps) @(To, To, Ro, Ro, btensor.SchedT) (So, ext, btensor.mk_sched (epilogue_vdim Ro how, 0))
         @(To, Ro, So, Tps, Rps, Sps) @To (levels_take_mem @To, ⊥:To, post) cells (cells, post_maps) (m, dst, dst, post_is);
 
 /// The epilogue that leaves every cell as it is.
@@ -2463,7 +2468,7 @@ lam levels_mul (a b: Nat): Nat =
 /// A box is measured where its loops start, so a floordiv whose tiles start at a multiple of its divisor overlaps nothing.
 /// An unknown size, given as 0, leaves no overlap.
 anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat», Ts: «N; *»} (maps: «i: N; Aff (Rn, Rs#i)», work: «N; Nat») (sizes: «Rn; Nat», d ts: Nat): «N; Bool» =
-    let (_, _, cache, _, _, _, _, _, _, _, _, _, _, _, _) = cpu_knobs ();
+    let (_, _, cache, _, _, _, _, _, _, _, _, _, _, _, _, _) = cpu_knobs ();
     let n    = sizes#(core.idx 0 Rn d);
     let full = core.nat.div (n, ts);
     let tail = core.nat.rem (n, ts);
@@ -3120,7 +3125,7 @@ anx lam pe_select {nis rn ro: Nat}
 /// `fuse#i` stages slot `i`'s producer, at most one of them: `1` one without a contraction, `2` a contraction; per band only if `cheap` allows it, else once at the root.
 /// `dyn_k = 1` gives the `K` loop a run-time tail, which halves the code of a shape whose `K` leaves one at 1–3% speed (251×257×263, 1021×1031×1033).
 anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, lay_a: StageLay Rn, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool»): SchedTree (2, Rn) =
-    let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _, pack_a_o, laps_o, short_o) = cpu_knobs ();
+    let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _, pack_a_o, laps_o, short_o, _) = cpu_knobs ();
     let m_ax  = Ro - 2;
     let n_ax  = Ro - 1;
     let k_ax  = Ro;
@@ -3234,7 +3239,7 @@ anx lam sink_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes: �
     (generic_leaf (N, Rn, Ro) (red_unit, out_unit, lanes) (sizes, dyn), sched_leaf @(N, Rn) (core.nat.sub (Rn, 1)))#(core.select (Ro == Rn, out_unit, ff));
 
 anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes bytes: Nat, outer: Bool, fuse: «N; Nat», cheap: [«Rn; Nat», Nat, Nat] → «N; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
-    let (vec_bytes, regs, cache, _, _, _, _, _, _, _, _, trial, _, _, _) = cpu_knobs ();
+    let (vec_bytes, regs, cache, _, _, _, _, _, _, _, _, trial, _, _, _, _) = cpu_knobs ();
     let last   = core.nat.sub (Ro, 1);
     let dyn_at = λ (d: Nat): Bool = core.select (d < Rn, dyn#(core.idx 0 Rn d), ff);
     // `Peel` is `Fixed` on a static extent, and keeps the whole tiles of a run-time one static.

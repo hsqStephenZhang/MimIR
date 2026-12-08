@@ -44,6 +44,7 @@ static constexpr PluginArg known_args[] = {
     {"pe-view=<n>", "Lower a row-major reshape of a whole buffer to a view of that buffer (default `1`), or `0` to a copy."},
     {"cpu-laps=<n>", "Whether the CPU tiling stages a fused slot outside the loops before `M` over which its boxes overlap, per `tensor.stage_laps`: `0` where that rule says so (default), `1` never."},
     {"cpu-short=<n>", "Whether the CPU tiling splits a static last loop shorter than one vector into power-of-two pieces, per `tensor.cpu_leaf`: `0` where that rule says so (default), `1` never."},
+    {"cpu-epi=<n>", "How an epilogue mapped in the leaf runs, per `tensor.epilogue_vdim`: `0` as a vector loop along the last output loop (default), `1` as a scalar nest."},
     {"gpu-epilogue=<n>", "With the `gpu` plugin loaded, `1` fuses a trailing elementwise map into the epilogue of a map-reduce that reads a window (a convolution), or of a contraction with less than a wave of output tiles over a long K, as on the CPU; the default `0` gives it a kernel of its own, so that the contraction may split K."},
     {"cpu-conv=<n>", "How the CPU lowers a convolution through `run_levels`: `1` as a direct convolution over `(n, oh, co, ow | ci, kh, kw)`, `2` as an implicit im2col contraction, `3` as one over the flattened pixels, which a GPU contraction kernel tiles (default with the `gpu` plugin), `0` picks the direct form for a unit-stride window on rows of at least 32 (default)."},
 };
