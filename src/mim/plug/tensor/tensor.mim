@@ -3164,7 +3164,12 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
                     let read = core.select (dep#a#d, tt, dep#b#d);
                     core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (core.select (lapped d, ff, read), (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
                 (‹d: Rn; d›, t);
-        let tree  = batch tt (peel m_ax mr (peel n_ax nr (sched_leaf @(2, Rn) m_ax)));
+        // A static last loop shorter than one vector would run masked or as gathers, so it splits into power-of-two pieces that each fill their vector.
+        let short  = core.select (dyn#(core.idx 0 Rn n_ax), ff, n_ext < lanes);
+        let pieces = vec.fold.r @(T, Idx 5) @5 (λ (i: Idx 5, t: T): T =
+            let w = core.nat.div (lanes, (1, 2, 4, 8, 16)#(i));
+            (t, sched_split @(2, Rn) (n_ax, w, SplitMode#Fixed, sched_switch @(2, Rn) (n_ax, w, t, sched_leaf @(2, Rn) m_ax)))#(1 < w)) (‹i: 5; i›, sched_leaf @(2, Rn) Rn);
+        let tree   = batch tt (peel m_ax mr ((peel n_ax nr (sched_leaf @(2, Rn) m_ax), pieces)#(short)));
         let hold_a = λ (t: T): T = (pack_a t, t)#(core.select (swap, ff, core.select (thin, tt, early)));
         let tree  = ((hold_a, pack_b)#(swap)) tree;
         let tree  = split (core.select (swap, n_ax, m_ax)) mc tree;
