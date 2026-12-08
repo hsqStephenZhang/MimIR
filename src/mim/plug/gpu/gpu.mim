@@ -920,118 +920,6 @@ anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, p
         (as_consumer, as_producer)#(producer) (m1, m3);
     cps.cps2ds run opened;
 
-/// Generic `Stages`-stage static-ring software pipeline (`Stages >= 1`) over `n_steps` iterations.
-/// Polymorphic in:
-/// - `Slot`: per-stage shared-memory handle (e.g. `[SaPtr, SbPtr]`).
-/// - `Tok`:  in-flight handle between `issue` and `arrive` (e.g. `[PrefA, PrefB]` for register-prefetch
-///           double-buffering, or `[]` for hardware `cp.async` / TMA rings).
-/// - `Acc`:  loop-carried register accumulator.
-///
-/// The main loop steps by `Stages` and statically unrolls `0..Stages-1` via `simt_unroll`, so every
-/// `slots#u` index folds to a compile-time constant with zero runtime modulo or dynamic slot lookup.
-anx lam simt_pipe_n {Slot Tok Acc: *} (Stages n_steps: Nat) (issue_first: Bool)
-    (slots: «Stages; Slot»)
-    (m1: GlobalM, m3: SharedM, acc0: Acc)
-    (issue:   [Nat, GlobalM, SharedM, Slot] → [GlobalM, SharedM, Tok],
-     arrive:  [Nat, Nat, GlobalM, SharedM, Slot, Tok] → [GlobalM, SharedM],
-     compute: [GlobalM, SharedM, Slot, Acc] → [GlobalM, SharedM, Acc])
-    : [GlobalM, SharedM, Acc] =
-    let ok_stages = refly.check (0 < Stages, 0 < Stages, "gpu.simt_pipe_n: Stages must be > 0");
-    let State     = [GlobalM, SharedM, Acc];
-    let run_single = λ (comp: [GlobalM, SharedM, Slot, Acc] → State): State =
-        let s0 = slots#(core.idx 0 Stages 0);
-        simt_k_loop @Acc n_steps (m1, m3, acc0)
-            (λ (k: Nat, m1: GlobalM, m3: SharedM, acc: Acc): State =
-                let (m1, m3, tok) = issue (k, m1, m3, s0);
-                let (m1, m3)      = arrive (k, 0, m1, m3, s0, tok);
-                let (m1, m3, acc) = comp (m1, m3, s0, acc);
-                let (m1, m3)      = sync_work_items (m1, m3);
-                (m1, m3, acc));
-    let run_multi = λ (comp: [GlobalM, SharedM, Slot, Acc] → State): State =
-        let raw_d  = core.select (core.nat.sub (Stages, 1) < n_steps, core.nat.sub (Stages, 1), n_steps);
-        let D      = core.select (core.bit2.and 2 (1 < Stages, 0 < n_steps), raw_d, 1);
-        let Q      = core.nat.sub (D, 1);
-        let Q1     = core.select (0 < Q, Q, 1);
-        let body   = core.nat.sub (n_steps, D);
-        let chunks = core.nat.div (body, Stages);
-        let rem    = core.nat.rem (body, Stages);
-        let run_pipe = λ {Toks: *} (m1: GlobalM, m3: SharedM, toks0: Toks,
-                                    step_tok: [Toks, Tok] → [Tok, Toks],
-                                    get_tok:  [Toks, Idx Q] → Tok): State =
-            let LoopSt = [Acc, Toks];
-            let step_u = λ (k u: Nat, m1: GlobalM, m3: SharedM, acc: Acc, toks: Toks): [GlobalM, SharedM, LoopSt] =
-                let cur           = slots#(core.idx 0 Stages u);
-                let nxt_i         = slots#(core.idx 0 Stages (core.nat.rem (core.nat.add (u, D), Stages)));
-                let nxt_a         = slots#(core.idx 0 Stages (core.nat.rem (core.nat.add (u, 1), Stages)));
-                let StepPair      = [GlobalM, SharedM, Acc, Tok];
-                let do_iss_first  = λ ((m1: GlobalM, m3: SharedM, acc: Acc)): StepPair =
-                    let (m1, m3, nt)  = issue (core.nat.add (k, D), m1, m3, nxt_i);
-                    let (m1, m3, acc) = comp (m1, m3, cur, acc);
-                    (m1, m3, acc, nt);
-                let do_cmp_first  = λ ((m1: GlobalM, m3: SharedM, acc: Acc)): StepPair =
-                    let (m1, m3, acc) = comp (m1, m3, cur, acc);
-                    let (m1, m3, nt)  = issue (core.nat.add (k, D), m1, m3, nxt_i);
-                    (m1, m3, acc, nt);
-                let (m1, m3, acc, nt) = (do_cmp_first, do_iss_first)#(issue_first) (m1, m3, acc);
-                let (arr_tok, ts) = step_tok (toks, nt);
-                let (m1, m3)      = arrive (core.nat.add (k, 1), Q, m1, m3, nxt_a, arr_tok);
-                (m1, m3, (acc, ts));
-            let do_chunks = λ (c: [GlobalM, SharedM, Slot, Acc] → State): [GlobalM, SharedM, LoopSt] =
-                simt_k_loop @LoopSt chunks (m1, m3, (acc0, toks0))
-                    (λ (ch: Nat, m1: GlobalM, m3: SharedM, (acc: Acc, toks: Toks)): [GlobalM, SharedM, LoopSt] =
-                        let base = core.nat.mul (ch, Stages);
-                        simt_unroll @[GlobalM, SharedM, LoopSt] Stages (m1, m3, (acc, toks))
-                            (λ (u: Idx Stages, (m1: GlobalM, m3: SharedM, (acc: Acc, toks: Toks))): [GlobalM, SharedM, LoopSt] =
-                                let ui = core.idx2nat u;
-                                step_u (core.nat.add (base, ui), ui, m1, m3, acc, toks)));
-            let (m1, m3, (acc, toks)) = (λ (_: [GlobalM, SharedM, Slot, Acc] → State): [GlobalM, SharedM, LoopSt] = (m1, m3, (acc0, toks0)),
-                                         do_chunks)#(core.ncmp.ne (chunks, 0)) comp;
-            let do_rem = λ (c: [GlobalM, SharedM, Slot, Acc] → State): [GlobalM, SharedM, LoopSt] =
-                let base = core.nat.mul (chunks, Stages);
-                simt_unroll @[GlobalM, SharedM, LoopSt] rem (m1, m3, (acc, toks))
-                    (λ (u: Idx rem, (m1: GlobalM, m3: SharedM, (acc: Acc, toks: Toks))): [GlobalM, SharedM, LoopSt] =
-                        let ui = core.idx2nat u;
-                        step_u (core.nat.add (base, ui), ui, m1, m3, acc, toks));
-            let (m1, m3, (acc, toks)) = (λ (_: [GlobalM, SharedM, Slot, Acc] → State): [GlobalM, SharedM, LoopSt] = (m1, m3, (acc, toks)),
-                                         do_rem)#(core.ncmp.ne (rem, 0)) comp;
-            let cur0          = slots#(core.idx 0 Stages (core.nat.rem (body, Stages)));
-            let (m1, m3, acc) = comp (m1, m3, cur0, acc);
-            simt_unroll @State Q (m1, m3, acc)
-                (λ (e: Idx Q, (m1: GlobalM, m3: SharedM, acc: Acc)): State =
-                    let ei       = core.idx2nat e;
-                    let step_k   = core.nat.add (core.nat.add (body, 1), ei);
-                    let slot_i   = core.nat.rem (step_k, Stages);
-                    let cur      = slots#(core.idx 0 Stages slot_i);
-                    let rem_wait = core.nat.sub (core.nat.sub (Q, 1), ei);
-                    let (m1, m3) = arrive (step_k, rem_wait, m1, m3, cur, get_tok (toks, e));
-                    comp (m1, m3, cur, acc));
-        let s0             = slots#(core.idx 0 Stages 0);
-        let (m1, m3, tok0) = issue (0, m1, m3, s0);
-        let run_q0 = λ (_: [GlobalM, SharedM, Slot, Acc] → State): State =
-            let (m1, m3) = arrive (0, 0, m1, m3, s0, tok0);
-            run_pipe @[] (m1, m3, (),
-                λ (_: [], nt: Tok): [Tok, []] = (nt, ()),
-                λ (_: [], _: Idx Q): Tok = ⊥:Tok);
-        let run_qn = λ (_: [GlobalM, SharedM, Slot, Acc] → State): State =
-            let ToksQ = «Q1; Tok»;
-            let (m1, m3, toks0) = simt_unroll @[GlobalM, SharedM, ToksQ] Q (m1, m3, ‹Q1; ⊥:Tok›)
-                (λ (q: Idx Q, (m1: GlobalM, m3: SharedM, ts: ToksQ)): [GlobalM, SharedM, ToksQ] =
-                    let qi            = core.nat.add (core.idx2nat q, 1);
-                    let (m1, m3, tok) = issue (qi, m1, m3, slots#(core.idx 0 Stages qi));
-                    (m1, m3, ts#(core.idx 0 Q1 (core.idx2nat q)) ← tok));
-            let (m1, m3) = arrive (0, Q, m1, m3, s0, tok0);
-            let step_q = λ (ts: ToksQ, nt: Tok): [Tok, ToksQ] =
-                let head = ts#(core.idx 0 Q1 0);
-                let nxt: ToksQ = ‹j: Q1; (ts#(core.idx 0 Q1 (core.nat.add (core.idx2nat j, 1))), nt)#(core.idx2nat j == core.nat.sub (Q1, 1))›;
-                (head, nxt);
-            run_pipe @ToksQ (m1, m3, toks0, step_q,
-                λ (ts: ToksQ, e: Idx Q): Tok = ts#(core.idx 0 Q1 (core.idx2nat e)));
-        (run_q0, run_qn)#(0 < Q) comp;
-    let do_any = λ (c: [GlobalM, SharedM, Slot, Acc] → State): State =
-        (run_single, run_multi)#(1 < Stages) c;
-    (λ (_: [GlobalM, SharedM, Slot, Acc] → State): State = (m1, m3, acc0),
-     do_any)#(core.bit2.and 2 (ok_stages, core.ncmp.ne (n_steps, 0))) compute;
-
 ///
 /// ## GPU Schedule Tree
 ///
@@ -1827,7 +1715,6 @@ anx lam simt_reduce_tree {N: Nat} (Rn: Nat) (NT: Nat): Tree (N, Rn) =
 /// Compile-time-erased layouts and warp-collective Tensor Core fragments over 16-byte chunks:
 /// - `cu_swizzle_chunk` / `cu_smem_chunk_ptr`: bank-conflict-free 64B (`Swizzle<2,3,2>`) and 128B+ (`Swizzle<3,3,3>`) XOR layouts.
 /// - `cu_mma_m16n8k16_*`: PTX ISA `m16n8k16` coordinate maps for `C`, `A` (`ldmatrix.x4`), and `B` (both `NN` via `.trans` and `NT`).
-/// - `cu_mma_frag_row_reduce` / `cu_mma_frag_c2_to_a`: composable register-fragment algebra (row reductions, C→A in-register recast).
 /// - `cu_copy_tile_cp_async` / `cu_warp_mma_m16n8k16` / `cu_store_mma_c`: the multi-stage async Tensor Core GEMM steps of `aam_run`.
 
 /// Bank-conflict-free XOR swizzle on 16-byte column chunk index `c8` of row `r`:
@@ -1865,34 +1752,6 @@ anx lam cu_mma_m16n8k16_b_addr_rn (lane: Nat): [Nat, Nat] =
 anx lam cu_mma_m16n8k16_b_addr_rk (lane: Nat): [Nat, Nat] =
     (core.nat.add (core.nat.rem (lane, 8), core.nat.mul (8, core.nat.div (lane, 16))),
      core.nat.rem (core.nat.div (lane, 8), 2));
-
-/// PE-erased register-fragment row reduction over a warp's `WM × WN` grid of `m16n8k16` F32 C-fragments.
-/// Reduces all `8 * WN` columns of each logical row in registers + 4-lane quad `warp_shfl_xor` (offsets 2, 1),
-/// returning `«WM; «2; F32»»` (the upper `r0` and lower `r0 + 8` row results for this lane).
-anx lam cu_mma_frag_row_reduce (WM WN: Nat)
-    (init: math.F32, merge: Fn [GlobalM, math.F32, math.F32] → [GlobalM, math.F32])
-    (m1: GlobalM, acc: «WM; «WN; «4; math.F32»»»): [GlobalM, «WM; «2; math.F32»»] =
-    let Out = «WM; «2; math.F32»»;
-    simt_unroll @[GlobalM, Out] WM (m1, ‹WM; ‹2; init››)
-        (λ (mi: Idx WM, (m1: GlobalM, out: Out)): [GlobalM, Out] =
-            let (m1, r0, r1) = simt_unroll @[GlobalM, math.F32, math.F32] WN (m1, init, init)
-                (λ (ni: Idx WN, (m1: GlobalM, v0 v1: math.F32)): [GlobalM, math.F32, math.F32] =
-                    let c = acc#mi#ni;
-                    let (m1, v0) = cps.cps2ds merge (m1, v0, c#(core.idx 0 4 0));
-                    let (m1, v0) = cps.cps2ds merge (m1, v0, c#(core.idx 0 4 1));
-                    let (m1, v1) = cps.cps2ds merge (m1, v1, c#(core.idx 0 4 2));
-                    let (m1, v1) = cps.cps2ds merge (m1, v1, c#(core.idx 0 4 3));
-                    (m1, v0, v1));
-            let (m1, r0) = simt_warp_reduce @math.F32 4 merge (m1, r0);
-            let (m1, r1) = simt_warp_reduce @math.F32 4 merge (m1, r1);
-            (m1, out#mi ← (r0, r1)));
-
-/// PE-erased zero-smem register conversion of two side-by-side `16 × 8` F32 C-fragments into one `16 × 16` A-fragment.
-anx lam cu_mma_frag_c2_to_a {T: *} (down: math.F32 → T) (c0 c1: «4; math.F32»): «4; «2; T»» =
-    let cs: «2; «4; math.F32»» = (c0, c1);
-    ‹reg: 4; ‹h: 2;
-        let r = core.idx2nat reg;
-        down (cs#(core.idx 0 2 (core.nat.div (r, 2)))#(core.idx 0 4 (core.nat.add (core.nat.mul (2, core.nat.rem (r, 2)), core.idx2nat h))))››;
 
 /// Cooperative 16-byte `cp.async.cg.16` global→shared tile copy with swizzled destination layout.
 /// Out-of-bounds chunks zero-fill shared memory via `cp_async_zero_16`; `r_div` / `c_div` statically elide bounds checks.
@@ -2079,28 +1938,6 @@ lam cu_mma_row4 (lane: Nat) (m1: GlobalM, c: «4; math.F32»): [GlobalM, «4; ma
     let k       = (sel (c#0_4, c#2_4), sel (c#1_4, c#3_4));
     let (m1, r) = cu_quad_swap 2 (m1, (sel (c#2_4, c#0_4), sel (c#3_4, c#1_4)), 1);
     (m1, (sel (k#0_2, r#0_2), sel (k#1_2, r#1_2), sel (r#0_2, k#0_2), sel (r#1_2, k#1_2)));
-
-/// Write-back of a warp's `WM × WN` `m16n8k16` F32 accumulator fragments in 16-byte stores of a 4-byte output.
-/// The work-items of a quad exchange cells until each holds 4 adjacent cells of one row, which `write4` stores at once.
-anx lam cu_store_mma_c4 (M N BM BN WY WX: Nat)
-    (m1: GlobalM, block_m block_n wy wx lane: Nat,
-     acc: «core.nat.div (core.nat.div (BM, WY), 16); «core.nat.div (core.nat.div (BN, WX), 8); «4; math.F32»»»,
-     write4: [GlobalM, Nat, Nat, «4; math.F32»] → GlobalM): GlobalM =
-    let WM     = core.nat.div (core.nat.div (BM, WY), 16);
-    let WN     = core.nat.div (core.nat.div (BN, WX), 8);
-    let m_div  = core.nat.rem (M, BM) == 0;
-    let n_div  = core.nat.rem (N, BN) == 0;
-    let wm_off = core.nat.add (block_m, core.nat.mul (wy, core.nat.mul (WM, 16)));
-    let wn_off = core.nat.add (block_n, core.nat.mul (wx, core.nat.mul (WN, 8)));
-    let hi     = core.nat.rem (core.nat.div (lane, 2), 2) == 1;
-    simt_unroll @GlobalM WM m1 (λ (mi: Idx WM, m1: GlobalM): GlobalM =
-        let row  = core.nat.add (core.nat.add (core.nat.add (wm_off, core.nat.mul (core.idx2nat mi, 16)), core.nat.div (lane, 4)), core.select (core.nat.rem (lane, 2) == 1, 8, 0));
-        let ok_m = core.select (m_div, tt, core.ncmp.l (row, M));
-        simt_unroll @GlobalM WN m1 (λ (ni: Idx WN, m1: GlobalM): GlobalM =
-            let (m1, v) = cu_mma_row4 lane (m1, acc#mi#ni);
-            let col  = core.nat.add (wn_off, core.nat.add (core.nat.mul (8, core.idx2nat ni), core.select (hi, 4, 0)));
-            let ok_n = core.select (n_div, tt, core.ncmp.l (col, N));
-            simt_when @GlobalM (core.bit2.and 2 (ok_m, ok_n), m1, λ (m1: GlobalM): GlobalM = write4 (m1, row, col, v))));
 
 /// Write-back of a warp's `WM × WN` `m16n8k16` F32 accumulator fragments in 16-byte stores of a 2-byte output.
 /// For each pair of 8-column tiles, the work-items of a quad exchange cells until each holds 8 adjacent cells of one row, which `write8` stores at once.
@@ -2607,7 +2444,7 @@ nom AamView (T: *) = [
 /// and a pack asks `packs#i` for what it takes of a column once and for each element's pointer; `pro` is what the kernel maps a slot by.
 /// `slots` says which slots `pro` maps and which are produced; `post` turns a product at loop coordinates into the element of a produced slot, and `red` is the kernel's reduction.
 /// The work-groups go down columns of `swizzle` tile rows of `m`, `groups` of them taking the tiles in turn if fewer than the tiles, and `write2` stores two cells of a row at the output's coordinates, merging if `merge`.
-/// A nonzero `wide` is the number of adjacent cells of a row, 16 bytes of the output, that `write4` or `write8` stores at once, so a quad's stores cover 32 contiguous bytes of a row.
+/// A `wide` of 8 lets `write8` store 8 adjacent cells of a row, 16 bytes of a 2-byte output, at once, so a quad's stores cover 32 contiguous bytes of a row.
 /// The tree's certificate must pass `aam_check`, and the kernel takes its synchronization from it.
 anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     (Sr: «Rn; Nat», swizzle groups: Nat, merge: Bool, order: Nat)
@@ -2616,7 +2453,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     (maps: «N; GlobalPtr «16; I64»», ptrs: «N; [GlobalM, «Rn; Nat»] → [GlobalM, GlobalPtr T]»,
      packs: «N; [[GlobalM, «Rn; Nat»] → [GlobalM, Nat], [GlobalM, Nat, «Rn; Nat»] → [GlobalM, GlobalPtr T]]»,
      outer inner: «N; Nat», pro: T → T, write2: [GlobalM, «Ro; Nat», «2; math.F32»] → GlobalM,
-     wide: Nat, write4: [GlobalM, «Ro; Nat», «4; math.F32»] → GlobalM, write8: [GlobalM, «Ro; Nat», «8; math.F32»] → GlobalM)
+     wide: Nat, write8: [GlobalM, «Ro; Nat», «8; math.F32»] → GlobalM)
     (slots: AamSlots (N, Rn), post: [GlobalM, «Rn; Nat», math.F32] → [GlobalM, math.F32], red: AamRed)
     (sched: Tree (N, Rn))
     (m1: GlobalM, m3: SharedM, group item: Nat)
@@ -2818,11 +2655,8 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     let eights = λ (): GlobalM = cu_store_mma_c8 (Sr#mi, Sr#ni, BM, BN, WY, WX)
                         (m1, ((st#blk)#mi)#lo, ((st#blk)#ni)#lo, core.nat.div (warp, WX), core.nat.rem (warp, WX), lane, acc,
                          λ (m: GlobalM, r c: Nat, v: «8; math.F32»): GlobalM = write8 (m, at (r, c), v));
-                    let fours  = λ (): GlobalM = cu_store_mma_c4 (Sr#mi, Sr#ni, BM, BN, WY, WX)
-                        (m1, ((st#blk)#mi)#lo, ((st#blk)#ni)#lo, core.nat.div (warp, WX), core.nat.rem (warp, WX), lane, acc,
-                         λ (m: GlobalM, r c: Nat, v: «4; math.F32»): GlobalM = write4 (m, at (r, c), v));
                     let eight = wide == 8;
-                    let whole = (pairs, (fours, eights)#eight)#(core.select (eight, core.nat.rem (core.nat.div (core.nat.div (BN, WX), 8), 2) == 0, wide == 4));
+                    let whole = (pairs, eights)#(core.bit2.and 2 (eight, core.nat.rem (core.nat.div (core.nat.div (BN, WX), 8), 2) == 0));
                     let normed = λ (): GlobalM =
                         let (_, _, ia, ib, oa, ob) = lrows st;
                         cu_frag_store NV4 fin (m1, sums, frags acc, oa, ob, ia, ib, lane, write);

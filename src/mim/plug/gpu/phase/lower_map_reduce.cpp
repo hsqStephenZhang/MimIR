@@ -999,16 +999,15 @@ nat_t sector_cells(const Def* Tp, nat_t n) {
     return 0;
 }
 
-/// The `n`-element vector store into global memory.
-const Def* vstore_n(World& w, nat_t n, const Def* T) {
-    auto st = n == 4 ? w.annex<gpu::vstore4>() : w.annex<gpu::vstore8>();
-    return w.app(st, {T, w.annex<gpu::addr_space_global>()});
+/// The 8-element vector store into global memory.
+const Def* vstore8(World& w, const Def* T) {
+    return w.app(w.annex<gpu::vstore8>(), {T, w.annex<gpu::addr_space_global>()});
 }
 
-/// A `write4`/`write8` of a `gpu.aam_run` over @p ro output loops that never stores @p n cells at once.
-const Def* aam_no_write(World& w, nat_t ro, nat_t n) {
+/// A `write8` of a `gpu.aam_run` over @p ro output loops that never stores 8 cells at once.
+const Def* aam_no_write(World& w, nat_t ro) {
     auto global_ty = w.annex<gpu::GlobalM>();
-    auto lam       = w.mut_lam(Defs{global_ty, w.arr(ro, w.type_nat()), w.arr(n, w.annex<math::F32>())}, global_ty);
+    auto lam       = w.mut_lam(Defs{global_ty, w.arr(ro, w.type_nat()), w.arr(8, w.annex<math::F32>())}, global_ty);
     return lam->set("noWrite")->set(true, lam->var(3, 0));
 }
 
@@ -1255,9 +1254,10 @@ Lam* build_tc_kernel(World& w,
     auto out_at   = write_at->var(3, 1);
     write_at->set(true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(3, 0), out_at->proj(3, 1),
                                          out_at->proj(3, 2), write_at->var(3, 2)}));
-    auto wide    = plan.atomic ? 0 : sector_cells(Tp, plan.N);
-    auto write_n = [&](nat_t n) -> const Def* {
-        if (n != wide) return aam_no_write(w, 3, n);
+    auto wide   = plan.atomic ? 0 : sector_cells(Tp, plan.N);
+    auto write8 = [&]() -> const Def* {
+        constexpr nat_t n = 8;
+        if (n != wide) return aam_no_write(w, 3);
         auto lam        = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
         auto [m, at, v] = lam->vars<3>();
         auto [b, r, c]  = at->projs<3>();
@@ -1269,7 +1269,7 @@ Lam* build_tc_kernel(World& w,
             auto [nm, pl, el] = w.app(cell_c, {cm, b, r, col, v->proj(n, l)})->projs<3>();
             cm = nm, es[l] = el, p0 = l == 0 ? pl : p0;
         }
-        return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, p0, w.tuple(es)}));
+        return lam->set(true, w.app(vstore8(w, Tp), {cm, p0, w.tuple(es)}));
     };
     auto pack  = w.tuple({pre_at, elem_at});
     auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
@@ -1299,8 +1299,7 @@ Lam* build_tc_kernel(World& w,
     tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                     w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
                              ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
-                    w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write_n(4),
-                    write_n(8)});
+                    w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write8()});
     tc = w.app(tc, aam_sum(w, 4, slots));
     tc = run_tree(w, two, four, tc, 1, tree);
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -1638,9 +1637,10 @@ Lam* build_wgmma_kernel(World& w,
     auto out_at       = write_at->var(3, 1);
     write_at->set(true,
                   w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
-    auto wide    = sector_cells(Tp, plan.N);
-    auto write_n = [&](nat_t n) -> const Def* {
-        if (n != wide) return aam_no_write(w, 2, n);
+    auto wide   = sector_cells(Tp, plan.N);
+    auto write8 = [&]() -> const Def* {
+        constexpr nat_t n = 8;
+        if (n != wide) return aam_no_write(w, 2);
         auto lam        = w.mut_lam(Defs{global_ty, w.arr(2, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
         auto [m, at, v] = lam->vars<3>();
         auto [r, c]     = at->projs<2>();
@@ -1651,13 +1651,13 @@ Lam* build_wgmma_kernel(World& w,
             auto [nm, el] = w.app(cell_c, {cm, r, col, v->proj(n, l)})->projs<2>();
             cm = nm, es[l] = el;
         }
-        return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, out_ptr(r, c), w.tuple(es)}));
+        return lam->set(true, w.app(vstore8(w, Tp), {cm, out_ptr(r, c), w.tuple(es)}));
     };
     const Def* wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
     wg            = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_nat(plan.ctas), w.lit_ff(), w.lit_nat(plan.order)});
     wg            = w.app(wg, {wgmma_op, mma_op});
     wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner, pro,
-                    write_at, w.lit_nat(wide), write_n(4), write_n(8)});
+                    write_at, w.lit_nat(wide), write8()});
     wg = w.app(wg, aam_sum(w, 3, slots));
     wg = run_tree(w, two, three, wg, 1, tree);
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -2928,8 +2928,7 @@ Lam* build_attn_kernel(World& w,
     tc = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                     w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
                              ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
-                    w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3, 4),
-                    aam_no_write(w, 3, 8)});
+                    w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3)});
     tc = w.app(tc, {slots, score_at, red});
     tc = run_tree(w, four, five, tc, 1, tree);
     auto [fg, fs] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
