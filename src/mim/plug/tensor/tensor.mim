@@ -753,8 +753,8 @@ axm if_static: {T: *} → [k: Nat, s d: T] → T, normalize_if_static;
 ///
 /// ### cpu_knobs
 ///
-/// The CPU blocking knobs `(vec_bytes, registers, cache, mr, nr, mc, nc, kc, order, dyn_k, pack_b, conv, pack_a)` from `-X btensor:vec-bytes`, `-X tensor:group-registers`, `group-cache` and `cpu-{mr,nr,mc,nc,kc,order,dyn-k,pack-b,conv,pack-a}`; a block size of `0` is derived.
-axm cpu_knobs: [] → «13; Nat», normalize_cpu_knobs;
+/// The CPU blocking knobs `(vec_bytes, registers, cache, mr, nr, mc, nc, kc, order, dyn_k, pack_b, conv, pack_a, laps, short)` from `-X btensor:vec-bytes`, `-X tensor:group-registers`, `group-cache` and `cpu-{mr,nr,mc,nc,kc,order,dyn-k,pack-b,conv,pack-a,laps,short}`; a block size of `0` is derived, and `0` leaves a rule to its default.
+axm cpu_knobs: [] → «15; Nat», normalize_cpu_knobs;
 ///
 /// ### vec_width
 ///
@@ -1465,7 +1465,7 @@ priv anx lam conv_impl (R: Ring) {n cin cout h w kh kw: Nat}
             (aff_projn @(4, 2) (1, 3), conv2d_pixel_aff (stride, dilation, ow, kh, kw))
             (reshape (cout, cin, kh, kw) (cout, cin * taps) weight, padded);
     let flat_c = materialize flat;
-    let (_, _, _, _, _, _, _, _, _, _, _, how, _) = cpu_knobs ();
+    let (_, _, _, _, _, _, _, _, _, _, _, how, _, _, _) = cpu_knobs ();
     let small  = core.bit2.or 2 (ow < 32, how == 3);
     let out    = (canonical, reshape (n, cout, oh * ow) s_out flat_c)#(small);
     // A direct convolution keeps the window loops; `co` next to `ow` lets a register tile take the outer product of a weight column and an input row.
@@ -2463,7 +2463,7 @@ lam levels_mul (a b: Nat): Nat =
 /// A box is measured where its loops start, so a floordiv whose tiles start at a multiple of its divisor overlaps nothing.
 /// An unknown size, given as 0, leaves no overlap.
 anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat», Ts: «N; *»} (maps: «i: N; Aff (Rn, Rs#i)», work: «N; Nat») (sizes: «Rn; Nat», d ts: Nat): «N; Bool» =
-    let (_, _, cache, _, _, _, _, _, _, _, _, _, _) = cpu_knobs ();
+    let (_, _, cache, _, _, _, _, _, _, _, _, _, _, _, _) = cpu_knobs ();
     let n    = sizes#(core.idx 0 Rn d);
     let full = core.nat.div (n, ts);
     let tail = core.nat.rem (n, ts);
@@ -3009,6 +3009,36 @@ anx lam run_levels {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss:
     run_levels_with @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr) (f, init) map_out
         (maps, ‹i: N; (Prod (Rs#i, Ts#i))#Plain›) (sched, cap0, dyn0) (m, xs0);
 ///
+/// ### stage_laps
+///
+/// The loops before `m_ax` that a staged slot reading the loops `reads` is staged outside of.
+/// Candidates are the loops it reads, from the innermost on; one is taken where its boxes overlap from one step to the next, unless the box grown by it, from `ext0` with each loop taken so far at its `sizes`, is cheap to stage per step (`cheap`).
+/// `how = 1` takes none.
+anx lam stage_laps (Rn: Nat) (how m_ax: Nat, reads: «Rn; Bool», ext0 sizes: «Rn; Nat», cheap: [«Rn; Nat», Nat, Nat] → Bool): «Rn; Bool» =
+    let Lap = [«Rn; Nat», «Rn; Bool»];
+    (vec.fold.r @(Lap, Idx Rn) @Rn
+        (λ (d: Idx Rn, acc: Lap): Lap =
+            let (ext, ls) = acc;
+            let wide = ‹e: Rn; core.select (core.icmp.e (e, d), sizes#e, ext#e)›;
+            let hit  = core.select (how == 1, ff, core.select (core.idx2nat d < m_ax, core.select (reads#d, core.select (cheap (wide, core.idx2nat d, 1), ff, tt), ff), ff));
+            ((ext, wide)#(hit), ls#d ← hit))
+        (‹d: Rn; d›, (ext0, ‹Rn; ff›)))#1₂;
+///
+/// ### cpu_leaf
+///
+/// The register tile's columns below `cpu_tree`'s row peels: `nr`-wide peels of the last loop `n_ax` under a leaf whose vector runs along it.
+/// A static last loop shorter than one vector (`n_ext < lanes`) would run masked or as gathers, so it splits into power-of-two pieces that each fill their vector, down to scalar.
+/// `how = 1` keeps the peels.
+anx lam cpu_leaf (Rn: Nat) (how m_ax n_ax nr lanes n_ext: Nat, dyn_n: Bool): SchedTree (2, Rn) =
+    let T      = SchedTree (2, Rn);
+    let leaf   = sched_leaf @(2, Rn) m_ax;
+    let peels  = (sched_par @(2, Rn) (‹d: Rn; core.select (core.idx2nat d == n_ax, nr, 0)›, leaf), sched_peel @(2, Rn) (n_ax, nr, leaf))#(dyn_n);
+    let short  = core.select (how == 1, ff, core.select (dyn_n, ff, n_ext < lanes));
+    let pieces = vec.fold.r @(T, Idx 5) @5 (λ (i: Idx 5, t: T): T =
+        let w = core.nat.div (lanes, (1, 2, 4, 8, 16)#(i));
+        (t, sched_split @(2, Rn) (n_ax, w, SplitMode#Fixed, sched_switch @(2, Rn) (n_ax, w, t, leaf)))#(1 < w)) (‹i: 5; i›, sched_leaf @(2, Rn) Rn);
+    (peels, pieces)#(short);
+///
 /// ### cpu_tree
 ///
 
@@ -3090,7 +3120,7 @@ anx lam pe_select {nis rn ro: Nat}
 /// `fuse#i` stages slot `i`'s producer, at most one of them: `1` one without a contraction, `2` a contraction; per band only if `cheap` allows it, else once at the root.
 /// `dyn_k = 1` gives the `K` loop a run-time tail, which halves the code of a shape whose `K` leaves one at 1–3% speed (251×257×263, 1021×1031×1033).
 anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, lay_a: StageLay Rn, sizes: «Rn; Nat», dyn: «Rn; Bool», fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool»): SchedTree (2, Rn) =
-    let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _, pack_a_o) = cpu_knobs ();
+    let (vec_bytes, regs, cache, mr_o, nr_o, mc_o, nc_o, kc_o, order, dyn_k, pack_b_o, _, pack_a_o, laps_o, short_o) = cpu_knobs ();
     let m_ax  = Ro - 2;
     let n_ax  = Ro - 1;
     let k_ax  = Ro;
@@ -3143,19 +3173,11 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         let peel  = λ (ax: Nat) (ts: Nat) (b: T): T =
             (sched_par @(2, Rn) (on ax ts, b), sched_peel @(2, Rn) (ax, ts, b))#(dyn#(core.idx 0 Rn ax));
         // The loops before `M` run one at a time: those neither slot reads inside the packs, which they leave unchanged, and the others outside, so that no panel spans them.
-        // A staged slot whose boxes overlap from one step of a loop before `M` to the next is staged outside that loop, from the innermost one on, while its box grown by that loop stays cheap to keep.
         let st     = (b, a)#(fuse#(a) != 0);
         let b_ax   = core.select (fuse#(a) != 0, m_ax, n_ax);
         let b_ts   = core.select (fuse#(a) != 0, mc, nc);
         let ext0   = ‹e: Rn; let x = core.idx2nat e; core.select (x < m_ax, 1, core.select (x == b_ax, nat_min b_ts (sizes#e), sizes#e))›;
-        let Lap    = [«Rn; Nat», «Rn; Bool»];
-        let lap    = (vec.fold.r @(Lap, Idx Rn) @Rn
-            (λ (d: Idx Rn, acc: Lap): Lap =
-                let (ext, ls) = acc;
-                let wide = ‹e: Rn; core.select (core.icmp.e (e, d), sizes#e, ext#e)›;
-                let hit  = core.select (fuse#(st) != 0, core.select (core.idx2nat d < m_ax, core.select (dep#(st)#d, core.select ((cheap (wide, core.idx2nat d, 1))#(st), ff, tt), ff), ff), ff);
-                ((ext, wide)#(hit), ls#d ← hit))
-            (‹d: Rn; d›, (ext0, ‹Rn; ff›)))#1₂;
+        let lap    = stage_laps Rn (core.select (fuse#(st) != 0, laps_o, 1), m_ax, dep#(st), ext0, sizes, λ (s: «Rn; Nat», d ts: Nat): Bool = (cheap (s, d, ts))#(st));
         let lapped = λ (d: Idx Rn): Bool = lap#d;
         let laps  = λ (t: T): T = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, split (core.idx2nat d) 1 t)#(lapped d)) (‹d: Rn; d›, t);
         let batch = λ (inner: Bool) (t: T): T =
@@ -3164,12 +3186,7 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
                     let read = core.select (dep#a#d, tt, dep#b#d);
                     core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (core.select (lapped d, ff, read), (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
                 (‹d: Rn; d›, t);
-        // A static last loop shorter than one vector would run masked or as gathers, so it splits into power-of-two pieces that each fill their vector.
-        let short  = core.select (dyn#(core.idx 0 Rn n_ax), ff, n_ext < lanes);
-        let pieces = vec.fold.r @(T, Idx 5) @5 (λ (i: Idx 5, t: T): T =
-            let w = core.nat.div (lanes, (1, 2, 4, 8, 16)#(i));
-            (t, sched_split @(2, Rn) (n_ax, w, SplitMode#Fixed, sched_switch @(2, Rn) (n_ax, w, t, sched_leaf @(2, Rn) m_ax)))#(1 < w)) (‹i: 5; i›, sched_leaf @(2, Rn) Rn);
-        let tree   = batch tt (peel m_ax mr ((peel n_ax nr (sched_leaf @(2, Rn) m_ax), pieces)#(short)));
+        let tree  = batch tt (peel m_ax mr (cpu_leaf Rn (short_o, m_ax, n_ax, nr, lanes, n_ext, dyn#(core.idx 0 Rn n_ax))));
         let hold_a = λ (t: T): T = (pack_a t, t)#(core.select (swap, ff, core.select (thin, tt, early)));
         let tree  = ((hold_a, pack_b)#(swap)) tree;
         let tree  = split (core.select (swap, n_ax, m_ax)) mc tree;
@@ -3217,7 +3234,7 @@ anx lam sink_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, lanes: Nat) (sizes: �
     (generic_leaf (N, Rn, Ro) (red_unit, out_unit, lanes) (sizes, dyn), sched_leaf @(N, Rn) (core.nat.sub (Rn, 1)))#(core.select (Ro == Rn, out_unit, ff));
 
 anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes bytes: Nat, outer: Bool, fuse: «N; Nat», cheap: [«Rn; Nat», Nat, Nat] → «N; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (N, Rn) =
-    let (vec_bytes, regs, cache, _, _, _, _, _, _, _, _, trial, _) = cpu_knobs ();
+    let (vec_bytes, regs, cache, _, _, _, _, _, _, _, _, trial, _, _, _) = cpu_knobs ();
     let last   = core.nat.sub (Ro, 1);
     let dyn_at = λ (d: Nat): Bool = core.select (d < Rn, dyn#(core.idx 0 Rn d), ff);
     // `Peel` is `Fixed` on a static extent, and keeps the whole tiles of a run-time one static.
