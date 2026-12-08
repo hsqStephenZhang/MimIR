@@ -143,7 +143,7 @@ static bool wants_split(World& w, const btensor::MapRedPost& im) {
 }
 
 /// On a GPU, a pointwise producer of a half-float contraction's first input `(i, k)` is mapped tile by tile inside the
-/// Tensor Core kernel (`gpu.tc_wgmma_kernel`'s prologue), so it is fused although the product reads it `N` times.
+/// Tensor Core kernel (`gpu.aam_run`'s prologue), so it is fused although the product reads it `N` times.
 /// It is fused only where the producer's own pass would cost more than the kernel's per-tile map, both fitted on an
 /// H200 (3.6 µs per million elements, 0.15 µs per K step and wave of 128×128 tiles at 2 per SM).
 static bool gpu_prologue(World& w, const btensor::MapRedPost& mr, u64 nis, u64 k, const btensor::MapRedPost& im) {
