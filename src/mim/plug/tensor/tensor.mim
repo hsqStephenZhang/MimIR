@@ -2107,9 +2107,10 @@ anx lam prod_plain (r: Nat, T: *): Prod (r, T) = (Prod (r, T))#Plain;
 /// The tile of an axiom `p.X` is the annex `p.X_tile`, which takes the axiom's arguments with its tensors as buffers.
 anx lam Tile (r: Nat, T: *): * = [ok: Bool, prod: Prod (r, T), contraction: Bool, work: Nat];
 
-/// Whether `LowerToMem` stages a producer whose `work` is given in a consumer, which is a contraction if `into`.
+/// Whether `LowerToMem` stages a producer whose `work` is given in a consumer, which is a contraction over `rows` rows if `into`.
 /// A contraction takes only a producer that moves data: staged in its bands, any other is computed again for every block of the loop it does not read, which costs more than the intermediate it saves.
-anx lam fuse_policy (into: Bool, work: Nat): Bool = core.select (into, work == 0, tt);
+/// It takes one only over a single row: over more, `cpu_tree` packs the slot, which copies it anyway.
+anx lam fuse_policy (into: Bool, work: Nat, rows: Nat): Bool = core.select (into, core.select (work == 0, rows == 1, ff), tt);
 
 /// Whether a producer that `uses` consumers read is staged in one of them, `linear` telling whether the rows a contraction is staged through are affine.
 /// One that only moves data is staged for its only consumer, any other map-reduce is computed again in up to two, since they read its inputs in the same bands anyway, and a contraction is staged only for its only consumer and through affine rows, since a row that divides or takes a modulus would see run-time extents and lose its static tiling.
@@ -2458,8 +2459,11 @@ lam levels_mul (a b: Nat): Nat =
 
 /// Which slots a tree may stage per tile `ts` of loop `d` over loops of the given `sizes`, by the maps the slots read through and the `work` of their producers.
 /// Tiles recompute their producer where their boxes overlap, which pays while the work redone stays within one operation per element the slot reads.
+/// A producer that only moves data copies again what its previous tile held, so it is staged per tile only without overlap or when its whole box exceeds twice the cache budget, like a contraction's band.
+/// A box is measured where its loops start, so a floordiv whose tiles start at a multiple of its divisor overlaps nothing.
 /// An unknown size, given as 0, leaves no overlap.
-anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat»} (maps: «i: N; Aff (Rn, Rs#i)», work: «N; Nat») (sizes: «Rn; Nat», d ts: Nat): «N; Bool» =
+anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat», Ts: «N; *»} (maps: «i: N; Aff (Rn, Rs#i)», work: «N; Nat») (sizes: «Rn; Nat», d ts: Nat): «N; Bool» =
+    let (_, _, cache, _, _, _, _, _, _, _, _, _, _) = cpu_knobs ();
     let n    = sizes#(core.idx 0 Rn d);
     let full = core.nat.div (n, ts);
     let tail = core.nat.rem (n, ts);
@@ -2467,11 +2471,15 @@ anx lam stage_cheap {N Rn: Nat, Rs: «N; Nat»} (maps: «i: N; Aff (Rn, Rs#i)»,
     ‹i: N;
         let rows = (maps#i)#rows;
         let vol  = λ (ext: «Rn; Nat»): Nat =
-            vec.fold.r @(Nat, Idx (Rs#i)) @(Rs#i) (λ (j: Idx (Rs#i), acc: Nat): Nat = levels_mul (acc, core.nat.add (aff_reach (rows#j, ext), 1))) (‹j: Rs#i; j›, 1);
+            vec.fold.r @(Nat, Idx (Rs#i)) @(Rs#i) (λ (j: Idx (Rs#i), acc: Nat): Nat =
+                let r = aff_reach (rows#j, ext);
+                levels_mul (acc, core.nat.add (core.select (r < levels_unbounded, (aff_span (rows#j, (maps#i)#vals, ‹Rn; 0›, ext))#2₃, r), 1))) (‹j: Rs#i; j›, 1);
         let whole = vol sizes;
         let tiles = core.nat.add (levels_mul (full, vol (cut ts)), core.select (tail == 0, 0, vol (cut tail)));
         let extra = core.nat.sub (tiles, whole);
-        core.select (whole < levels_unbounded, levels_mul (extra, core.select (work#i == 0, 1, work#i)) <= whole, tt)›;
+        let bytes = core.select (0 < core.trait.size (Ts#i), core.trait.size (Ts#i), 4);
+        let moved = core.select (extra == 0, tt, 2 * cache < levels_mul (whole, bytes));
+        core.select (whole < levels_unbounded, core.select (work#i == 0, moved, levels_mul (extra, work#i) <= whole), tt)›;
 
 /// The elements the outermost `Pack`s and `Stage`s of `want` in `t` fill at most, for loops bounded by `caps`; `box` gives a `Stage`'s for given bounds, and `fills` tells whether a `Stage` fills anything.
 /// A run-time axis' whole tiles are as wide as its `Split`, and its panels get the spare one `levels_pack_one` gives them.
@@ -3135,10 +3143,20 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         let peel  = λ (ax: Nat) (ts: Nat) (b: T): T =
             (sched_par @(2, Rn) (on ax ts, b), sched_peel @(2, Rn) (ax, ts, b))#(dyn#(core.idx 0 Rn ax));
         // The loops before `M` run one at a time: those neither slot reads inside the packs, which they leave unchanged, and the others outside, so that no panel spans them.
-        // A staged slot whose boxes overlap from one step of a loop before `M` to the next is staged outside that loop.
+        // A staged slot whose boxes overlap from one step of a loop before `M` to the next is staged outside that loop, from the innermost one on, while its box grown by that loop stays cheap to keep.
         let st     = (b, a)#(fuse#(a) != 0);
-        let lapped = λ (d: Idx Rn): Bool =
-            core.select (fuse#(st) != 0, core.select (core.idx2nat d < m_ax, core.select (dep#(st)#d, core.select ((cheap (sizes, core.idx2nat d, 1))#(st), ff, tt), ff), ff), ff);
+        let b_ax   = core.select (fuse#(a) != 0, m_ax, n_ax);
+        let b_ts   = core.select (fuse#(a) != 0, mc, nc);
+        let ext0   = ‹e: Rn; let x = core.idx2nat e; core.select (x < m_ax, 1, core.select (x == b_ax, nat_min b_ts (sizes#e), sizes#e))›;
+        let Lap    = [«Rn; Nat», «Rn; Bool»];
+        let lap    = (vec.fold.r @(Lap, Idx Rn) @Rn
+            (λ (d: Idx Rn, acc: Lap): Lap =
+                let (ext, ls) = acc;
+                let wide = ‹e: Rn; core.select (core.icmp.e (e, d), sizes#e, ext#e)›;
+                let hit  = core.select (fuse#(st) != 0, core.select (core.idx2nat d < m_ax, core.select (dep#(st)#d, core.select ((cheap (wide, core.idx2nat d, 1))#(st), ff, tt), ff), ff), ff);
+                ((ext, wide)#(hit), ls#d ← hit))
+            (‹d: Rn; d›, (ext0, ‹Rn; ff›)))#1₂;
+        let lapped = λ (d: Idx Rn): Bool = lap#d;
         let laps  = λ (t: T): T = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, split (core.idx2nat d) 1 t)#(lapped d)) (‹d: Rn; d›, t);
         let batch = λ (inner: Bool) (t: T): T =
             vec.fold.r @(T, Idx Rn) @Rn

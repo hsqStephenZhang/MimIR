@@ -89,15 +89,17 @@ private:
     std::pair<const Def*, u64> cpu_levels(u64 rn);
     /// Whether `tensor.fuse_shared` stages a producer with the given facts, given how many consumers read @p input.
     bool shares(const Def* input, bool contraction, u64 work, bool linear);
-    /// Whether `tensor.fuse_policy` stages a producer of @p work in a consumer that is a contraction if @p into.
-    bool wants(bool into, u64 work);
+    /// Whether `tensor.fuse_policy` stages a producer of @p work in a consumer that is a contraction over @p rows rows
+    /// if @p into.
+    bool wants(bool into, u64 work, u64 rows);
     /// Whether the axiom that the old App @p app applies has an annex `<axiom>_tile`.
     bool tileable(const App* app);
     /// The `tensor.Tile` of the old axiom App @p input by its annex `<axiom>_tile`, if the axiom has one.
     const Def* tile_of(const App* input);
     /// The producer for the old input @p input of a slot read through @p map, if it is staged in a consumer that is a
-    /// contraction if @p into.
-    std::optional<Staged> fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into);
+    /// contraction over @p rows rows if @p into.
+    std::optional<Staged>
+    fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into, u64 rows = 0);
     /// @p old_def lowered on its own, outside the consumer being lowered.
     const Def* whole(const Def* old_def);
     /// Whether the consumers of the map-reduce @p app read it from its tiles rather than have it staged in theirs.

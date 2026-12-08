@@ -520,10 +520,13 @@ bool LowerToMem::shares(const Def* input, bool contraction, u64 work, bool linea
     return w.app(w.app(f, w.lit_nat(uses_[input])), w.lit_bool(linear)) == w.lit_tt();
 }
 
-bool LowerToMem::wants(bool into, u64 work) {
+bool LowerToMem::wants(bool into, u64 work, u64 rows) {
     auto& w = new_world();
     auto pe = w.driver().arg_nat("tensor", "pe-fuse").value_or(1);
-    return pe == 2 || (pe == 1 && w.app(w.annex<tensor::fuse_policy>(), {w.lit_bool(into), w.lit_nat(work)}) == w.lit_tt());
+    return pe == 2
+        || (pe == 1
+            && w.app(w.annex<tensor::fuse_policy>(), {w.lit_bool(into), w.lit_nat(work), w.lit_nat(rows)})
+                   == w.lit_tt());
 }
 
 namespace {
@@ -568,7 +571,7 @@ const Def* LowerToMem::tile_of(const App* input) {
 }
 
 std::optional<LowerToMem::Staged>
-LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into) {
+LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into, u64 rows) {
     auto& w = new_world();
     auto _  = fe::Restore(fuse_depth_, fuse_depth_ + 1);
     if (!Lit::isa(r) || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)) return {};
@@ -578,7 +581,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
         auto [ok, prod, contraction, work] = tile->projs<4>();
         auto c                             = Lit::isa<bool>(contraction);
         auto n                             = Lit::isa(work);
-        if (ok != w.lit_tt() || !c || !n || !shares(input, *c, *n, false) || !wants(into, *n)) return {};
+        if (ok != w.lit_tt() || !c || !n || !shares(input, *c, *n, false) || !wants(into, *n, rows)) return {};
         for (const App* h = app; h; h = h->callee()->isa<App>())
             for (auto x : rewrite(h->arg())->projs())
                 if (Axm::isa<buffer::Buf>(x->type())) anchors_.emplace_back(x);
@@ -623,7 +626,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     auto gen         = PeGeneric{};
     auto contraction = pe_cpu_plan(c, &plan, true) == w.lit_tt();
     auto linear      = contraction && w.app(w.app(w.annex<tensor::aff_linear>(), {Rn, r}), map) == w.lit_tt();
-    if (!shares(input, contraction, work, linear) || !wants(into, work)) return {};
+    if (!shares(input, contraction, work, linear) || !wants(into, work, rows)) return {};
     if (contraction) {
         std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
         maps                                  = plan.maps;
@@ -837,10 +840,14 @@ std::array<const Def*, 5> LowerToMem::pe_slots(const App* app,
     auto old_is = app->arg()->proj(2, 0);
     auto ai     = Lit::as(a);
     auto staged = std::array<std::optional<Staged>, 2>{};
+    auto old_mr = map_red(app->callee()->as<App>());
+    auto ranks  = old_mr.ranks();
+    auto rows   = ranks && ranks->ro >= 2 ? Lit::isa(old_mr.Sr->proj(ranks->nloops(), ranks->ro - 2)).value_or(0) : 0;
     // One staged slot per contraction: the policy bands the loop it reads, which the other slot's producer would not
     // read.
     for (auto s : {ai, 1 - ai})
-        if (may_fuse && (staged[s] = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), true)))
+        if (may_fuse
+            && (staged[s] = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), true, rows)))
             break;
     return slots(app, 2, Rn, Ris, Sis, Tis, maps, staged);
 }
@@ -889,7 +896,7 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
             prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
         }
     }
-    auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris}), {maps, w.tuple(work)});
+    auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris, Tis}), {maps, w.tuple(work)});
     return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse), cheap};
 }
 

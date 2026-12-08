@@ -10,13 +10,12 @@
 // RUN: %t2.exec
 
 // Producers beyond a plain map-reduce: one that permutes its output loops, one with an epilogue, and a constant pad.
-// By default, `tensor.fuse_policy` stages only the pad, in the contraction and in the elementwise map.
+// By default, `tensor.fuse_policy` stages only the pad, and only in the elementwise map, since the contraction over several rows packs it anyway.
 // POLICY-NOT: fuse the map-reduce
-// POLICY:     fuse the tensor.pad of (40, 24) into its consumer
 // POLICY:     fuse the tensor.pad of (40, 24) into its consumer
 // POLICY-NOT: fuse the
 // A staged pad writes its interior and its border separately, without a per-element select.
-// FILL-LABEL: define {{.*}} @pad_mm(
+// FILL-LABEL: define {{.*}} @pad_relu(
 // FILL-NOT: select
 // FILL: {{^}}}
 // CHECK-DAG: fuse the map-reduce over (40, 36, 24) into its consumer
