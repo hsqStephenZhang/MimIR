@@ -28,11 +28,11 @@
 // UNSUPPORTED: roundtrip
 
 // A Tensor Core contraction with a pointwise epilogue applies the epilogue, and its inputs, to each cell and stores adjacent cells of a row at once.
-// The work-items of a quad exchange cells so that each stores 16 bytes of a row, 8 F16 or 4 F32 cells.
+// The work-items of a quad exchange F16 cells so that each stores 16 bytes of a row; F32 cells go out in pairs, which already fill a quad's 32-byte sector.
 // CHECK-NOT: store half
 // WIDE-DAG: store <8 x half> {{.*}}, align 16
-// WIDE-DAG: store <4 x float> {{.*}} addrspace(1)* {{.*}}, align 16
-// ONLY-NOT: store {{(<2 x )?}}{{half|float}}{{>?}} {{.*}} addrspace(1)*
+// WIDE-DAG: store <2 x float> {{.*}} addrspace(1)* {{.*}}, align 8
+// ONLY-NOT: store {{(<2 x half>|half|float)}} {{.*}} addrspace(1)*
 
 // A narrowing epilogue writes F16 cells under gpu.simt_run as well.
 // SIMT-COUNT-4: on GPU with gpu.simt_run

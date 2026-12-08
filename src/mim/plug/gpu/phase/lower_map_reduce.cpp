@@ -989,10 +989,11 @@ const Def* aam_sum(World& w, nat_t rn, const Def* slots) {
 /// The element type that the epilogue @p post returns.
 const Def* post_out_type(Lam* post) { return post->type()->ret_dom()->proj(2, 1); }
 
-/// Cells of @p Tp per aligned 16-byte store along a last output extent @p n; 0 unless that is 4 or 8 dividing @p n.
+/// Cells of @p Tp per aligned 16-byte store along a last output extent @p n; 0 unless that is 8 dividing @p n.
+/// A quad's pairs of 4-byte cells already fill a 32-byte sector, so only 2-byte cells are exchanged into wider stores.
 nat_t sector_cells(const Def* Tp, nat_t n) {
     auto size = Lit::isa(core::op(core::trait::size, Tp)).value_or(0);
-    if (size == 2 || size == 4)
+    if (size == 2)
         if (auto e = 16 / size; n % e == 0) return e;
     return 0;
 }
