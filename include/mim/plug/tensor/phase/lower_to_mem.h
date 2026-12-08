@@ -89,8 +89,8 @@ private:
     std::pair<const Def*, u64> cpu_levels(u64 rn);
     /// Whether `tensor.fuse_shared` stages a producer with the given facts, given how many consumers read @p input.
     bool shares(const Def* input, bool contraction, u64 work, bool linear);
-    /// Whether `tensor.fuse_policy` stages a producer in a consumer that is a contraction if @p into.
-    bool wants(bool into);
+    /// Whether `tensor.fuse_policy` stages a producer of @p work in a consumer that is a contraction if @p into.
+    bool wants(bool into, u64 work);
     /// Whether the axiom that the old App @p app applies has an annex `<axiom>_tile`.
     bool tileable(const App* app);
     /// The `tensor.Tile` of the old axiom App @p input by its annex `<axiom>_tile`, if the axiom has one.

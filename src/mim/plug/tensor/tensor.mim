@@ -2107,9 +2107,9 @@ anx lam prod_plain (r: Nat, T: *): Prod (r, T) = (Prod (r, T))#Plain;
 /// The tile of an axiom `p.X` is the annex `p.X_tile`, which takes the axiom's arguments with its tensors as buffers.
 anx lam Tile (r: Nat, T: *): * = [ok: Bool, prod: Prod (r, T), contraction: Bool, work: Nat];
 
-/// Whether `LowerToMem` stages a producer in a consumer, which is a contraction if `into`.
-/// A contraction takes no producer: staged in its bands, any producer is computed again for every block of the loop it does not read, which costs more than the intermediate it saves.
-anx lam fuse_policy (into: Bool): Bool = core.select (into, ff, tt);
+/// Whether `LowerToMem` stages a producer whose `work` is given in a consumer, which is a contraction if `into`.
+/// A contraction takes only a producer that moves data: staged in its bands, any other is computed again for every block of the loop it does not read, which costs more than the intermediate it saves.
+anx lam fuse_policy (into: Bool, work: Nat): Bool = core.select (into, work == 0, tt);
 
 /// Whether a producer that `uses` consumers read is staged in one of them, `linear` telling whether the rows a contraction is staged through are affine.
 /// One that only moves data is staged for its only consumer, any other map-reduce is computed again in up to two, since they read its inputs in the same bands anyway, and a contraction is staged only for its only consumer and through affine rows, since a row that divides or takes a modulus would see run-time extents and lose its static tiling.
@@ -3115,11 +3115,16 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
         let peel  = λ (ax: Nat) (ts: Nat) (b: T): T =
             (sched_par @(2, Rn) (on ax ts, b), sched_peel @(2, Rn) (ax, ts, b))#(dyn#(core.idx 0 Rn ax));
         // The loops before `M` run one at a time: those neither slot reads inside the packs, which they leave unchanged, and the others outside, so that no panel spans them.
+        // A staged slot whose boxes overlap from one step of a loop before `M` to the next is staged outside that loop.
+        let st     = (b, a)#(fuse#(a) != 0);
+        let lapped = λ (d: Idx Rn): Bool =
+            core.select (fuse#(st) != 0, core.select (core.idx2nat d < m_ax, core.select (dep#(st)#d, core.select ((cheap (sizes, core.idx2nat d, 1))#(st), ff, tt), ff), ff), ff);
+        let laps  = λ (t: T): T = vec.fold.r @(T, Idx Rn) @Rn (λ (d: Idx Rn, t: T): T = (t, split (core.idx2nat d) 1 t)#(lapped d)) (‹d: Rn; d›, t);
         let batch = λ (inner: Bool) (t: T): T =
             vec.fold.r @(T, Idx Rn) @Rn
                 (λ (d: Idx Rn, t: T): T =
                     let read = core.select (dep#a#d, tt, dep#b#d);
-                    core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (read, (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
+                    core.select (core.bit2.and 2 (core.idx2nat d < m_ax, (core.select (lapped d, ff, read), (tt, ff)#(read))#(inner)), split (core.idx2nat d) 1 t, t))
                 (‹d: Rn; d›, t);
         let tree  = batch tt (peel m_ax mr (peel n_ax nr (sched_leaf @(2, Rn) m_ax)));
         let hold_a = λ (t: T): T = (pack_a t, t)#(core.select (swap, ff, core.select (thin, tt, early)));
@@ -3135,7 +3140,7 @@ anx lam cpu_tree (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», u
             let band = nat_min ts (sizes#(core.idx 0 Rn ax)) * sizes#(core.idx 0 Rn k_ax) * bytes;
             let root = core.select (fuse#(slot) == 2, core.select (band < 2 * cache, ff, tt), ff);
             let root = core.select ((cheap (sizes, ax, ts))#slot, root, tt);
-            let t = sched_stage @(2, Rn) (slot, t);
+            let t = sched_stage @(2, Rn) (slot, laps t);
             (split ax ts t, t)#(root);
         let tree  = (((tree, staged (n_ax, nc, b) tree)#(fuse#(b) != 0)), staged (m_ax, mc, a) tree)#(fuse#(a) != 0);
         let tree  = batch ff tree;

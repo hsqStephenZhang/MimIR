@@ -1,6 +1,6 @@
-// RUN: %mim -p opt %s -o - | %FileCheck %s
+// RUN: %mim -p opt -X tensor:pe-fuse=0 %s -o - | %FileCheck %s
 
-// A pad of a computed tensor allocates its buffer after the operand is computed and frees it after its consumer.
+// A standalone pad of a computed tensor allocates its buffer after the operand is computed and frees it after its consumer.
 // CHECK-LABEL: extern con pad_late
 // CHECK-NOT: «40, 24;
 // CHECK: con slot ({{.*}}: core.Ptr («37, 20;
