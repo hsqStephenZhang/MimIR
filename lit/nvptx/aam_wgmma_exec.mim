@@ -34,8 +34,8 @@
 // DEV-DAG: fence.proxy.async.shared::cta
 
 // A TF32 tree maps both tiles (the rounding wgmma lacks) in steps of 32 elements.
-// TF32: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, Stages=3, b_k_major=1)
-// TF32: (64, 128), ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 24576, 73752, tt, (64, 128, 32), ‹2; 1›, 128, ‹3; 1›, (64, 128, 128), ff, 1, ‹2; 0›, 0, ff), rules broken: 0
+// TF32: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, Stages=4, b_k_major=1)
+// TF32: (64, 128), ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 24576, 98336, tt, (64, 128, 32), ‹2; 1›, 128, ‹3; 1›, (64, 128, 128), ff, 1, ‹2; 0›, 0, ff), rules broken: 0
 // DEV2-DAG: wgmma.mma_async.sync.aligned.m64n128k8.f32.tf32.tf32
 // DEV2-DAG: fence.proxy.async.shared::cta
 plugin core;

@@ -44,8 +44,8 @@
 // DEV-DAG: fence.proxy.async.shared::cta
 
 // A TF32 tree maps both tiles in place, behind a barrier of the 256 computing work-items alone.
-// TF32: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.aam_run (BM=128, BN=128, BK=32, Stages=3, b_k_major=1, warp-specialized)
-// TF32: ‹2; 128›, ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 32768, 98352, tt, (64, 128, 32), ‹2; 1›, 128, (2, 1, 1), ‹3; 128›, ff, 1, ‹2; 0›, 0, tt), rules broken: 0
+// TF32: tile the tf32 contraction over (i8, 192, 128) on GPU with gpu.aam_run (BM=128, BN=128, BK=32, Stages=4, b_k_major=1, warp-specialized)
+// TF32: ‹2; 128›, ‹2; 32›, ‹2; tt›, ‹2; tt›, 2, 32768, 131136, tt, (64, 128, 32), ‹2; 1›, 128, (2, 1, 1), ‹3; 128›, ff, 1, ‹2; 0›, 0, tt), rules broken: 0
 // DEV2-DAG: wgmma.mma_async.sync.aligned.m64n128k8.f32.tf32.tf32
 // DEV2-DAG: setmaxnreg.inc.sync.aligned.u32 232;
 // DEV2-DAG: bar.sync $0, $1;
