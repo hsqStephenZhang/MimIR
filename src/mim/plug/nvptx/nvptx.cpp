@@ -132,9 +132,9 @@ void link_libdevice(const NvptxCompileArgs& c) {
 
 /// The kernels that compute one output cell per work-item, which `Opt_Libdevice` compiles faster than `Opt_Kernels`,
 /// and those among them that run a tree, which `Opt_Cells` compiles faster still.
-constexpr auto Cell_Kernels = "^(mapReduceKernel|padKernel)_";
+constexpr auto Cell_Kernels = "^mapReduceKernel_";
 constexpr auto Cell_Trees   = "^(mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
-constexpr auto All_Cells    = "^(mapReduceKernel|padKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
+constexpr auto All_Cells    = "^(mapReduceKernel|mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_";
 
 struct KernelKinds {
     bool cells = false, trees = false, others = false, helpers = false;
@@ -150,8 +150,7 @@ KernelKinds kernel_kinds(const std::string& ll) {
         auto at = line.find('@');
         if (!line.starts_with("define ptx_kernel ") || at == std::string::npos)
             k.helpers = true;
-        else if (auto name = std::string_view(line).substr(at + 1);
-                 name.starts_with("mapReduceKernel_") || name.starts_with("padKernel_"))
+        else if (auto name = std::string_view(line).substr(at + 1); name.starts_with("mapReduceKernel_"))
             k.cells = true;
         else if (name.starts_with("mapReduceCellTreeKernel_") || name.starts_with("padTreeKernel_")
                  || name.starts_with("concatTreeKernel_"))

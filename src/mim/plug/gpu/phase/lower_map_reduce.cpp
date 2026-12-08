@@ -2911,104 +2911,6 @@ Lam* build_teardown(World& w,
     return after_launch;
 }
 
-/// One work-item per cell of the output: the cell of the input it maps to, or @p value outside of it.
-Lam* build_pad_kernel(World& w,
-                      const Vector<nat_t>& out_dims,
-                      const Def* s_in,
-                      const Def* s_out,
-                      const Def* lo,
-                      bool replicate,
-                      const Def* value,
-                      const Def* in_ty,
-                      const Def* out_ty,
-                      const Grid& grid) {
-    auto global_ty = w.annex<gpu::GlobalM>();
-    auto shared_ty = w.annex<gpu::SharedM>();
-    auto const_ty  = w.annex<gpu::ConstM>();
-    auto local_ty  = w.annex<gpu::LocalM>();
-
-    auto kernel
-        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
-                         w.sigma(Defs{}), w.sigma({in_ty, out_ty}), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("padKernel");
-    auto [k_global, k_shared, k_const, k_local, group_id, item_id, _, k_args, k_ret] = kernel->vars<9>();
-    auto [k_in, k_out]                                                               = k_args->projs<2>();
-
-    auto group_i64 = grid.n_groups == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), group_id);
-    auto item_i64  = grid.n_items == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), item_id);
-    auto flat
-        = w.call(core::wrap::add, core::Mode::none,
-                 Defs{w.call(core::wrap::mul, core::Mode::none, Defs{group_i64, w.lit_i64(grid.n_items)}), item_i64});
-
-    auto in_range     = w.call(core::icmp::ul, Defs{flat, w.lit_i64(grid.total)});
-    auto early_return = w.mut_con(w.sigma(Defs{}))->set("outOfRange");
-    early_return->app(true, k_ret, Defs{k_global, k_shared, k_const, k_local});
-    auto body = w.mut_con(w.sigma(Defs{}))->set("inRange");
-    kernel->branch(true, in_range, body, early_return);
-
-    auto [mem, cell]     = unflatten_index(w, flat, out_dims, k_global);
-    auto iters           = DefVec(cell.size(), [&](size_t d) { return w.call(core::conv::u, w.lit_nat_0(), cell[d]); });
-    auto [coords, valid] = btensor::pad_coords(iters, lo, s_in, replicate);
-    auto [rd_mem, elem]
-        = w.call<mem::load>(Defs{mem, mem::op_lea_tuple(k_in, *Shape(w, coords).fold(s_in))})->projs<2>();
-    if (valid) elem = w.select(valid, elem, value);
-    auto wr_mem = w.call<mem::store>(Defs{rd_mem, mem::op_lea_tuple(k_out, *Shape(w, cell).fold(s_out)), elem});
-    body->app(true, k_ret, Defs{wr_mem, k_shared, k_const, k_local});
-    return kernel;
-}
-
-/// One work-item per cell of the output: the cell of the input that owns it along @p ax.
-Lam* build_concat_kernel(World& w,
-                         const Vector<nat_t>& out_dims,
-                         const Def* Sis,
-                         const Def* s_out,
-                         const fe::Vector<u64>& exts,
-                         nat_t ax,
-                         Defs dptr_tys,
-                         const Grid& grid) {
-    auto global_ty = w.annex<gpu::GlobalM>();
-    auto shared_ty = w.annex<gpu::SharedM>();
-    auto const_ty  = w.annex<gpu::ConstM>();
-    auto local_ty  = w.annex<gpu::LocalM>();
-    auto nis       = exts.size();
-    auto rank      = out_dims.size();
-
-    auto kernel
-        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
-                         w.sigma(Defs{}), w.sigma(dptr_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("concatKernel");
-    auto [k_global, k_shared, k_const, k_local, group_id, item_id, _, k_args, k_ret] = kernel->vars<9>();
-    auto dptrs                                                                       = k_args->projs(nis + 1);
-
-    auto group_i64 = grid.n_groups == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), group_id);
-    auto item_i64  = grid.n_items == 1 ? w.lit_i64(0) : w.call(core::conv::u, w.lit_nat_0(), item_id);
-    auto flat
-        = w.call(core::wrap::add, core::Mode::none,
-                 Defs{w.call(core::wrap::mul, core::Mode::none, Defs{group_i64, w.lit_i64(grid.n_items)}), item_i64});
-
-    auto in_range     = w.call(core::icmp::ul, Defs{flat, w.lit_i64(grid.total)});
-    auto early_return = w.mut_con(w.sigma(Defs{}))->set("outOfRange");
-    early_return->app(true, k_ret, Defs{k_global, k_shared, k_const, k_local});
-    auto body = w.mut_con(w.sigma(Defs{}))->set("inRange");
-    kernel->branch(true, in_range, body, early_return);
-
-    auto [mem, cell] = unflatten_index(w, flat, out_dims, k_global);
-    auto iters       = DefVec(cell.size(), [&](size_t d) { return w.call(core::conv::u, w.lit_nat_0(), cell[d]); });
-    auto read        = [&](u64 i, const Def* ax_idx) {
-        auto s_in   = Sis->proj(nis, i);
-        auto coords = DefVec(
-            rank, [&](size_t d) { return w.call(core::conv::u, s_in->proj(rank, d), d == ax ? ax_idx : iters[d]); });
-        auto [rd_mem, elem]
-            = w.call<mem::load>(Defs{mem, mem::op_lea_tuple(dptrs[i], *Shape(w, coords).fold(s_in))})->projs<2>();
-        mem = rd_mem;
-        return elem;
-    };
-    auto elem   = btensor::concat_select(iters[ax], exts, read);
-    auto wr_mem = w.call<mem::store>(Defs{mem, mem::op_lea_tuple(dptrs[nis], *Shape(w, cell).fold(s_out)), elem});
-    body->app(true, k_ret, Defs{wr_mem, k_shared, k_const, k_local});
-    return kernel;
-}
-
 /// The work-group tiles of a work-item per cell: the innermost loops whole as long as @p items work-items take them.
 struct CellTiles {
     Vector<nat_t> tiles;
@@ -3525,22 +3427,15 @@ const Def* LowerMapReduce::lower_pad(const App* app) {
 
     bool replicate = Lit::as(mode) != 0;
     auto value     = rewrite(old_value);
-    Lam* kernel;
-    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)) {
-        grid = grid_layout(out_dims);
-        log().i("pad to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out, grid.n_items);
-        kernel = build_cell_kernel(
-            w, "padTreeKernel", out_dims, grid, s_out, T, Defs{in_dptr->type(), out_dptr->type()},
-            [&](const Def* m, Defs args, Defs iters) {
-                auto [coords, valid] = btensor::pad_coords(iters, lo, s_in, replicate);
-                auto [rd_mem, elem]
-                    = w.call<mem::load>(Defs{m, mem::op_lea_tuple(args[0], *Shape(w, coords).fold(s_in))})->projs<2>();
-                return std::pair{rd_mem, valid ? w.select(valid, elem, value) : elem};
-            });
-    } else {
-        kernel
-            = build_pad_kernel(w, out_dims, s_in, s_out, lo, replicate, value, in_dptr->type(), out_dptr->type(), grid);
-    }
+    log().i("pad to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out, grid.n_items);
+    auto kernel = build_cell_kernel(
+        w, "padTreeKernel", out_dims, grid, s_out, T, Defs{in_dptr->type(), out_dptr->type()},
+        [&](const Def* m, Defs args, Defs iters) {
+            auto [coords, valid] = btensor::pad_coords(iters, lo, s_in, replicate);
+            auto [rd_mem, elem]
+                = w.call<mem::load>(Defs{m, mem::op_lea_tuple(args[0], *Shape(w, coords).fold(s_in))})->projs<2>();
+            return std::pair{rd_mem, valid ? w.select(valid, elem, value) : elem};
+        });
     if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
 
     auto frees = DefVec();
@@ -3570,30 +3465,22 @@ const Def* LowerMapReduce::lower_concat(const App* app) {
     auto dptrs                      = all->projs(nis + 1);
     auto dptr_tys                   = DefVec(nis + 1, [&](size_t i) { return dptrs[i]->type(); });
 
-    Lam* kernel;
-    if (rank != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)) {
-        grid = grid_layout(out_dims);
-        log().i("concatenate to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out,
-                grid.n_items);
-        kernel = build_cell_kernel(
-            w, "concatTreeKernel", out_dims, grid, s_out, T, dptr_tys, [&](const Def* m, Defs args, Defs iters) {
-                auto read = [&](u64 i, const Def* ax_idx) {
-                    auto s_in   = Sis->proj(nis, i);
-                    auto coords = DefVec(rank, [&](size_t d) {
-                        return w.call(core::conv::u, s_in->proj(rank, d), d == axis ? ax_idx : iters[d]);
-                    });
-                    auto [rd_mem, elem]
-                        = w.call<mem::load>(Defs{m, mem::op_lea_tuple(args[i], *Shape(w, coords).fold(s_in))})
-                              ->projs<2>();
-                    m = rd_mem;
-                    return elem;
-                };
-                auto elem = btensor::concat_select(iters[axis], exts, read);
-                return std::pair{m, elem};
-            });
-    } else {
-        kernel = build_concat_kernel(w, out_dims, Sis, s_out, exts, axis, dptr_tys, grid);
-    }
+    log().i("concatenate to {} on GPU with gpu.simt_run (a work-item per cell, {} a work-group)", s_out, grid.n_items);
+    auto kernel = build_cell_kernel(
+        w, "concatTreeKernel", out_dims, grid, s_out, T, dptr_tys, [&](const Def* m, Defs args, Defs iters) {
+            auto read = [&](u64 i, const Def* ax_idx) {
+                auto s_in   = Sis->proj(nis, i);
+                auto coords = DefVec(rank, [&](size_t d) {
+                    return w.call(core::conv::u, s_in->proj(rank, d), d == axis ? ax_idx : iters[d]);
+                });
+                auto [rd_mem, elem]
+                    = w.call<mem::load>(Defs{m, mem::op_lea_tuple(args[i], *Shape(w, coords).fold(s_in))})->projs<2>();
+                m = rd_mem;
+                return elem;
+            };
+            auto elem = btensor::concat_select(iters[axis], exts, read);
+            return std::pair{m, elem};
+        });
     if (!kernel->is_closed()) app->blame("its GPU kernel captures values of the host").bail();
 
     auto frees = DefVec();
@@ -4074,9 +3961,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     }
     if (kernel) {
     } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
-               auto loops = ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)
-                              ? out_loops(w, mr, ro, rn)
-                              : std::optional<Vector<nat_t>>()) {
+               auto loops = ro != 0 ? out_loops(w, mr, ro, rn) : std::optional<Vector<nat_t>>()) {
         nat_t nt  = rplan ? rplan->NT : 1;
         auto dims = Vector<nat_t>(ro, [&](size_t d) { return Lit::as<nat_t>(Sr->proj(rn, d)); });
         // The output's cells are one loop, so that a work-group takes any run of them.

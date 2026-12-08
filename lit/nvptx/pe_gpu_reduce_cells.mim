@@ -1,15 +1,15 @@
 // RUN: rm -f %t.ll %t_dev.ll
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 
 // A reduction with thousands of cells runs one thread per cell, a block per cell only where the cells are few.
 // Thousands of long rows that each thread would read on its own take a warp per cell, also through a reshape.
-// CHECK-NOT: reduce (9000, 40) on GPU with gpu.simt_reduce_kernel
-// CHECK-NOT: reduce (9000, 600) on GPU with gpu.simt_reduce_kernel
-// CHECK-DAG: reduce (13, 40) on GPU with gpu.simt_reduce_kernel
-// CHECK-DAG: reduce (9000, 512) on GPU with gpu.simt_reduce_kernel (OutN=9000, RedK=512, NT=32)
-// CHECK-DAG: reduce (64, 128, {{.*}}) on GPU with gpu.simt_reduce_kernel (OutN=8192, RedK=256, NT=32)
-// CHECK-NOT: reduce (9000, 40) on GPU with gpu.simt_reduce_kernel
-// CHECK-NOT: reduce (9000, 600) on GPU with gpu.simt_reduce_kernel
+// CHECK-NOT: run (9000, 40) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group
+// CHECK-NOT: run (9000, 600) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group
+// CHECK-DAG: run (13, 40) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
+// CHECK-DAG: run (9000, 512) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
+// CHECK-DAG: run (64, 128, {{.*}}) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
+// CHECK-NOT: run (9000, 40) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group
+// CHECK-NOT: run (9000, 600) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group
 plugin tensor;
 plugin core;
 plugin math;

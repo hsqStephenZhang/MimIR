@@ -1,19 +1,19 @@
 // RUN: rm -f %t.ll %t_dev.ll %t
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_reduce_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:cell-tree=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t_tree.ll -X nvptx:o-dev=%t_tree_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t_tree.ll -X nvptx:o-dev=%t_tree_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
 // RUN: %FileCheck %s --input-file=%t_tree_dev.ll --check-prefix=TREEDEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_reduce_aux.cpp %t_tree.ll -lcuda -o %t_tree -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t_tree %}
 
-// CHECK-DAG: reduce (17, 513) on GPU with gpu.simt_reduce_kernel (OutN=17, RedK=513, NT=256)
-// CHECK-DAG: reduce (13, 37) on GPU with gpu.simt_reduce_kernel (OutN=13, RedK=37, NT=32)
-// CHECK-DAG: reduce (19, 130) on GPU with gpu.simt_reduce_kernel (OutN=19, RedK=130, NT=128)
-// CHECK-DAG: reduce (64, 1, 300) on GPU with gpu.simt_reduce_kernel (OutN=64, RedK=300, NT=256)
-// CHECK-DAG: reduce (23, 275) on GPU with gpu.simt_reduce_kernel (OutN=23, RedK=275, NT=256)
-// CHECK-DAG: reduce (1, 9000, 300) on GPU with gpu.simt_reduce_kernel (OutN=9000, RedK=300, NT=32)
+// CHECK-DAG: run (17, 513) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=256)
+// CHECK-DAG: run (13, 37) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
+// CHECK-DAG: run (19, 130) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=128)
+// CHECK-DAG: run (64, 1, 300) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=256)
+// CHECK-DAG: run (23, 275) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=256)
+// CHECK-DAG: run (1, 9000, 300) on GPU with gpu.simt_run (a work-item per cell, 1 a work-group, NT=32)
 
 // The same reductions as `tensor.SchedTree`s through `gpu.simt_run`: work-items split the reduction loop and merge across the work-group.
 // TREE-DAG: reduce (17, 513) on GPU with gpu.simt_run (NT=256)
@@ -23,7 +23,7 @@
 // TREEDEV: define ptx_kernel void @mapReduceTreeKernel
 // TREEDEV: shfl.sync.bfly
 
-// DEV: define ptx_kernel void @mapReduceSimtReduceKernel
+// DEV: define ptx_kernel void @mapReduceCellTreeKernel
 // DEV: call float @llvm.nvvm.shfl.sync.bfly.f32(i32 -1,
 // DEV: call i32 @llvm.nvvm.shfl.sync.bfly.i32(i32 -1,
 
