@@ -1010,7 +1010,7 @@ const Def* aam_no_write(World& w, nat_t ro, nat_t n) {
     return lam->set("noWrite")->set(true, lam->var(3, 0));
 }
 
-/// Builds a multi-stage async Tensor Core contraction kernel via `gpu.tc_tiled_kernel_m16n8k16`.
+/// Builds a multi-stage async Tensor Core contraction kernel via `gpu.aam_run`.
 Lam* build_tc_kernel(World& w,
                      const TcPlan& plan,
                      const Def* Ro,
