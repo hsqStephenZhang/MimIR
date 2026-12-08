@@ -31,7 +31,7 @@ extern lam retile_par (): tensor.SchedTree (2, 3) =
             tensor.sched_seq @(2, 3) (0, 4, tensor.sched_pack @(2, 3) (0, 4, 0₂, dep#0₂, reg))))));
 
 extern lam leaves (): tensor.SchedTree (2, 3) =
-    refly.alpha.e (canon (tensor.sched_at_leaves @(2, 3) (λ (v: Nat): T = tensor.sched_par @(2, 3) ((0, 0, 2), tensor.sched_leaf @(2, 3) v)) reg),
+    refly.alpha.e (canon (tensor.sched_at_leaves @(2, 3) (λ (v l: Nat): T = tensor.sched_par @(2, 3) ((0, 0, 2), tensor.sched_leaf_at @(2, 3) (v, l))) reg),
         canon (tensor.sched_peel @(2, 3) (0, 4, tensor.sched_par @(2, 3) ((0, 0, 2), leaf))));
 
 extern lam size (): Nat =

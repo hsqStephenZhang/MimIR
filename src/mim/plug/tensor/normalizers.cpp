@@ -987,7 +987,12 @@ void show_tree(std::string& out, const Def* tree, size_t depth) {
     if (!inj || inj->index() >= names.size()) {
         out += std::format("{}{}\n", indent, tree);
     } else if (inj->index() == SchedTree_ctor::Leaf) {
-        out += std::format("{}Leaf {}\n", indent, inj->value());
+        auto [vdim, lane] = inj->value()->projs<2>();
+        auto v = Lit::isa(vdim), l = Lit::isa(lane);
+        if (v && l && *l != *v + 1)
+            out += std::format("{}Leaf {}, {}\n", indent, *v, *l);
+        else
+            out += std::format("{}Leaf {}\n", indent, vdim);
     } else if (inj->index() == SchedTree_ctor::Stage) {
         auto [slot, lay, body] = inj->value()->projs<3>();
         auto name              = lay->isa<Name>();

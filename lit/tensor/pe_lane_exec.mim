@@ -1,0 +1,36 @@
+// RUN: %mim -p opt %s -p ll -X ll:asan=1 -X ll:o=%t.ll -o %t.mim
+// RUN: clang++ -O1 -fsanitize=address %S/pe_lane_aux.cpp %t.ll -o %t.exec -Wno-override-module
+// RUN: %t.exec
+
+// A leaf whose lane is not the loop after its rows runs both last among the output loops, the other output loops in order.
+
+plugin tensor;
+plugin core;
+plugin math;
+plugin mem;
+plugin buffer;
+plugin affine;
+
+let F32 = math.F32;
+
+fun mac (m: mem.M 0, acc: F32, (x y: F32))@tt: [mem.M 0, F32] = return (m, math.arith.add 0 (acc, math.arith.mul 0 (x, y)));
+
+// Rows along N, the vector along M.
+extern fun lane_mm (m: mem.M 0, a: buffer.Buf (2, (37, 29), F32), b: buffer.Buf (2, (29, 13), F32))
+    : [mem.M 0, buffer.Buf (2, (37, 13), F32)] =
+    let ij   = λ (o: «3; affine.Index»): «2; affine.Index» = (o#0₃, o#1₃);
+    let tree = tensor.sched_par @(2, 3) ((16, 8, 0), tensor.sched_leaf_at @(2, 3) (1, 0));
+    let (m, c) = tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((37, 29), (29, 13)))
+        ((37, 13), (37, 13, 29)) (mac, 0.0:F32) ij (tensor.aff_proj @(3, 2) (0₃, 2₃), tensor.aff_proj @(3, 2) (2₃, 1₃))
+        (tree, (37, 13, 29), (ff, ff, ff)) (m, (a, b));
+    return (m, c);
+
+// Rows along N, the vector along the batch, which moves past M.
+extern fun lane_bmm (m: mem.M 0, a: buffer.Buf (3, (19, 5, 7), F32), b: buffer.Buf (3, (19, 7, 11), F32))
+    : [mem.M 0, buffer.Buf (3, (19, 5, 11), F32)] =
+    let bij  = λ (o: «4; affine.Index»): «3; affine.Index» = (o#0₄, o#1₄, o#2₄);
+    let tree = tensor.sched_par @(2, 4) ((16, 0, 4, 0), tensor.sched_leaf_at @(2, 4) (2, 0));
+    let (m, c) = tensor.run_levels @(2, F32, 3, 4, (F32, F32), (3, 3), ((19, 5, 7), (19, 7, 11)))
+        ((19, 5, 11), (19, 5, 11, 7)) (mac, 0.0:F32) bij (tensor.aff_proj @(4, 3) (0₄, 1₄, 3₄), tensor.aff_proj @(4, 3) (0₄, 3₄, 2₄))
+        (tree, (19, 5, 11, 7), (ff, ff, ff, ff)) (m, (a, b));
+    return (m, c);

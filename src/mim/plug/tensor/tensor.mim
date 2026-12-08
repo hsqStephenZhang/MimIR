@@ -2312,7 +2312,7 @@ anx lam pack_panels (Rn: Nat): PackOrd Rn = (1, ‹e: core.nat.add (Rn, 1); core
 anx lam pack_rows (Rn: Nat) (per: Nat): PackOrd Rn = (per, ‹e: core.nat.add (Rn, 1); core.idx2nat e›);
 
 anx nom SchedTree (N Rn: Nat) =
-    | Leaf:   Nat
+    | Leaf:   [vdim lane: Nat]
     | Split:  [d ts: Nat, mode: SplitMode, body: SchedTree (N, Rn)]
     | Reduce: [d w: Nat, body: SchedTree (N, Rn)]
     | Pack:   [d w: Nat, slot: Idx N, dep: «Rn; Bool», ord: PackOrd Rn, body: SchedTree (N, Rn)]
@@ -2325,8 +2325,11 @@ anx nom SchedTree (N Rn: Nat) =
 axm sched_show: {N Rn: Nat} → [ro: Nat, caps: «Rn; Nat», dyn: «Rn; Bool», fuse: «N; Nat», reads: «N; «Rn; Bool»», tree: SchedTree (N, Rn)]
               → SchedTree (N, Rn), normalize_sched_show;
 
+/// A leaf whose register rows run along `vdim` and whose vector runs along `lane`.
+anx lam sched_leaf_at {N Rn: Nat} (vdim lane: Nat): SchedTree (N, Rn) =
+    (SchedTree (N, Rn))#Leaf (vdim, lane);
 anx lam sched_leaf {N Rn: Nat} (vdim: Nat): SchedTree (N, Rn) =
-    (SchedTree (N, Rn))#Leaf vdim;
+    sched_leaf_at @(N, Rn) (vdim, core.nat.add (vdim, 1));
 anx lam sched_split {N Rn: Nat} (d ts: Nat, mode: SplitMode, body: SchedTree (N, Rn)): SchedTree (N, Rn) =
     (SchedTree (N, Rn))#Split (d, ts, mode, body);
 /// Cuts every axis `d` with `sizes#d` other than 0 into tiles of that size, the first axis outermost.
@@ -2359,22 +2362,24 @@ anx lam sched_switch {N Rn: Nat} (d c: Nat, small big: SchedTree (N, Rn)): Sched
 
 /// The tree of an IREE-style `lowering_config`: one `sched_par` per level, outermost first, each cutting every loop by its tile size
 /// (0 leaves a loop whole), over a `Leaf vdim`.
-anx lam sched_levels {N Rn L: Nat} (levels: «L; «Rn; Nat»», vdim: Nat): SchedTree (N, Rn) =
+anx lam sched_levels_over {N Rn L: Nat} (levels: «L; «Rn; Nat»», leaf: SchedTree (N, Rn)): SchedTree (N, Rn) =
     vec.fold.r @(SchedTree (N, Rn), «Rn; Nat») @L
-        (λ (sizes: «Rn; Nat», t: SchedTree (N, Rn)): SchedTree (N, Rn) = sched_par @(N, Rn) (sizes, t)) (levels, sched_leaf @(N, Rn) vdim);
+        (λ (sizes: «Rn; Nat», t: SchedTree (N, Rn)): SchedTree (N, Rn) = sched_par @(N, Rn) (sizes, t)) (levels, leaf);
+anx lam sched_levels {N Rn L: Nat} (levels: «L; «Rn; Nat»», vdim: Nat): SchedTree (N, Rn) =
+    sched_levels_over @(N, Rn, L) (levels, sched_leaf @(N, Rn) vdim);
 
 
 /// One function per kind of `SchedTree` node in constructor order (`Leaf`, `Split`, `Reduce`, `Pack`, `Stage`, `Alloc`, `Switch`),
 /// each given its fields with the subtrees already folded into `R`.
 anx lam SchedAlg (N Rn: Nat, R: *): * =
-    [Nat → R, [Nat, Nat, SplitMode, R] → R, [Nat, Nat, R] → R, [Nat, Nat, Idx N, «Rn; Bool», PackOrd Rn, R] → R, [Idx N, StageLay Rn, R] → R, [Idx N, R] → R, [Nat, Nat, R, R] → R];
+    [[Nat, Nat] → R, [Nat, Nat, SplitMode, R] → R, [Nat, Nat, R] → R, [Nat, Nat, Idx N, «Rn; Bool», PackOrd Rn, R] → R, [Idx N, StageLay Rn, R] → R, [Idx N, R] → R, [Nat, Nat, R, R] → R];
 
 /// Folds `t` bottom-up with `alg`.
 anx lam sched_fold {N Rn: Nat, R: *} (alg: SchedAlg (N, Rn, R)) (t: SchedTree (N, Rn))@(core.pe.is_closed t): R =
     let (leaf, split, reduce, pack, stage, alloc, switch) = alg;
     let go = λ (b: SchedTree (N, Rn)): R = sched_fold @(N, Rn, R) alg b;
     match t with
-        | Leaf v   => leaf v
+        | Leaf v   => leaf (v#vdim, v#lane)
         | Split n  => split (n#d, n#ts, n#mode, go (n#body))
         | Reduce n => reduce (n#d, n#w, go (n#body))
         | Pack n   => pack (n#d, n#w, n#slot, n#dep, n#ord, go (n#body))
@@ -2385,7 +2390,7 @@ anx lam sched_fold {N Rn: Nat, R: *} (alg: SchedAlg (N, Rn, R)) (t: SchedTree (N
 /// The fold that rebuilds its tree; an edit replaces the functions of the nodes it changes.
 anx lam sched_rebuild {N Rn: Nat} (_: []): SchedAlg (N, Rn, SchedTree (N, Rn)) =
     let T = SchedTree (N, Rn);
-    (λ (v: Nat): T = T#Leaf v,
+    (λ (v l: Nat): T = T#Leaf (v, l),
      λ (d ts: Nat, mode: SplitMode, b: T): T = T#Split (d, ts, mode, b),
      λ (d w: Nat, b: T): T = T#Reduce (d, w, b),
      λ (d w: Nat, slot: Idx N, dep: «Rn; Bool», ord: PackOrd Rn, b: T): T = T#Pack (d, w, slot, dep, ord, b),
@@ -2407,20 +2412,20 @@ anx lam sched_retile {N Rn: Nat} (d ts: Nat) (t: SchedTree (N, Rn)): SchedTree (
     let split2 = λ (e o: Nat, mode: SplitMode, b: T): T = split (e, core.select (e == d, ts, o), mode, b);
     sched_fold @(N, Rn, T) (leaf, split2, reduce, pack, stage, alloc, switch) t;
 
-/// `t` with each `Leaf vdim` replaced by `g vdim`, e.g. a register tile above it.
-anx lam sched_at_leaves {N Rn: Nat} (g: Nat → SchedTree (N, Rn)) (t: SchedTree (N, Rn)): SchedTree (N, Rn) =
+/// `t` with each `Leaf (vdim, lane)` replaced by `g (vdim, lane)`, e.g. a register tile above it.
+anx lam sched_at_leaves {N Rn: Nat} (g: [Nat, Nat] → SchedTree (N, Rn)) (t: SchedTree (N, Rn)): SchedTree (N, Rn) =
     let (_, split, reduce, pack, stage, alloc, switch) = sched_rebuild @(N, Rn) ();
     sched_fold @(N, Rn, SchedTree (N, Rn)) (g, split, reduce, pack, stage, alloc, switch) t;
 
 /// `t` with each leaf cut by the levels of `sched_levels` first.
 anx lam sched_with_levels {N Rn L: Nat} (levels: «L; «Rn; Nat»») (t: SchedTree (N, Rn)): SchedTree (N, Rn) =
-    sched_at_leaves @(N, Rn) (λ (v: Nat): SchedTree (N, Rn) = sched_levels @(N, Rn, L) (levels, v)) t;
+    sched_at_leaves @(N, Rn) (λ (v l: Nat): SchedTree (N, Rn) = sched_levels_over @(N, Rn, L) (levels, sched_leaf_at @(N, Rn) (v, l))) t;
 
 /// The number of nodes of `t`.
 anx lam sched_size {N Rn: Nat} (t: SchedTree (N, Rn)): Nat =
     let one = λ (n: Nat): Nat = core.nat.add (n, 1);
     sched_fold @(N, Rn, Nat)
-        (λ (_: Nat): Nat = 1, λ (_: Nat, _: Nat, _: SplitMode, b: Nat): Nat = one b, λ (_: Nat, _: Nat, b: Nat): Nat = one b,
+        (λ (_: Nat, _: Nat): Nat = 1, λ (_: Nat, _: Nat, _: SplitMode, b: Nat): Nat = one b, λ (_: Nat, _: Nat, b: Nat): Nat = one b,
          λ (_: Nat, _: Nat, _: Idx N, _: «Rn; Bool», _: PackOrd Rn, b: Nat): Nat = one b, λ (_: Idx N, _: StageLay Rn, b: Nat): Nat = one b, λ (_: Idx N, b: Nat): Nat = one b,
          λ (_: Nat, _: Nat, a: Nat, b: Nat): Nat = one (core.nat.add (a, b))) t;
 
@@ -2525,8 +2530,19 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
     let cols  = λ (axes: «Rn; Axis»): [«Rn; Nat», «Rn; Nat», «Rn; Nat», «Rn; Bool»] =
         (‹d: Rn; (axes#d)#lo›, ‹d: Rn; (axes#d)#size›, ‹d: Rn; (axes#d)#cap›, ‹d: Rn; (axes#d)#dyn›);
 
-    let exec_leaf = λ (vdim: Nat, st: State): [mem.M 0, D] =
+    let exec_leaf = λ (vdim lane: Nat, st: State): [mem.M 0, D] =
         let vdim = refly.check (vdim < Rn + 1, vdim, "SchedTree: a Leaf vectorizes a loop below Rn, or none with Rn");
+        let moved = core.ncmp.ne (lane, core.nat.add (vdim, 1));
+        let lane = refly.check (core.select (moved, core.select (vdim < Ro, core.select (lane < Ro, core.ncmp.ne (vdim, lane), ff), ff), tt), lane,
+            "SchedTree: a Leaf's lane other than the loop after its rows is an output loop other than the rows");
+        // A moved lane runs the leaf's loops with the rows and the lane last among the output loops, the others in order.
+        let lo_m  = core.select (vdim < lane, vdim, lane);
+        let hi_m  = core.select (vdim < lane, lane, vdim);
+        let past  = λ (j: Nat): Nat = let o = core.select (j < lo_m, j, core.nat.add (j, 1)); core.select (o < hi_m, o, core.nat.add (o, 1));
+        let old   = λ (j: Nat): Nat = core.select (moved, core.select (j < core.nat.sub (Ro, 2), past j, core.select (j == core.nat.sub (Ro, 2), vdim, core.select (j == core.nat.sub (Ro, 1), lane, j))), j);
+        let below = λ (i: Nat): Nat = core.nat.sub (core.nat.sub (i, core.select (lo_m < i, 1, 0)), core.select (hi_m < i, 1, 0));
+        let pos   = λ (i: Nat): Nat = core.select (moved, core.select (i == vdim, core.nat.sub (Ro, 2), core.select (i == lane, core.nat.sub (Ro, 1), core.select (i < Ro, below i, i))), i);
+        let from  = lm (o: IxN): IxN = ‹i: Rn; o#(core.idx 0 Rn (pos (core.idx2nat i)))›;
         // In order, only the first reduction loop may be split unless partial results merge.
         let ordered = vec.fold.r @(Bool, Idx Rn) @Rn
             (λ (d: Idx Rn, acc: Bool): Bool = core.select (Ro < core.idx2nat d, core.select ((st#axes#d)#part, ff, acc), acc)) (‹d: Rn; d›, tt);
@@ -2559,9 +2575,13 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
             (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.idx2nat d < Ro, acc, core.select ((axes#d)#part, ff, acc))) (‹d: Rn; d›, eager);
         let kernel = λ (vec: Bool, S: «Ro; Nat», c: buffer.Buf (Ro, S, To), at: IxN → «Ro; affine.Index», sz: «Rn; Nat», m: mem.M 0)
                       : [mem.M 0, buffer.Buf (Ro, S, To)] =
-            btensor.map_reduce_post @(N, 0) @(To, To, Ro, Rn, btensor.SchedT) (S, sz, btensor.mk_sched (core.select (core.select (vec, Ro < vdim + 1, tt), Rn, vdim), 0))
+            let at_p  = (at, lm (o: IxN): «Ro; affine.Index» = at (from o))#(moved);
+            let sz_p  = (sz, ‹j: Rn; sz#(core.idx 0 Rn (old (core.idx2nat j)))›)#(moved);
+            let ins_p = (ins_m, ‹i: N; lm (o: IxN): «Ris_c#i; affine.Index» = (ins_m#i) (from o)›)#(moved);
+            let vd    = core.select (moved, core.nat.sub (Ro, 2), vdim);
+            btensor.map_reduce_post @(N, 0) @(To, To, Ro, Rn, btensor.SchedT) (S, sz_p, btensor.mk_sched (core.select (core.select (vec, Ro < vd + 1, tt), Rn, vd), 0))
                 @(Ts, Ris_c, Sis_c, (), (), ()) @[«Ro; Nat», IxN → «Ro; affine.Index», buffer.Buf (Ro, S, To), Bool, To]
-                (f, (S, at, c, fresh, init), (btensor.id @To, post)#(whole)) at (ins_m, ()) (m, c, ins_b, ());
+                (f, (S, at_p, c, fresh, init), (btensor.id @To, post)#(whole)) at_p (ins_p, ()) (m, c, ins_b, ());
         let cells = lm (o: «Ro; affine.Index»): «Ro; affine.Index» = out ‹d: Rn; (affine.lit 0, o#(core.idx 0 Ro (core.idx2nat d)))#(core.idx2nat d < Ro)›;
         // An edge tile computes in a scratch tile whose valid part is copied in and out; whole tiles come from `Peel` without one.
         // It runs up to `cap` only when panels or staged boxes sized by `cap` hold every slot, since a slot's own buffer ends at the extent.
@@ -2849,7 +2869,7 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
 
     lam eval (node: SchedTree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
-            | Leaf vdim => λ (st: State): [mem.M 0, D] = exec_leaf (vdim, st)
+            | Leaf l    => λ (st: State): [mem.M 0, D] = exec_leaf (l#vdim, l#lane, st)
             | Split n   => exec_split (n#d, n#ts, n#mode, eval (n#body))
             | Reduce n  => exec_reduce (n#d, n#w, eval (n#body))
             | Pack n    => exec_pack (n#d, n#w, n#slot, n#dep, n#ord, eval (n#body))
