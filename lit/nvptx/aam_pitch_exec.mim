@@ -1,0 +1,30 @@
+// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: %mim -VVV -p opt -p gpu -X gpu:resident=wa,wb %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s --check-prefix=RES
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_pitch_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:pitch=2 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=COPY
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_pitch_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t2 %}
+// RUN: %mim -VVV -p opt -p gpu -X gpu:resident=wa,wb -X gpu:pitch=0 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=NONE
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_pitch_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t3 %}
+
+// Rows of 272 and 304 bytes are read at a pitch of the next 128-byte multiple: uploaded so when resident, copied per call otherwise.
+// RES-DAG: operand 0 of the contraction over (141, 152, 136) is resident with rows 384 bytes apart
+// RES-DAG: operand 1 of the contraction over (141, 152, 136) is resident with rows 384 bytes apart
+// COPY-DAG: operand 0 of the contraction over (141, 152, 136) is copied per call with rows 384 bytes apart
+// COPY-DAG: operand 1 of the contraction over (141, 152, 136) is copied per call with rows 384 bytes apart
+// NONE-NOT: bytes apart
+plugin tensor;
+plugin core;
+plugin math;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+
+fun mac_f16 (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+
+extern fun pitched (wb: tensor.Tensor 2 (136, 152) F16, wa: tensor.Tensor 2 (141, 136) F16): tensor.Tensor 2 (141, 152) F32 =
+    return (tensor.map_reduce ((141, 152), (141, 152, 136)) @((F16, F16), (2, 2), ((141, 136), (136, 152))) (mac_f16, 0:F32) (tensor.proj_map @(3, 2) (0, 1)) (tensor.proj_map @(3, 2) (0, 2), tensor.proj_map @(3, 2) (2, 1)) (wa, wb));

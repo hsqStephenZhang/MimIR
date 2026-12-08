@@ -100,6 +100,8 @@ static constexpr PluginArg known_args[] = {
     {"tc-stages=<n>", "Override Tensor Core cp.async pipeline stages (`0` uses automatic selection)."},
     {"pe-wgmma=<n>", "Lower large static F16/BF16 GPU contractions through Hopper TMA + mbarrier + wgmma PE combinators (`1` on by default, `0` off)."},
     {"wgmma-stages=<n>", "Override Hopper TMA + wgmma pipeline stages (`0` uses automatic selection)."},
+    {"pitch=<n>", "Lay out the rows of a wgmma operand at an aligned pitch: `0` never, `1` resident operands, and per-call copies where the reads saved outweigh the copy (default), `2` always."},
+    {"pitch-align=<n>", "Override the byte multiple a wgmma operand's pitch is aligned to (default `128`)."},
 };
 // clang-format on
 

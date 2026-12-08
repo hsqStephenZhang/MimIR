@@ -197,6 +197,11 @@ end
 /// Nobody frees it, and the host data must not change in between.
 axm resident: {T: *} → [mem.M 0, GlobalM, mem.Ptr0 T] → [mem.M 0, GlobalM, GlobalPtr T];
 ///
+/// #### resident_pitched
+///
+/// `gpu.resident` with the `rows` rows of `row_bytes` laid `pitch` bytes apart on the device, which only a tensor map of that pitch reads.
+axm resident_pitched: {T: *} → [mem.M 0, GlobalM, mem.Ptr0 T, rows row_bytes pitch: Nat] → [mem.M 0, GlobalM, GlobalPtr T];
+///
 /// ### Buffer Operations
 ///
 /// #### buf_alloc_copy
@@ -213,6 +218,13 @@ axm buf_alloc_copy: {r: Nat, s: «r; Nat», T: *}
 axm buf_resident: {r: Nat, s: «r; Nat», T: *}
                 → [mem.M 0, GlobalM, buffer.Buf (r, s, T)]
                 → [mem.M 0, GlobalM, GlobalPtr «s; T»];
+///
+/// #### buf_resident_pitched
+///
+/// Placeholder for `gpu.resident_pitched` of a host-side `buffer.Buf`.
+axm buf_resident_pitched: {r: Nat, s: «r; Nat», T: *}
+                        → [mem.M 0, GlobalM, buffer.Buf (r, s, T), rows row_bytes pitch: Nat]
+                        → [mem.M 0, GlobalM, GlobalPtr «s; T»];
 ///
 /// #### buf_copy_to_host
 ///
@@ -316,7 +328,13 @@ anx lam round_tf32 (x: math.F32): math.F32 =
 ///
 /// Encodes a 2D `SWIZZLE_128B` Hopper TMA tensor map on the host (`cuTensorMapEncodeTiled`) and copies
 /// the 128-byte descriptor to device global memory; caller frees the returned `GlobalPtr «16; I64»`.
-axm device_tensor_map: [E: *] → {X: *} → [GlobalM, GlobalPtr X, rows cols box_rows box_cols: Nat] → [GlobalM, GlobalPtr «16; I64»];
+/// The rows lie `pitch` bytes apart.
+axm device_tensor_map: [E: *] → {X: *} → [GlobalM, GlobalPtr X, rows cols box_rows box_cols pitch: Nat] → [GlobalM, GlobalPtr «16; I64»];
+///
+/// #### pitched
+///
+/// A copy of the `rows` rows of `row_bytes` at `src` whose rows lie `pitch` bytes apart; the caller frees it.
+axm pitched: {T: *} → [GlobalM, GlobalPtr T, rows row_bytes pitch: Nat] → [GlobalM, GlobalPtr T];
 ///
 /// #### shared_addr / mbar_init_if / mbar_expect_tx_if / mbar_wait_at / tma_load_if
 ///

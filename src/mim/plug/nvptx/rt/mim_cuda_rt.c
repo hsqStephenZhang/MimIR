@@ -56,6 +56,43 @@ void mim_cu_resident_add(const void* host, size_t bytes, unsigned long long dptr
     mim_cu_copies[mim_cu_num_copies++] = (struct mim_cu_copy){host, bytes, dptr};
 }
 
+struct mim_cu_memcpy2d {
+    size_t src_x, src_y;
+    int src_type;
+    const void* src_host;
+    unsigned long long src_dev;
+    void* src_array;
+    size_t src_pitch, dst_x, dst_y;
+    int dst_type;
+    void* dst_host;
+    unsigned long long dst_dev;
+    void* dst_array;
+    size_t dst_pitch, width, height;
+};
+
+int cuMemcpy2D_v2(const struct mim_cu_memcpy2d* copy);
+
+/// Copies the `rows` rows of `row_bytes` at `src` (on the host if `host` is not null) to `dst`, whose rows lie `pitch`
+/// bytes apart.
+void mim_cu_copy2d(unsigned long long dst,
+                   unsigned long long src,
+                   const void* host,
+                   size_t rows,
+                   size_t row_bytes,
+                   size_t pitch) {
+    // CU_MEMORYTYPE_HOST and CU_MEMORYTYPE_DEVICE
+    struct mim_cu_memcpy2d copy = {.src_type  = host ? 1 : 2,
+                                   .src_host  = host,
+                                   .src_dev   = src,
+                                   .src_pitch = row_bytes,
+                                   .dst_type  = 2,
+                                   .dst_dev   = dst,
+                                   .dst_pitch = pitch,
+                                   .width     = row_bytes,
+                                   .height    = rows};
+    mim_cu_check(cuMemcpy2D_v2(&copy));
+}
+
 struct mim_cu_block {
     size_t bytes;
     unsigned long long dptr;

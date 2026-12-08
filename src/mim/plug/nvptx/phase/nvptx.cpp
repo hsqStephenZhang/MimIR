@@ -62,6 +62,7 @@ private:
     /// Defines the function that sets the GPU up on its first call and only makes the context current afterwards.
     void emit_gpu_session();
     void emit_gpu_resident();
+    void emit_gpu_pitched();
     void emit_gpu_pool();
     bool pooled() { return world().driver().arg_nat("nvptx", "pool").value_or(0) != 0; }
 
@@ -75,6 +76,8 @@ private:
     LamSet gpu_externals_;
     bool session_emitted_  = false;
     bool resident_emitted_ = false;
+    bool pitched_          = false;
+    bool pitched_emitted_  = false;
     bool pool_emitted_     = false;
 };
 
@@ -163,6 +166,7 @@ bool reaches_if(const Def* def, DefSet& seen, std::predicate<const Def*> auto pr
 }
 
 bool is_gpu_auto_init(const Def* def) { return Axm::isa<gpu::auto_init>(def) != nullptr; }
+bool is_gpu_pitched(const Def* def) { return Axm::isa<gpu::pitched>(def) || Axm::isa<gpu::resident_pitched>(def); }
 } // namespace
 
 void HostEmitter::start() {
@@ -183,6 +187,8 @@ void HostEmitter::start() {
         if (!lam || !lam->ret_pi()) continue;
         DefSet seen;
         if (reaches_if(lam, seen, is_gpu_auto_init)) gpu_touching.emplace(lam);
+        seen.clear();
+        if (reaches_if(lam, seen, is_gpu_pitched)) pitched_ = true;
     }
     // Only wrap the ones not themselves called by another GPU-touching external: a caller's own
     // setup/teardown already covers whatever GPU-touching external(s) it calls.
@@ -353,6 +359,51 @@ void HostEmitter::emit_gpu_session() {
     std::println(func_impls_, "}}\n");
 }
 
+void HostEmitter::emit_gpu_pitched() {
+    if (std::exchange(pitched_emitted_, true)) return;
+
+    declare("i32 @{}(ptr, i64)", Cu_Mem_Alloc);
+    declare_rt("void @mim_cu_check(i32)");
+    declare_rt("i64 @mim_cu_resident_find(ptr, i64)");
+    declare_rt("void @mim_cu_resident_add(ptr, i64, i64)");
+    declare_rt("void @mim_cu_copy2d(i64, i64, ptr, i64, i64, i64)");
+    // A copy of device memory, made per call.
+    std::println(func_impls_,
+                 "define internal i64 @.mimir_gpu_pitched(i64 %src, i64 %rows, i64 %row_bytes, i64 %pitch) {{");
+    std::println(func_impls_, "entry:");
+    std::println(func_impls_, "    %slot = alloca i64");
+    std::println(func_impls_, "    %bytes = mul i64 %rows, %pitch");
+    std::println(func_impls_, "    %alloc = call i32 @{}(ptr %slot, i64 %bytes)", Cu_Mem_Alloc);
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %alloc)");
+    std::println(func_impls_, "    %dev = load i64, ptr %slot");
+    std::println(func_impls_,
+                 "    call void @mim_cu_copy2d(i64 %dev, i64 %src, ptr null, i64 %rows, i64 %row_bytes, i64 %pitch)");
+    std::println(func_impls_, "    ret i64 %dev");
+    std::println(func_impls_, "}}\n");
+    // The resident upload at a pitch, made at the first call.
+    std::println(
+        func_impls_,
+        "define internal i64 @.mimir_gpu_resident_pitched(ptr %host, i64 %rows, i64 %row_bytes, i64 %pitch) {{");
+    std::println(func_impls_, "entry:");
+    std::println(func_impls_, "    %slot = alloca i64");
+    std::println(func_impls_, "    %bytes = mul i64 %rows, %pitch");
+    std::println(func_impls_, "    %hit = call i64 @mim_cu_resident_find(ptr %host, i64 %bytes)");
+    std::println(func_impls_, "    %found = icmp ne i64 %hit, 0");
+    std::println(func_impls_, "    br i1 %found, label %done, label %make");
+    std::println(func_impls_, "make:");
+    std::println(func_impls_, "    %alloc = call i32 @{}(ptr %slot, i64 %bytes)", Cu_Mem_Alloc);
+    std::println(func_impls_, "    call void @mim_cu_check(i32 %alloc)");
+    std::println(func_impls_, "    %dev = load i64, ptr %slot");
+    std::println(func_impls_,
+                 "    call void @mim_cu_copy2d(i64 %dev, i64 0, ptr %host, i64 %rows, i64 %row_bytes, i64 %pitch)");
+    std::println(func_impls_, "    call void @mim_cu_resident_add(ptr %host, i64 %bytes, i64 %dev)");
+    std::println(func_impls_, "    br label %done");
+    std::println(func_impls_, "done:");
+    std::println(func_impls_, "    %res = phi i64 [ %hit, %entry ], [ %dev, %make ]");
+    std::println(func_impls_, "    ret i64 %res");
+    std::println(func_impls_, "}}\n");
+}
+
 void HostEmitter::emit_gpu_resident() {
     if (std::exchange(resident_emitted_, true)) return;
 
@@ -413,6 +464,7 @@ std::string HostEmitter::prepare() {
     // A function cannot be defined while another one is being emitted.
     if (gpu && arg_value(world().driver().args("gpu"), "resident")) emit_gpu_resident();
     if (gpu && pooled()) emit_gpu_pool();
+    if (gpu && pitched_) emit_gpu_pitched();
     auto name = Super::prepare();
     // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
     if (gpu) std::print(lam2bb_[root()].body().emplace_back(), "call void {}()", session_name_);
@@ -483,7 +535,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         emit_cu_error_handling(bb, res);
         return res;
     } else if (auto dmap = Axm::isa<gpu::device_tensor_map>(def)) {
-        auto [m1, base, rows, cols, box_rows, box_cols] = dmap->args<6>();
+        auto [m1, base, rows, cols, box_rows, box_cols, pitch] = dmap->args<7>();
         emit_unsafe(m1);
         auto elem  = dmap->decurry()->decurry()->arg();
         auto dtype = math::isa_bf16(elem) ? 9 : math::isa_f(elem) == 16 ? 6 : math::isa_f(elem) == 32 ? 7 : -1;
@@ -503,7 +555,7 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         auto v_cols = emit(cols), v_rows = emit(rows);
         store("i64", v_cols, at(dims, "i64", 0));
         store("i64", v_rows, at(dims, "i64", 1));
-        store("i64", bb.assign(name + ".stride", "mul i64 {}, {}", v_cols, size), strides);
+        store("i64", emit(pitch), strides);
         store("i32", bb.assign(name + ".bc", "trunc i64 {} to i32", emit(box_cols)), at(box, "i32", 0));
         store("i32", bb.assign(name + ".br", "trunc i64 {} to i32", emit(box_rows)), at(box, "i32", 1));
         store("i32", "1", at(unit, "i32", 0));
@@ -561,6 +613,21 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
 
         emit_cu_error_handling(bb, alloc_res);
         return bb.assign(name, "load {}, {} addrspace(0)* {}", ptr_t, ptr_t, alloc_ptr);
+    } else if (auto copy = Axm::isa<gpu::pitched>(def)) {
+        auto [m1, src, rows, row_bytes, pitch] = copy->args<5>();
+        emit_unsafe(m1);
+        auto v_src = emit(src);
+        auto addr  = convert(src->type()) == "i64" ? v_src : bb.assign(name + ".src", "ptrtoint ptr {} to i64", v_src);
+        auto dst = bb.assign(name + ".dev", "call i64 @.mimir_gpu_pitched(i64 {}, i64 {}, i64 {}, i64 {})", addr,
+                             emit(rows), emit(row_bytes), emit(pitch));
+        return convert(src->type()) == "i64" ? dst : bb.assign(name, "inttoptr i64 {} to ptr", dst);
+    } else if (auto resident = Axm::isa<gpu::resident_pitched>(def)) {
+        auto [m0, m1, host_ptr, rows, row_bytes, pitch] = resident->args<6>();
+        emit_unsafe(m0);
+        emit_unsafe(m1);
+        auto addr = bb.assign(name + "addr", "call i64 @.mimir_gpu_resident_pitched(ptr {}, i64 {}, i64 {}, i64 {})",
+                              emit(host_ptr), emit(rows), emit(row_bytes), emit(pitch));
+        return bb.assign(name, "insertvalue {} poison, i64 {}, 0", convert(def->type()), addr);
     } else if (auto resident = Axm::isa<gpu::resident>(def)) {
         emit_unsafe(resident->arg(3, 0));
         emit_unsafe(resident->arg(3, 1));

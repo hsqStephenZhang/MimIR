@@ -38,6 +38,7 @@ private:
         const Def* mem;
         DefVec dptrs;          ///< One per operand, then the output.
         fe::Vector<bool> owns; ///< Whether the launch frees the corresponding pointer.
+        fe::Vector<nat_t> pitch; ///< The bytes between an operand's device rows if they lie apart, or `0`.
         bool download;
     };
 
@@ -60,7 +61,9 @@ private:
     void fold_attn();
     Pos position(const App*);
     /// Puts the operands @p bufs of the old @p app and an output of type @p out_ty on the device.
-    Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty);
+    /// A resident buffer that only @p app reads is uploaded with rows `pitch` bytes apart where @p pitched names
+    /// `{rows, row_bytes, pitch}` for it.
+    Site enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty, std::span<const std::array<nat_t, 3>> pitched = {});
 
     DefSet kernels_;
     DefMap<Uses> uses_;

@@ -1361,6 +1361,15 @@ struct WgmmaData {
     /// whose tiles share panels in L2 best when they make one group of rows.
     nat_t group     = 8;
     nat_t group_max = 16;
+    /// A TMA box row of a 128-byte swizzle spans one L2 line only if the operand's rows start on one, and a sector
+    /// only if they start on a 32-byte boundary.
+    nat_t line   = 128;
+    nat_t sector = 32;
+    /// Picoseconds per KiB of an operand that a 2D device copy costs, and that each read of its rows costs extra when
+    /// they start off a sector or, on one, off a line (measured on rows 16 and 64 bytes off).
+    nat_t copy_ps      = 1380;
+    nat_t off_sector_ps = 36;
+    nat_t off_line_ps   = 8;
     /// A tile that does well once the grid has as many of it, best first.
     /// The counts are about two waves and one wave of 132 SMs (measured).
     std::array<std::array<nat_t, 3>, 3> ladder = {{{128, 256, 256}, {128, 128, 128}, {64, 128, 0}}};
@@ -1489,6 +1498,19 @@ WgmmaPlacement wgmma_placement(const WgmmaDevice& dev,
             group *= 2;
     }
     return {ctas, swizzle.value_or(group)};
+}
+
+/// The bytes between the rows a TMA operand is best read from: the next multiple of an L2 line, or its own if the
+/// `gpu:pitch` knob is 0.
+nat_t wgmma_pitch(const WgmmaData& data, nat_t row_bytes, nat_t knob) {
+    return knob == 0 ? row_bytes : (row_bytes + data.line - 1) / data.line * data.line;
+}
+
+/// Whether a per-call copy of an operand whose tiles read each of its bytes `reuse` times saves more than it costs;
+/// the `gpu:pitch` knob 2 always copies.
+bool wgmma_repitch(const WgmmaData& data, nat_t row_bytes, nat_t reuse, nat_t knob) {
+    auto off = row_bytes % data.sector != 0 ? data.off_sector_ps : row_bytes % data.line != 0 ? data.off_line_ps : 0;
+    return knob >= 2 || reuse * off > data.copy_ps;
 }
 
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
@@ -3472,20 +3494,34 @@ bool LowerMapReduce::resident(const Def* buf) const {
     return std::ranges::any_of(resident_, [&](const std::string& prefix) { return sym.view().starts_with(prefix); });
 }
 
-LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs bufs, const Def* out_ty) {
+LowerMapReduce::Site LowerMapReduce::enter(const App* app,
+                                           const Def* mem,
+                                           Defs bufs,
+                                           const Def* out_ty,
+                                           std::span<const std::array<nat_t, 3>> pitched) {
     auto& w        = new_world();
     auto site      = Site{};
     auto [m, g, c] = w.app(w.annex<gpu::auto_init>(), mem)->projs<3>();
     auto global_as = w.annex<gpu::addr_space_global>();
     auto freed     = DefSet();
-    for (auto buf : bufs) {
+    for (size_t i = 0; auto buf : bufs) {
         auto host      = rewrite(buf);
+        auto at        = i < pitched.size() ? pitched[i++] : std::array<nat_t, 3>{};
         auto [r, s, T] = Axm::as<buffer::Buf>(host->type())->args<3>();
         auto last      = last_.find(buf);
         auto mirror    = last == last_.end() ? mirrors_.end() : mirrors_.find(buf);
         auto dptr      = mirror == mirrors_.end() ? nullptr : mirror->second;
         bool kept      = resident(buf);
-        if (kept) {
+        auto uses      = fe::lookup(uses_, buf);
+        bool sole      = uses && uses->kernels.size() == 1 && !uses->host && !uses->opaque && uses->writers.empty();
+        nat_t pitch    = kept && sole && at[2] != at[1] ? at[2] : 0;
+        if (pitch) {
+            auto copy = w.app(w.app(w.annex<gpu::buf_resident_pitched>(), {r, s, T}),
+                              {m, g, host, w.lit_nat(at[0]), w.lit_nat(at[1]), w.lit_nat(pitch)});
+            m         = copy->proj(3, 0);
+            g         = copy->proj(3, 1);
+            dptr      = copy->proj(3, 2);
+        } else if (kept) {
             auto copy = w.app(w.app(w.annex<gpu::buf_resident>(), {r, s, T}), {m, g, host});
             m         = copy->proj(3, 0);
             g         = copy->proj(3, 1);
@@ -3500,6 +3536,7 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
         auto ptr_ty = w.call<mem::Ptr>(Defs{w.arr(s, T), global_as});
         site.dptrs.emplace_back(dptr->type() == ptr_ty ? dptr : w.call<core::bitcast>(ptr_ty, dptr));
         site.owns.emplace_back(!kept && (last == last_.end() || (last->second == app && freed.emplace(buf).second)));
+        site.pitch.emplace_back(pitch);
     }
 
     auto [g2, out] = w.app(w.app(w.annex<gpu::alloc>(gpu::alloc::block), out_ty), g)->projs<2>();
@@ -3508,6 +3545,7 @@ LowerMapReduce::Site LowerMapReduce::enter(const App* app, const Def* mem, Defs 
     if (stays) mirrors_[res] = out;
     site.dptrs.emplace_back(out);
     site.owns.emplace_back(!stays);
+    site.pitch.emplace_back(0);
     site.mem      = w.app(w.annex<gpu::auto_deinit>(), Defs{m, g2, c});
     site.download = download_.contains(app);
     return site;
@@ -3923,7 +3961,34 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto bufs                               = DefVec(old_is->projs(nis_n));
     for (auto buf : old_ps->projs(nps_n))
         bufs.emplace_back(buf);
-    auto site = enter(app, rewrite(old_mem), bufs, w.arr(mr.So, mr.Tp));
+    auto global_comb = rebuild_lam_global_mem(comb_lam, mr.To, w.sym("combGlobal"));
+    auto global_post = rebuild_lam_global_mem(post_lam, mr.Tp, w.sym("postGlobal"));
+    // The parts of a split reduction add into the output in arrival order only where the combiner asks for it;
+    // otherwise each part writes its own partial result and a second kernel folds them in order.
+    auto order     = reduce_order(w, global_comb, mr.To, mr.init);
+    auto may_split = is_identity_post(global_post, nps_n) && order != 0;
+
+    auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb);
+    // A wgmma tree cannot split K, so a grid that leaves most SMs idle over a K loop of many rings goes to a tree that
+    // splits it.
+    if (wg_plan && !wg_plan->ctas && 2 * wg_plan->grid().n_groups < w.driver().arg_nat("gpu", "sms").value_or(132)
+        && wg_plan->K >= 4 * wg_plan->Stages * wg_plan->BK())
+        if (auto tc = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split); tc && tc->Split > 1)
+            wg_plan.reset();
+
+    // A wgmma kernel reads its operands through tensor maps, so their rows may lie apart on the device.
+    auto pitch_knob = w.driver().arg_nat("gpu", "pitch").value_or(1);
+    auto wg_data    = WgmmaData{};
+    wg_data.line    = w.driver().arg_nat("gpu", "pitch-align").value_or(wg_data.line);
+    auto operands   = Vector<std::array<nat_t, 3>>();
+    if (wg_plan) {
+        nat_t esz = wg_plan->is_tf32 ? 4 : 2;
+        auto rows = std::array<nat_t, 2>{wg_plan->M, wg_plan->b_k_major ? wg_plan->N : wg_plan->K};
+        auto cols = std::array<nat_t, 2>{wg_plan->K, wg_plan->b_k_major ? wg_plan->K : wg_plan->N};
+        for (size_t i = 0; i != 2; ++i)
+            operands.push_back({rows[i], cols[i] * esz, wgmma_pitch(wg_data, cols[i] * esz, pitch_knob)});
+    }
+    auto site = enter(app, rewrite(old_mem), bufs, w.arr(mr.So, mr.Tp), operands);
 
     auto arg                        = w.tuple({site.mem, rewrite(old_dst), w.tuple(site.dptrs)});
     auto [fun, call]                = btensor::ds_splice(arg, rewrite(app->type()), "mapReduceAffGpu");
@@ -3939,8 +4004,6 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto in_desc    = extract_input_desc(nis_n, mr.Ris, mr.Sis, mr.Tis, mr.maps);
     auto post_desc  = extract_input_desc(nps_n, mr.Rps, mr.Sps, mr.Tps, mr.post_maps);
 
-    auto global_comb = rebuild_lam_global_mem(comb_lam, mr.To, w.sym("combGlobal"));
-    auto global_post = rebuild_lam_global_mem(post_lam, mr.Tp, w.sym("postGlobal"));
 
     Grid grid;
     Lam* kernel           = nullptr;
@@ -3953,10 +4016,6 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     auto in_map   = Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps};
     auto post_map = Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps};
     auto rn       = ro + rr;
-    // The parts of a split reduction add into the output in arrival order only where the combiner asks for it;
-    // otherwise each part writes its own partial result and a second kernel folds them in order.
-    auto order         = reduce_order(w, global_comb, mr.To, mr.init);
-    auto may_split     = is_identity_post(global_post, nps_n) && order != 0;
     const Def* partial = nullptr;
     nat_t n_parts      = 1;
     auto split_dst     = [&](nat_t split, bool atomic) {
@@ -3975,13 +4034,6 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         }
         return out_dptr;
     };
-    auto wg_plan = plan_wgmma_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb);
-    // A wgmma tree cannot split K, so a grid that leaves most SMs idle over a K loop of many rings goes to a tree that
-    // splits it.
-    if (wg_plan && !wg_plan->ctas && 2 * wg_plan->grid().n_groups < w.driver().arg_nat("gpu", "sms").value_or(132)
-        && wg_plan->K >= 4 * wg_plan->Stages * wg_plan->BK())
-        if (auto tc = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split); tc && tc->Split > 1)
-            wg_plan.reset();
     if (wg_plan) {
         wg_plan->order = order;
         log().i("tile the {} contraction over {} on GPU with gpu.aam_run (BM={}, BN={}, BK={}, Stages={}, "
@@ -3993,18 +4045,36 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         auto Ta          = mr.Tis->proj(2, 0);
         auto a_point     = Axm::expect<mem::Ptr>(in_dptrs[0]->type(), "a `mem.Ptr`")->arg(2, 0);
         auto b_point     = Axm::expect<mem::Ptr>(in_dptrs[1]->type(), "a `mem.Ptr`")->arg(2, 0);
-        auto [g1, map_a] = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), a_point),
-                                 {out_global, in_dptrs[0], w.lit_nat(wg_plan->M), w.lit_nat(wg_plan->K),
-                                  w.lit_nat(wg_plan->BM), w.lit_nat(wg_plan->BK())})
-                               ->projs<2>();
-        nat_t b_rows     = wg_plan->b_k_major ? wg_plan->N : wg_plan->K;
-        nat_t b_cols     = wg_plan->b_k_major ? wg_plan->K : wg_plan->N;
         nat_t b_box_rows = wg_plan->b_k_major ? wg_plan->BN : 64;
-        auto [g2, map_b] = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), b_point),
-                                 {g1, in_dptrs[1], w.lit_nat(b_rows), w.lit_nat(b_cols), w.lit_nat(b_box_rows),
-                                  w.lit_nat(wg_plan->BK())})
-                               ->projs<2>();
-        out_global       = g2;
+        // Each byte of A is read by the tiles of a row of tiles, each byte of B by those of a column.
+        auto reuse   = std::array<nat_t, 2>{(wg_plan->N + wg_plan->BN - 1) / wg_plan->BN,
+                                            (wg_plan->M + wg_plan->BM - 1) / wg_plan->BM};
+        auto operand = [&](size_t i, const Def* point, nat_t box_rows) {
+            auto [rows, row_bytes, best] = operands[i];
+            nat_t pitch                  = site.pitch[i] ? site.pitch[i] : row_bytes;
+            auto src                     = in_dptrs[i];
+            if (site.pitch[i]) {
+                log().i("operand {} of the contraction over {} is resident with rows {} bytes apart", i, Sr, pitch);
+            } else if (best != row_bytes && wgmma_repitch(wg_data, row_bytes, reuse[i], pitch_knob)) {
+                log().i("operand {} of the contraction over {} is copied per call with rows {} bytes apart", i, Sr,
+                        best);
+                auto [g, p] = w.app(w.app(w.annex<gpu::pitched>(), src->type()->as<App>()->arg(2, 0)),
+                                    {out_global, src, w.lit_nat(rows), w.lit_nat(row_bytes), w.lit_nat(best)})
+                                  ->projs<2>();
+                out_global  = g;
+                src         = p;
+                pitch       = best;
+                free_dptrs.push_back(p);
+            }
+            auto [g, map] = w.app(w.app(w.app(w.annex<gpu::device_tensor_map>(), Ta), point),
+                                  {out_global, src, w.lit_nat(rows), w.lit_nat(row_bytes / (wg_plan->is_tf32 ? 4 : 2)),
+                                   w.lit_nat(box_rows), w.lit_nat(wg_plan->BK()), w.lit_nat(pitch)})
+                                ->projs<2>();
+            out_global    = g;
+            return map;
+        };
+        auto map_a       = operand(0, a_point, wg_plan->BM);
+        auto map_b       = operand(1, b_point, b_box_rows);
         kernel_in_args   = {map_a, map_b};
         free_dptrs.push_back(map_a);
         free_dptrs.push_back(map_b);
