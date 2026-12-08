@@ -1,22 +1,16 @@
-// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2
+// RUN: rm -f %t.ll %t_dev.ll %t
 // RUN: %mim -VVV -p opt -p gpu -X gpu:pe-wgmma=0 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tc_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
-// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tc_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
-// RUN: %if system-linux && cuda %{ %t2 %}
 
-// CHECK-DAG: tile the f16 contraction over (128, 128, 64) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=32, WY=2, WX=4, Stages=2, b_k_major=0)
-// CHECK-DAG: tile the bf16 contraction over (128, 128, 96) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=128, BK=32, WY=2, WX=4, Stages=3, b_k_major=0)
-// CHECK-DAG: tile the f16 contraction over ‹3; 64› on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=64, BN=64, BK=32, WY=2, WX=2, Stages=2, b_k_major=1)
-// CHECK-DAG: tile the f16 contraction over (53, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=3, b_k_major=0)
-// CHECK-DAG: tile the f16 contraction over (3, 32, 32, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=2, b_k_major=0)
+// CHECK-DAG: tile the f16 contraction over (128, 128, 64) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, WY=2, WX=4, Stages=2, b_k_major=0)
+// CHECK-DAG: tile the bf16 contraction over (128, 128, 96) on GPU with gpu.aam_run (BM=64, BN=128, BK=32, WY=2, WX=4, Stages=3, b_k_major=0)
+// CHECK-DAG: tile the f16 contraction over ‹3; 64› on GPU with gpu.aam_run (BM=64, BN=64, BK=32, WY=2, WX=2, Stages=2, b_k_major=1)
+// CHECK-DAG: tile the f16 contraction over (53, 72, 40) on GPU with gpu.aam_run (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=3, b_k_major=0)
+// CHECK-DAG: tile the f16 contraction over (3, 32, 32, 32) on GPU with gpu.aam_run (BM=32, BN=32, BK=16, WY=1, WX=2, Stages=2, b_k_major=0)
 
-// TREE-COUNT-6: on GPU with gpu.aam_run
-// TREE-NOT: gpu.tc_tiled_kernel_m16n8k16
-
-// DEV-DAG: define ptx_kernel void @mapReduceTcKernel
+// DEV-DAG: define ptx_kernel void @mapReduceAamKernel
 // DEV-DAG: call void @llvm.nvvm.cp.async.cg.shared.global.16
 // DEV-DAG: call void @llvm.nvvm.cp.async.commit.group()
 // DEV-DAG: call void @llvm.nvvm.cp.async.wait.group(i32

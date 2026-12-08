@@ -38,7 +38,7 @@
 // SIMT-COUNT-4: on GPU with gpu.simt_run
 
 // The engine follows from the target: Tensor Core MMAs need sm_80, wgmma and TMA sm_90.
-// SM86-COUNT-4: on GPU with gpu.tc_tiled_kernel_m16n8k16
+// SM86-COUNT-4: on GPU with gpu.aam_run
 // SM75-COUNT-4: on GPU with gpu.simt_run
 // NOWG-NOT: wgmma
 // NOWG-NOT: cp.async.bulk.tensor

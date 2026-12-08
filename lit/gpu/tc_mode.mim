@@ -3,7 +3,7 @@
 
 // A Tensor Core fuses a multiply-add and reassociates within a step, so only a combiner with `math.mode.contract` and `math.mode.reassoc` gets one;
 // with `contract` alone or no mode, a contraction takes the strict path, TF32 or not.
-// CHECK-DAG: tile the tf32 contraction over ‹3; i8› on GPU with gpu.tc_tiled_kernel_m16n8k16
+// CHECK-DAG: tile the tf32 contraction over ‹3; i8› on GPU with gpu.aam_run
 // CHECK-DAG: tile the f16 contraction over (i8, i8, 128) on GPU with gpu.aam_run
 // CHECK-DAG: tile the contraction over (i8, i8, 255) on GPU with gpu.simt
 // CHECK-DAG: tile the contraction over (i8, i8, 254) on GPU with gpu.simt

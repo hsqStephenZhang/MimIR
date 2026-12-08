@@ -615,7 +615,6 @@ struct TcPlan {
     nat_t BM, BN, BK, WY, WX, Stages, Split;
     bool is_bf16, is_tf32, b_k_major, b_gather, b_split;
     Vector<nat_t> batch_dims;
-    bool tree   = false; ///< Run as a `gpu.Tree` through `gpu.aam_run`.
     bool atomic = false; ///< The parts of a split add into the output in arrival order.
     nat_t order = 0;     ///< What the combiner permits, as `reduce_order` says.
 
@@ -962,8 +961,7 @@ std::optional<TcPlan> plan_tc_contraction(World& w,
                   b_k_contig || b_gather,
                   b_gather,
                   b_split,
-                  std::move(batch_dims),
-                  w.driver().arg_nat("gpu", "aam").value_or(0) != 0};
+                  std::move(batch_dims)};
 }
 
 /// Runs @p tree through `gpu.tree_run`, which picks the interpreter by the tree's nodes; @p run is the interpreter of
@@ -1052,7 +1050,7 @@ Lam* build_tc_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set(plan.tree ? "mapReduceAamKernel" : "mapReduceTcKernel");
+              ->set("mapReduceAamKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
 
     DefVec k_dptrs(nis);
@@ -1235,91 +1233,74 @@ Lam* build_tc_kernel(World& w,
     const Def* mma_op = plan.is_tf32 ? w.annex<gpu::mma_m16n8k8_tf32>()
                       : plan.is_bf16 ? w.annex<gpu::mma_m16n8k16_bf16>()
                                      : w.annex<gpu::mma_m16n8k16_f16>();
-    const Def* tc     = nullptr;
-    if (plan.tree) {
-        // The loops are `(b, m, n | k)` with the batch as one loop.
-        auto two    = w.lit_nat(2);
-        auto three  = w.lit_nat(3);
-        auto four   = w.lit_nat(4);
-        auto Sr4    = w.tuple({w.lit_nat(parts.n * plan.B), m_lit, n_lit, w.lit_nat(plan.K / parts.n)});
-        auto at_ty  = w.arr(4, nat_ty);
-        auto ptr_at = [&](Lam* ptr, nat_t r, nat_t c, const char* name) {
-            auto lam = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
-            auto at  = lam->var(2, 1);
-            return lam->set(true, w.app(ptr, {lam->var(2, 0), at->proj(4, 0), at->proj(4, r), at->proj(4, c)}));
-        };
-        auto pre_at = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty}))->set("packPre");
-        pre_at->set(true,
-                    w.app(off_bn, {pre_at->var(2, 0), pre_at->var(2, 1)->proj(4, 0), pre_at->var(2, 1)->proj(4, 2)}));
-        auto elem_at = w.mut_lam(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set("packPtr");
-        elem_at->set(true, w.app(ptr_g, {elem_at->var(3, 0), elem_at->var(3, 2)->proj(4, 0), elem_at->var(3, 1),
-                                         elem_at->var(3, 2)->proj(4, 3)}));
-        auto write_at = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), arr2_o}, global_ty)->set("writeAt");
-        auto out_at   = write_at->var(3, 1);
-        write_at->set(true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(3, 0), out_at->proj(3, 1),
-                                             out_at->proj(3, 2), write_at->var(3, 2)}));
-        auto wide    = plan.atomic ? 0 : sector_cells(Tp, plan.N);
-        auto write_n = [&](nat_t n) -> const Def* {
-            if (n != wide) return aam_no_write(w, 3, n);
-            auto lam        = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
-            auto [m, at, v] = lam->vars<3>();
-            auto [b, r, c]  = at->projs<3>();
-            const Def* cm   = m;
-            const Def* p0   = nullptr;
-            DefVec es(n);
-            for (nat_t l = 0; l != n; ++l) {
-                auto col          = l == 0 ? c : w.call(core::nat::add, Defs{c, w.lit_nat(l)});
-                auto [nm, pl, el] = w.app(cell_c, {cm, b, r, col, v->proj(n, l)})->projs<3>();
-                cm = nm, es[l] = el, p0 = l == 0 ? pl : p0;
-            }
-            return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, p0, w.tuple(es)}));
-        };
-        auto pack  = w.tuple({pre_at, elem_at});
-        auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
-        auto inner = w.tuple({three, w.lit_nat(plan.b_k_major ? 3 : 2)});
-        auto merge = w.lit_bool(plan.atomic);
-        auto order = w.lit_nat(plan.order);
-        auto tree
-            = w.app(w.annex<gpu::aam_mma_tree>(),
-                    {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
-                     w.lit_nat(plan.Stages), w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
-        auto slots = aam_inputs(w, 2, 4, w.tuple({w.lit_ff(), w.lit_ff()}));
-        auto cert
-            = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
-                                {Sr4, outer, inner, core::op(core::trait::size, Ta), merge, order, w.lit_nat_0()}),
-                          slots),
-                    tree);
-        auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
-        w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr4, cert, mask);
-        if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
-            Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr4, *broken)
-                .bail();
-        const Def* wgmma_op = plan.is_tf32 ? w.annex<gpu::wgmma_tf32>()
-                            : plan.is_bf16 ? w.annex<gpu::wgmma_bf16>()
-                                           : w.annex<gpu::wgmma_f16>();
-        auto id             = w.mut_lam(Ta, Ta)->set("prologueId");
-        id->set(true, id->var());
-        tc = w.app(w.annex<gpu::aam_run>(), {two, Ta, three, four});
-        tc = w.app(tc, {Sr4, w.lit_nat(8), w.lit_nat_0(), merge, order});
-        tc = w.app(tc, {wgmma_op, mma_op});
-        tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
-                        w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
-                                 ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
-                        w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write_n(4),
-                        write_n(8)});
-        tc = w.app(tc, aam_sum(w, 4, slots));
-        tc = run_tree(w, two, four, tc, 1, tree);
-    } else {
-        tc = w.annex<gpu::tc_tiled_kernel_m16n8k16>();
-        tc = w.app(tc, Ta);
-        tc = w.app(tc, {w.lit_nat(parts.n * plan.B), m_lit, n_lit, w.lit_nat(plan.K / parts.n), w.lit_nat(plan.BM),
-                        w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.WY), w.lit_nat(plan.WX),
-                        w.lit_nat(plan.Stages), w.lit_nat(parts.n > 1 ? 1 : plan.Split)});
-        tc = w.app(tc, {w.lit_bool(plan.b_k_major), w.lit_bool(plan.b_gather)});
-        tc = w.app(tc, mma_op);
-        tc = w.app(tc, {ptr_a, ptr_b, write_c2});
-        tc = w.app(tc, {off_bn, ptr_g});
-    }
+    // The loops are `(b, m, n | k)` with the batch as one loop.
+    auto two    = w.lit_nat(2);
+    auto three  = w.lit_nat(3);
+    auto four   = w.lit_nat(4);
+    auto Sr4    = w.tuple({w.lit_nat(parts.n * plan.B), m_lit, n_lit, w.lit_nat(plan.K / parts.n)});
+    auto at_ty  = w.arr(4, nat_ty);
+    auto ptr_at = [&](Lam* ptr, nat_t r, nat_t c, const char* name) {
+        auto lam = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
+        auto at  = lam->var(2, 1);
+        return lam->set(true, w.app(ptr, {lam->var(2, 0), at->proj(4, 0), at->proj(4, r), at->proj(4, c)}));
+    };
+    auto pre_at = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty}))->set("packPre");
+    pre_at->set(true, w.app(off_bn, {pre_at->var(2, 0), pre_at->var(2, 1)->proj(4, 0), pre_at->var(2, 1)->proj(4, 2)}));
+    auto elem_at = w.mut_lam(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set("packPtr");
+    elem_at->set(true, w.app(ptr_g, {elem_at->var(3, 0), elem_at->var(3, 2)->proj(4, 0), elem_at->var(3, 1),
+                                     elem_at->var(3, 2)->proj(4, 3)}));
+    auto write_at = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), arr2_o}, global_ty)->set("writeAt");
+    auto out_at   = write_at->var(3, 1);
+    write_at->set(true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(3, 0), out_at->proj(3, 1),
+                                         out_at->proj(3, 2), write_at->var(3, 2)}));
+    auto wide    = plan.atomic ? 0 : sector_cells(Tp, plan.N);
+    auto write_n = [&](nat_t n) -> const Def* {
+        if (n != wide) return aam_no_write(w, 3, n);
+        auto lam        = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
+        auto [m, at, v] = lam->vars<3>();
+        auto [b, r, c]  = at->projs<3>();
+        const Def* cm   = m;
+        const Def* p0   = nullptr;
+        DefVec es(n);
+        for (nat_t l = 0; l != n; ++l) {
+            auto col          = l == 0 ? c : w.call(core::nat::add, Defs{c, w.lit_nat(l)});
+            auto [nm, pl, el] = w.app(cell_c, {cm, b, r, col, v->proj(n, l)})->projs<3>();
+            cm = nm, es[l] = el, p0 = l == 0 ? pl : p0;
+        }
+        return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, p0, w.tuple(es)}));
+    };
+    auto pack  = w.tuple({pre_at, elem_at});
+    auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
+    auto inner = w.tuple({three, w.lit_nat(plan.b_k_major ? 3 : 2)});
+    auto merge = w.lit_bool(plan.atomic);
+    auto order = w.lit_nat(plan.order);
+    auto tree = w.app(w.annex<gpu::aam_mma_tree>(), {w.lit_nat(plan.BM), w.lit_nat(plan.BN), w.lit_nat(plan.BK),
+                                                     w.lit_nat(plan.WY), w.lit_nat(plan.WX), w.lit_nat(plan.Stages),
+                                                     w.lit_nat(plan.K / plan.Split), w.lit_bool(plan.b_gather), merge});
+    auto slots = aam_inputs(w, 2, 4, w.tuple({w.lit_ff(), w.lit_ff()}));
+    auto cert  = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {two, four}),
+                                   {Sr4, outer, inner, core::op(core::trait::size, Ta), merge, order, w.lit_nat_0()}),
+                             slots),
+                       tree);
+    auto mask  = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {two, four}), three), cert);
+    w.log().i("gpu.aam certificate of the contraction over {}: {}, rules broken: {}", Sr4, cert, mask);
+    if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
+        Sr->blame("gpu.aam_check rejects the certificate of the contraction over {}: rules {}", Sr4, *broken).bail();
+    const Def* wgmma_op = plan.is_tf32 ? w.annex<gpu::wgmma_tf32>()
+                        : plan.is_bf16 ? w.annex<gpu::wgmma_bf16>()
+                                       : w.annex<gpu::wgmma_f16>();
+    auto id             = w.mut_lam(Ta, Ta)->set("prologueId");
+    id->set(true, id->var());
+    const Def* tc = w.app(w.annex<gpu::aam_run>(), {two, Ta, three, four});
+    tc            = w.app(tc, {Sr4, w.lit_nat(8), w.lit_nat_0(), merge, order});
+    tc            = w.app(tc, {wgmma_op, mma_op});
+    tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
+                    w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
+                             ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
+                    w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write_n(4),
+                    write_n(8)});
+    tc = w.app(tc, aam_sum(w, 4, slots));
+    tc = run_tree(w, two, four, tc, 1, tree);
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
 
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
@@ -3997,8 +3978,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     // splits it.
     if (wg_plan && !wg_plan->ctas && 2 * wg_plan->grid().n_groups < w.driver().arg_nat("gpu", "sms").value_or(132)
         && wg_plan->K >= 4 * wg_plan->Stages * wg_plan->BK())
-        if (auto tc = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split);
-            tc && tc->Split > 1 && !(tree && !tc->is_tf32))
+        if (auto tc = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split); tc && tc->Split > 1)
             wg_plan.reset();
     if (wg_plan) {
         wg_plan->order = order;
@@ -4030,15 +4010,15 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         kernel = build_wgmma_kernel(w, *wg_plan, mr.Ro, mr.So, map_a->type(), map_b->type(), Ta, mr.To, post_map,
                                     global_post, out_dptr, grid);
     } else if (auto tc_plan = plan_tc_contraction(w, mr, nis_n, ro, rr, out_dims, global_comb, may_split)) {
-        if (tree && !tc_plan->is_tf32) tc_plan->tree = true;
-        log().i("tile the {} contraction over {} on GPU with gpu.{} (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
-                "b_k_major={}){}{}",
-                tc_plan->dtype(), Sr, tc_plan->tree ? "aam_run" : "tc_tiled_kernel_m16n8k16", tc_plan->BM, tc_plan->BN,
-                tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages, tc_plan->b_k_major ? 1 : 0,
-                !tc_plan->b_gather ? ""
-                : tc_plan->b_split ? ", gathering B"
-                                   : ", gathering B by element",
-                tc_plan->Split > 1 ? std::format(", split={}", tc_plan->Split) : std::string());
+        log().i(
+            "tile the {} contraction over {} on GPU with gpu.aam_run (BM={}, BN={}, BK={}, WY={}, WX={}, Stages={}, "
+            "b_k_major={}){}{}",
+            tc_plan->dtype(), Sr, tc_plan->BM, tc_plan->BN, tc_plan->BK, tc_plan->WY, tc_plan->WX, tc_plan->Stages,
+            tc_plan->b_k_major ? 1 : 0,
+            !tc_plan->b_gather ? ""
+            : tc_plan->b_split ? ", gathering B"
+                               : ", gathering B by element",
+            tc_plan->Split > 1 ? std::format(", split={}", tc_plan->Split) : std::string());
         tc_plan->atomic = tc_plan->Split > 1 && order == 2;
         tc_plan->order  = order;
         auto dst        = split_dst(tc_plan->Split, tc_plan->atomic);

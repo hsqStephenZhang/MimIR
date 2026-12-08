@@ -23,7 +23,6 @@
 // With -X gpu:aam=1 the mma.sync contractions of three other tests run as `gpu.Tree`s:
 // a Pipeline of cp.async StageAsyncs (or a PackAsync for a gathered input) and an Mma, under warps bound by Threads Splits.
 // CHECK-COUNT-6: on GPU with gpu.aam_run (BM=
-// CHECK-NOT: gpu.tc_tiled_kernel_m16n8k16
 // A split reduction is an output loop of 2 parts, each taking 4 of the 8 steps; a cell kernel sums the parts in order.
 // CERT-DAG: gpu.aam certificate of the contraction over (2, 128, 128, 32): (32, 64, 2, (2, 128, 128, 32), (1, 32, 32, 8), 3, 8, 4, 4, 3, 0, 4, (32, 8), (8, 32), ‹2; tt›, ‹2; ff›, 128, 0, 8192, ff, (1, 32, 16, 8), ‹2; 2›, 32, (1, 1, 2, 1), (1, 32, 32, 32), ff, 1, ‹2; 0›, 0, ff), rules broken: 0
 // CERT-DAG: sum the 2 parts of the contraction over (128, 128, 64) in order
@@ -39,14 +38,12 @@
 
 // A gathered input is a PackAsync by 4-byte cp.async (engine 3), 256 or 1024 copies a fill next to the 16-byte chunks of the weights.
 // CONV-COUNT-4: on GPU with gpu.aam_run (BM=
-// CONV-NOT: gpu.tc_tiled_kernel_m16n8k16
 // CCERT-DAG: gpu.aam certificate of the contraction over (2, 48, 90, 32): (12, 64, 2, (2, 48, 90, 32), (1, 32, 32, 8), 3, 8, 4, 4, 3, 0, 4, ‹2; 32›, ‹2; 8›, ‹2; tt›, ‹2; ff›, 320, 0, 8192, ff, (1, 32, 16, 8), (2, 3), 32, (1, 1, 2, 1), (1, 32, 32, 32), ff, 1, ‹2; 0›, 0, ff), rules broken: 0
 // CCERT-DAG: gathering B, split=2
 // DEV2-DAG: @llvm.nvvm.cp.async.ca.shared.global.4
 // DEV2-DAG: @llvm.nvvm.mma.m16n8k8.row.col.tf32
 
 // F16-COUNT-6: on GPU with gpu.aam_run (BM=
-// F16-NOT: gpu.tc_tiled_kernel_m16n8k16
 // FCERT-DAG: gpu.aam certificate of the contraction over (1, 128, 128, 96): (2, i8, 8, (1, 128, 128, 96), (1, 64, 128, 32), 3, 32, 3, 3, 2, 0, 2
 // DEV3-DAG: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
 // DEV3-DAG: @llvm.nvvm.mma.m16n8k16.row.col.bf16

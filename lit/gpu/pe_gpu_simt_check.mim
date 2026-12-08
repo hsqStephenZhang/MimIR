@@ -18,12 +18,3 @@ lam probe_pipe0 (m1: gpu.GlobalM, m3: gpu.SharedM): [gpu.GlobalM, gpu.SharedM, F
         (λ (_: Nat, m1: gpu.GlobalM, m3: gpu.SharedM, _: []): [gpu.GlobalM, gpu.SharedM, []] = (m1, m3, ()),
          λ (_ _: Nat, m1: gpu.GlobalM, m3: gpu.SharedM, _: [], _: []): [gpu.GlobalM, gpu.SharedM] = (m1, m3),
          λ (m1: gpu.GlobalM, m3: gpu.SharedM, _: [], a: F32): [gpu.GlobalM, gpu.SharedM, F32] = (m1, m3, a));
-
-let F16 = math.F16;
-lam ptr16 (m: gpu.GlobalM, _ _ _: Nat): [gpu.GlobalM, gpu.GlobalPtr F16] = (m, ⊥:(gpu.GlobalPtr F16));
-lam wr2 (m: gpu.GlobalM, _ _ _: Nat, _: «2; F32»): gpu.GlobalM = m;
-lam off_bn (m: gpu.GlobalM, _ _: Nat): [gpu.GlobalM, Nat] = (m, 0);
-
-// CHECK: gpu.tc_tiled_kernel_m16n8k16: BK must be a positive multiple of 32 bytes
-lam probe_tc_bk (m1: gpu.GlobalM, m3: gpu.SharedM, g t: Nat): [gpu.GlobalM, gpu.SharedM] =
-    gpu.tc_tiled_kernel_m16n8k16 @F16 (1, 32, 32, 32, 32, 32, 12, 1, 2, 2, 1) (ff, ff) gpu.mma_m16n8k16_f16 (ptr16, ptr16, wr2) (off_bn, ptr16) (m1, m3, g, t);
