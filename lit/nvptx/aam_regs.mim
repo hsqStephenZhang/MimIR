@@ -1,15 +1,11 @@
-// RUN: rm -rf %t.d && mkdir -p %t.d/c64 %t.d/c128 %t.d/c256 %t.d/p64 %t.d/p128 %t.d/p256
-// RUN: cd %t.d/c64 && %mim -p opt -p gpu -X gpu:bm=64 -X gpu:bn=128 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: cd %t.d/c128 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=128 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: cd %t.d/c256 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=256 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: cd %t.d/p64 && %mim -p opt -p gpu -X gpu:bm=64 -X gpu:bn=128 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: cd %t.d/p128 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=128 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: cd %t.d/p256 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=256 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
-// RUN: for d in c64:128:3 c128:256:1 c256:256:1 p64:128:3 p128:256:1 p256:256:1; do set -- $(echo $d | tr : ' '); cuobjdump -res-usage %t.d/$1/*.cubin | grep -o 'REG:[0-9]*' | awk -F: -v d=$1 -v t=$2 -v f=$3 '{ if (int(65536 / (t * 8 * int(($2 + 7) / 8))) < f) { print d, $0, "leaves fewer than", f, "work-groups"; bad = 1 } } END { exit bad }' || exit 1; done
+// RUN: rm -rf %t.d && mkdir -p %t.d
+// RUN: for f in regs_f16 regs_f32 regs_edge; do awk -v f=$f 'BEGIN { p = 1 } /^extern fun/ { p = 0; on = $3 == f } p || on' %s > %t.d/$f.mim; done
+// RUN: cd %t.d && for t in c64:64:128:0 c128:128:128:0 c256:128:256:0 p64:64:128:1 p128:128:128:1 p256:128:256:1; do set -- $(echo $t | tr : ' '); x=""; [ $4 = 1 ] && x="-X gpu:sms=1 -X gpu:wgmma-stages=4"; for f in regs_f16 regs_f32 regs_edge; do mkdir -p $1/$f && (cd $1/$f && %mim -p opt -p gpu -X gpu:bm=$2 -X gpu:bn=$3 -X gpu:persistent=$4 $x ../../$f.mim -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll) || exit 1; done; done
+// RUN: for d in c64:128:4:3:2 c128:256:2:1:1 c256:256:1:1:1 p64:128:4:3:2 p128:256:2:1:1 p256:256:1:1:1; do set -- $(echo $d | tr : ' '); for g in regs_f16:$3 regs_f32:$4 regs_edge:$5; do f=${g%%:*}; n=${g#*:}; cuobjdump -res-usage %t.d/$1/$f/*.cubin | grep -o 'REG:[0-9]*' | awk -F: -v d=$1/$f -v t=$2 -v f=$n '{ if (int(65536 / (t * 8 * int(($2 + 7) / 8))) < f) { print d, $0, "leaves fewer than", f, "work-groups"; bad = 1 } } END { exit bad }' || exit 1; done; done
 // REQUIRES: cuda
 // UNSUPPORTED: roundtrip
 
-// The planner places a wgmma kernel by a register model, `bn / 2` accumulators and 64 registers more per work-item, 88 with partial tiles at the edge, and must not hold more work-groups on an SM than the compiled kernel leaves room for.
+// The planner places a wgmma kernel by a register model, `bn / 2` accumulators and 64 registers more per work-item, 88 with partial tiles at the edge, 40 more per 128 columns stored as pairs of 4-byte cells, at most 255, and must not hold more work-groups on an SM than the compiled kernel leaves room for.
 plugin tensor;
 plugin core;
 plugin math;
@@ -31,8 +27,8 @@ extern fun regs_f16 (a: tensor.Tensor 2 (2048, 1024) F16, b: tensor.Tensor 2 (10
     let c = tensor.map_reduce ((2048, 2048), (2048, 2048, 1024)) @((F16, F16), (2, 2), ((2048, 1024), (1024, 2048))) (mac, 0:F32) map_o (map_a, map_b) (a, b);
     return (tensor.map_reduce ((2048, 2048), (2048, 2048)) @(F32, 2, (2048, 2048)) (narrow, 0:F16) id_2d (id_2d,) c);
 
-extern fun regs_f32 (a: tensor.Tensor 2 (2048, 1024) F16, b: tensor.Tensor 2 (1024, 2048) F16): tensor.Tensor 2 (2048, 2048) F32 =
-    return (tensor.map_reduce ((2048, 2048), (2048, 2048, 1024)) @((F16, F16), (2, 2), ((2048, 1024), (1024, 2048))) (mac, 0:F32) map_o (map_a, map_b) (a, b));
+extern fun regs_f32 (a: tensor.Tensor 2 (2048, 4096) F16, b: tensor.Tensor 2 (4096, 2048) F16): tensor.Tensor 2 (2048, 2048) F32 =
+    return (tensor.map_reduce ((2048, 2048), (2048, 2048, 4096)) @((F16, F16), (2, 2), ((2048, 4096), (4096, 2048))) (mac, 0:F32) map_o (map_a, map_b) (a, b));
 
 extern fun regs_edge (a: tensor.Tensor 2 (4000, 1024) F16, b: tensor.Tensor 2 (1024, 4056) F16): tensor.Tensor 2 (4000, 4056) F32 =
     return (tensor.map_reduce ((4000, 4056), (4000, 4056, 1024)) @((F16, F16), (2, 2), ((4000, 1024), (1024, 4056))) (mac, 0:F32) map_o (map_a, map_b) (a, b));

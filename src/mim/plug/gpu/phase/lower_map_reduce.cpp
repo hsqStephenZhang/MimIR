@@ -1345,9 +1345,11 @@ struct WgmmaDevice {
 /// The data the default wgmma policy measured on an H200.
 struct WgmmaData {
     /// A work-item holds `bn / 2` accumulators and at most `regs_extra` registers more, in rounds or not,
-    /// `regs_edge` if tiles at the edge store partly; lit/nvptx/aam_regs.mim checks this register model.
+    /// `regs_edge` if tiles at the edge store partly, and `regs_pairs` per 128 columns if it stores pairs of cells;
+    /// lit/nvptx/aam_regs.mim checks this register model.
     nat_t regs_extra = 64;
     nat_t regs_edge  = 88;
+    nat_t regs_pairs = 40;
     /// A k-block's copy costs about the MMAs on `copy_cost` elements of the tile's rows and columns.
     nat_t copy_cost = 32;
     /// An SM gets as many work-groups as fit at `share_stages` stages each and gives each at most `best_stages`,
@@ -1379,8 +1381,10 @@ struct WgmmaTile {
     nat_t bm, bn, st, fit, tiles, k_tiles, cost;
 };
 
-nat_t wgmma_regs(const WgmmaDevice& dev, const WgmmaData& data, nat_t bn, bool edge) {
-    return std::has_single_bit(bn) ? bn / 2 + (edge ? data.regs_edge : data.regs_extra) : dev.regs_item;
+nat_t wgmma_regs(const WgmmaDevice& dev, const WgmmaData& data, nat_t bn, bool edge, bool pairs) {
+    if (!std::has_single_bit(bn)) return dev.regs_item;
+    return std::min(dev.regs_item,
+                    bn / 2 + (edge ? data.regs_edge : data.regs_extra) + (pairs ? data.regs_pairs * bn / 128 : 0));
 }
 
 /// The tiles of an `M×N×K` contraction that `wgmma` can take (legal) and the SM can run (feasible), narrowed to `bm`,
@@ -1393,6 +1397,7 @@ Vector<WgmmaTile> wgmma_tiles(const WgmmaDevice& dev,
                               nat_t bk,
                               bool ws,
                               bool tf32,
+                              bool pairs,
                               nat_t bm,
                               nat_t bn,
                               nat_t st,
@@ -1416,7 +1421,7 @@ Vector<WgmmaTile> wgmma_tiles(const WgmmaDevice& dev,
             if (!bm && (m > 128 || m > M)) continue;
             if (!bn && (n < data.min_bn || n > N || (tf32 && !std::has_single_bit(n)))) continue;
             nat_t threads = (m / 64 + (ws ? 1 : 0)) * 128;
-            nat_t regs    = wgmma_regs(dev, data, n, M % m != 0 || N % n != 0);
+            nat_t regs    = wgmma_regs(dev, data, n, M % m != 0 || N % n != 0, pairs);
             if (threads > dev.items) {
                 drop(std::format("infeasible: more than {} work-items", dev.items));
                 continue;
@@ -1583,7 +1588,8 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     auto data = WgmmaData{};
     Vector<std::string> dropped;
     auto cands
-        = wgmma_tiles(dev, data, M, N, K, bk, ws, is_tf32, knob("bm"), knob("bn"), knob("wgmma-stages"), dropped);
+        = wgmma_tiles(dev, data, M, N, K, bk, ws, is_tf32, sector_cells(post_out_type(mr.post->as_mut<Lam>()), N) == 0, knob("bm"), knob("bn"),
+                      knob("wgmma-stages"), dropped);
     auto tile  = choose_wgmma_tile(data, cands);
     auto place = tile ? wgmma_placement(dev, data, *tile, N, ws, w.driver().arg_nat("gpu", "persistent"),
                                         w.driver().arg_nat("gpu", "swizzle"), dropped)

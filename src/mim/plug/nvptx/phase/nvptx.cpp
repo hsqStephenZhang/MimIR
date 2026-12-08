@@ -540,7 +540,6 @@ std::optional<std::string> HostEmitter::isa_targetspecific_intrinsic(ll::BB& bb,
         auto elem  = dmap->decurry()->decurry()->arg();
         auto dtype = math::isa_bf16(elem) ? 9 : math::isa_f(elem) == 16 ? 6 : math::isa_f(elem) == 32 ? 7 : -1;
         if (dtype < 0) def->blame(MIM_NVPTX_BE "a tensor map of `{}` elements is not supported", elem).bail();
-        auto size    = Lit::as(core::op(core::trait::size, elem));
         auto v_map   = bb.assign(name + ".host", "alloca [16 x i64], align 64");
         auto dims    = bb.assign(name + ".dims", "alloca [2 x i64]");
         auto strides = bb.assign(name + ".strides", "alloca i64");
