@@ -849,7 +849,7 @@ anx lam ring_fold {A P: *, depth: Nat} (sync: RingSync depth, count: I64, refill
 /// Each side runs loops of its own, so no branch on the side lies on the consumers' path between their MMAs, which
 /// would make ptxas serialize them, and the sides never join again: each starts with its `enter`, so code after a
 /// consumer's `setmaxnreg` may use the registers it raised.
-/// With `count` a multiple of `depth` every slot is a literal one.
+/// Every slot is a literal one: a round whose first slot depends on `r` runs one of `depth` copies of its loops, one for each first slot.
 anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, producer: Bool, lag: Nat)
     (start: KMem, acc: A, ring: «depth; P»)
     (fill: Fn [KMem, Nat, Nat, P] → KMem, step: Fn [KMem, A, Nat, Nat, P] → [KMem, A])
@@ -861,16 +861,16 @@ anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, p
     let whole   = core.nat.div (blocks, depth);
     let aligned = core.nat.rem (blocks, depth) == 0;
     let nth     = λ (r block: Nat): Nat = r * blocks + block;
-    let slot    = λ (r block: Nat, j: Idx depth): Idx depth = core.select (aligned, j, core.idx 0 depth (nth (r, block) % depth));
-    let produce = λ (r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
-        let here     = slot (r, block, j);
+    let slot    = λ (off: Nat, j: Idx depth): Idx depth = core.idx 0 depth ((off + core.idx2nat j) % depth);
+    let produce = λ (off r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let here     = slot (off, j);
         let (m, v)   = acquire ((m1, m3), nth (r, block), here);
         let (m1, m3) = commit (cps.cps2ds fill (m, r, block, ring#here), here, v);
         (m1, m3, a);
     // The slot a consumer gives up with `lag` 1 is the one before its block's; the round's first block has none, since
     // the last block of the round before was given up when that round ended.
-    let consume = λ (r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
-        let here      = slot (r, block, j);
+    let consume = λ (off r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let here      = slot (off, j);
         let (m, _, _) = await ((m1, m3), nth (r, block), here, ());
         let (m, a)    = cps.cps2ds step (m, a, r, block, ring#here);
         let prev      = core.idx 0 depth ((core.idx2nat here + depth - 1) % depth);
@@ -878,47 +878,130 @@ anx lam ws_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, p
                               λ (): [KMem, []] = release (m, prev, block != 0, (), tt, ()))#(lag != 0)) ();
         (m1, m3, a);
     // A round's `count` blocks in turns of `depth`, the last partial turn guarded.
-    let blocks_of = λ (one: [Nat, Nat, Idx depth] → C → C, r: Nat) (init: C): C =
+    let blocks_of = λ (one: [Nat, Nat, Nat, Idx depth] → C → C, off r: Nat) (init: C): C =
         fun turns (init: C)@tt: C =
             affine.For @(0, 3, (GlobalM, SharedM, A)) turn done (0I64, core.bitcast I64 whole, 1I64, init)
             where
                 con turn (i: I64, st: C, yield: Cn C) =
-                    yield (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = one (r, core.bitcast Nat i * depth + core.idx2nat j, j) st));
+                    yield (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = one (off, r, core.bitcast Nat i * depth + core.idx2nat j, j) st));
                 con done (st: C) =
                     fun guard (st: C, j: Idx depth)@tt: C =
                         let block = whole * depth + core.idx2nat j;
                         con skip (st: C) = return st;
-                        con go (st: C)   = return (one (r, block, j) st);
+                        con go (st: C)   = return (one (off, r, block, j) st);
                         (skip, go)#(block < blocks) st;
                     return (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = cps.cps2ds guard (st, j)));
             end;
         cps.cps2ds turns init;
-    let finish = λ (r: Nat) ((m1: GlobalM, m3: SharedM, a: A)): C =
+    let finish = λ (off r: Nat) ((m1: GlobalM, m3: SharedM, a: A)): C =
         let (m1, m3, a) = wgmma_wait @A (m1, m3, 0, a);
-        let last        = core.select (aligned, core.idx 0 depth ((blocks + depth - 1) % depth),
-                                       core.idx 0 depth ((nth (r, blocks) + depth - 1) % depth));
+        let last        = core.idx 0 depth ((off + blocks + depth - 1) % depth);
         let ((m1, m3), _) = release ((m1, m3), last, core.bit2.and 0 (blocks != 0, lag != 0), (), tt, ());
         let (m1, m3) = leave ((m1, m3), r, a);
         (m1, m3, acc);
-    let round_of = λ (body: Nat → C → C) (init: C): C =
+    // Runs `body (off, r)` for each round `r` whose first slot is `off`.
+    let round_of = λ (body: [Nat, Nat] → C → C) (init: C): C =
+        let at = λ (r: Nat) (init: C): C =
+            let first = core.nat.rem (nth (r, 0), depth);
+            let pick  = vec.fold.r @(C → C, Idx depth) @depth (λ (k: Idx depth, rest: C → C): C → C =
+                λ (init: C): C =
+                    fun choose (init: C)@tt: C =
+                        con this (st: C)  = return (body (core.idx2nat k, r) st);
+                        con other (st: C) = return (rest st);
+                        (other, this)#(first == core.idx2nat k) init;
+                    cps.cps2ds choose init) (‹k: depth; k›, λ (init: C): C = init);
+            ((λ (): C = pick init, λ (): C = body (0, r) init)#(aligned)) ();
         fun all (init: C)@tt: C =
             affine.For @(0, 3, (GlobalM, SharedM, A)) round done (0I64, rounds, 1I64, init)
             where
-                con round (i: I64, st: C, yield: Cn C) = yield (body (core.bitcast Nat i) st);
+                con round (i: I64, st: C, yield: Cn C) = yield (at (core.bitcast Nat i) st);
                 con done (st: C) = return st;
             end;
         cps.cps2ds all init;
     fun run ((m1: GlobalM, m3: SharedM))@tt: KMem =
         con as_producer ((m1: GlobalM, m3: SharedM)) =
             let (m1, m3)    = enter_producer (m1, m3);
-            let (m1, m3, _) = round_of (λ (r: Nat) (st: C): C = blocks_of (produce, r) st) (m1, m3, acc);
+            let (m1, m3, _) = round_of (λ (off r: Nat) (st: C): C = blocks_of (produce, off, r) st) (m1, m3, acc);
             return (settle (m1, m3));
         con as_consumer ((m1: GlobalM, m3: SharedM)) =
             let (m1, m3)    = enter_consumer (m1, m3);
-            let (m1, m3, _) = round_of (λ (r: Nat) (st: C): C = finish r (blocks_of (consume, r) st)) (m1, m3, acc);
+            let (m1, m3, _) = round_of (λ (off r: Nat) (st: C): C = finish (off, r) (blocks_of (consume, off, r) st)) (m1, m3, acc);
             return (settle (m1, m3));
         (as_consumer, as_producer)#(producer) (m1, m3);
     cps.cps2ds run opened;
+
+/// A work-group folds `count` blocks into a fresh `acc` in each of `rounds` rounds through one ring of `depth` slots whose fills it starts itself, `depth - 1` ahead.
+/// The ring runs on across rounds: block `i` of round `r` is the ring's fill `n = r · count + i`, in slot `n % depth`, so a round's first fills start while the round before computes.
+/// A step waits for its block, computes it with `step (mem, acc, r, i, slot)`, which leaves `lag` groups of MMAs in flight, and behind the work-group's barrier
+/// starts fill `n + depth - 1`, if there is one, by `fill (mem, n + depth - 1, slot)` into the slot of the block before, whose MMAs have retired by then.
+/// A round ends by waiting for all of its MMAs and hands what it folded to `leave (mem, r, acc)`.
+/// It needs `depth - 1 <= count`.
+/// Every slot is a literal one: a round whose first slot depends on `r` runs one of `depth` copies of its loop, one for each first slot.
+lam coop_fold {A P: *, depth: Nat} (sync: RingSync depth, count rounds: I64, lag: Nat)
+    (start: KMem, acc: A, ring: «depth; P»)
+    (fill: Fn [KMem, Nat, P] → KMem, step: Fn [KMem, A, Nat, Nat, P] → [KMem, A], leave: [KMem, Nat, A] → KMem): KMem =
+    let C = [GlobalM, SharedM, A];
+    let (open, acquire, commit, await, _, _, settle) = sync;
+    let ahead   = refly.check (1 < depth, depth - 1, "gpu.coop_fold: a ring needs at least two slots");
+    let blocks  = core.bitcast Nat count;
+    let total   = core.nat.mul (core.bitcast Nat rounds, blocks);
+    let whole   = core.nat.div (blocks, depth);
+    let aligned = core.nat.rem (blocks, depth) == 0;
+    let at      = λ (off j: Nat): Idx depth = core.idx 0 depth ((off + j) % depth);
+    let issue   = λ (n: Nat, s: Idx depth) (m: KMem): KMem =
+        let (m, v) = acquire (m, n, s);
+        commit (cps.cps2ds fill (m, n, ring#s), s, v);
+    let (opened, _) = open start;
+    let primed = simt_unroll @KMem ahead opened (λ (t: Idx ahead, m: KMem): KMem = issue (core.idx2nat t, core.idx 0 depth (core.idx2nat t)) m);
+    let refill = λ (n: Nat, later: Idx depth) (m: KMem): KMem =
+        fun go ((m1: GlobalM, m3: SharedM))@tt: KMem =
+            con more ((m1: GlobalM, m3: SharedM)) = return (issue (n + ahead, later) (m1, m3));
+            con done ((m1: GlobalM, m3: SharedM)) = return (m1, m3);
+            (done, more)#(n + ahead < total) (m1, m3);
+        cps.cps2ds go (sync_work_items m);
+    let one = λ (off r block: Nat, j: Idx depth) ((m1: GlobalM, m3: SharedM, a: A)): C =
+        let n         = r * blocks + block;
+        let here      = at (off, core.idx2nat j);
+        let (m, _, _) = await ((m1, m3), n, here, ());
+        let (m, a)    = cps.cps2ds step (m, a, r, block, ring#here);
+        let (m1, m3)  = refill (n, at (off, core.idx2nat j + ahead)) m;
+        (m1, m3, a);
+    let round_at = λ (off r: Nat) (init: C): C =
+        fun turns (init: C)@tt: C =
+            affine.For @(0, 3, (GlobalM, SharedM, A)) turn done (0I64, core.bitcast I64 whole, 1I64, init)
+            where
+                con turn (i: I64, st: C, yield: Cn C) =
+                    yield (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = one (off, r, core.bitcast Nat i * depth + core.idx2nat j, j) st));
+                con done (st: C) =
+                    fun guard (st: C, j: Idx depth)@tt: C =
+                        let block = whole * depth + core.idx2nat j;
+                        con skip (st: C) = return st;
+                        con go (st: C)   = return (one (off, r, block, j) st);
+                        (skip, go)#(block < blocks) st;
+                    return (simt_unroll @C depth st (λ (j: Idx depth, st: C): C = cps.cps2ds guard (st, j)));
+            end;
+        let (m1, m3, a) = cps.cps2ds turns init;
+        let (m1, m3, a) = ((λ (): C = (m1, m3, a), λ (): C = wgmma_wait @A (m1, m3, 0, a))#(lag != 0)) ();
+        let (m1, m3)    = leave ((m1, m3), r, a);
+        (m1, m3, acc);
+    let round_of = λ (r: Nat) (init: C): C =
+        let first = core.nat.rem (r * blocks, depth);
+        let pick  = vec.fold.r @(C → C, Idx depth) @depth (λ (k: Idx depth, rest: C → C): C → C =
+            λ (init: C): C =
+                fun choose (init: C)@tt: C =
+                    con this (st: C)  = return (round_at (core.idx2nat k, r) st);
+                    con other (st: C) = return (rest st);
+                    (other, this)#(first == core.idx2nat k) init;
+                cps.cps2ds choose init) (‹k: depth; k›, λ (init: C): C = init);
+        ((λ (): C = pick init, λ (): C = round_at (0, r) init)#(aligned)) ();
+    fun all (init: C)@tt: KMem =
+        affine.For @(0, 3, (GlobalM, SharedM, A)) round done (0I64, rounds, 1I64, init)
+        where
+            con round (i: I64, st: C, yield: Cn C) = yield (round_of (core.bitcast Nat i) st);
+            con done ((m1: GlobalM, m3: SharedM, _: A)) = return (settle (m1, m3));
+        end;
+    let (m1, m3) = primed;
+    cps.cps2ds all (m1, m3, acc);
 
 /// Generic `Stages`-stage static-ring software pipeline (`Stages >= 1`) over `n_steps` iterations.
 /// Polymorphic in:
@@ -2400,7 +2483,7 @@ lam cu_frag_store (NV4: Nat) (fin: [math.F32, math.F32] → math.F32)
 ///
 /// `aam_run` runs a `Tree` of `Mma` or `Wgmma` leaves as the body of a kernel; its nodes add the abstract machine's asynchronous instructions.
 /// - A `Grid` `Split` picks the work-group's tile; over the reduction it gives each work-group a run of it, whose partial results the kernel's write merges.
-///   With fewer work-groups than tiles, which needs a `Ws` Pipeline, a work-group takes its tiles in rounds and the ring runs on across them.
+///   With fewer work-groups than tiles, a work-group takes its tiles in rounds and the ring runs on across them; a `Coop` one then runs the tree from its root once per step, as a `Ws` one always does.
 /// - A `Threads` `Split` picks the unit's tile: a warpgroup above a `Wgmma` `Leaf`, a warp above an `Mma` one. The outermost one holds the accumulators and writes them out at its end.
 /// - `Alloc` gives a slot its storage in a space: shared tiles, one per stage of the `Pipeline` below, or a unit's registers.
 /// - `Pipeline` runs the tiles of its loop through a ring of `depth` stages: the asynchronous nodes of its body start a tile's copies `depth - 1` tiles ahead, and the rest of the body runs once they have landed.
@@ -2530,7 +2613,7 @@ anx lam aam_cert {N Rn: Nat} (Sr: «Rn; Nat», outer inner: «N; Nat», esz: Nat
 /// - 8: a stage is filled again after the leaf that read it has retired: a `wgmma` group may stay in flight, an `mma.sync` has none.
 /// - 16: a mapped tile is a TMA-staged one that is published before it is read, a tile of padded rows whose chunks the work-items that copied them map before the work-group's barrier, or held rows.
 /// - 32: the work-items are whole units, warpgroups of 64 rows each or warps of 16 × 16 tiles that tile the work-group's, and with `ws` one more warpgroup that copies.
-/// - 64: the work-groups are the tiles of the loops, or with `ws` fewer that take the tiles in turn.
+/// - 64: the work-groups are the tiles of the loops, or fewer that take the tiles in turn, which with `ws` off needs warpgroups that run `wgmma` on TMA boxes and no split of the reduction.
 /// - 128: a copy is a TMA box of 128-byte rows for a `wgmma`, or `cp.async` chunks that the work-items share evenly for an `mma.sync`.
 /// - 256: the loops are positive and countable in 32 bits, and the `Pipeline` steps along the reduction by what its leaf multiplies, with a tile for each fill it starts ahead.
 /// - 512: work-groups that split the reduction take whole runs of the `Pipeline`'s steps and merge, a write merges only where the combiner permits arrival order, and the combiner may reassociate, as a Tensor Core step does.
@@ -2563,7 +2646,8 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
     let r6    = aam_all @5 (block_x == core.nat.add (core.nat.mul (consumers, unit), core.select (ws, 128, 0)), 0 < consumers, block_x <= 1024, consumers == core.nat.mul (along#mi, along#ni),
                             core.select (wg, r6wg, core.select (unit == 32, r6w, ff)));
     let tiles = vec.fold.r @(Nat, Idx Rn) @Rn (λ (e: Idx Rn, n: Nat): Nat = core.nat.mul (n, simt_up (extent#e, grid#e))) (‹e: Rn; e›, 1);
-    let r7    = core.select (grid_x == tiles, tt, aam_all @3 (ws, 0 < grid_x, grid_x < tiles));
+    let turns = aam_all @4 (wg, tma, aam_all @N ‹i: N; engine#i <= 1›, grid#ki == extent#ki);
+    let r7    = core.select (grid_x == tiles, tt, aam_all @3 (core.select (ws, tt, turns), 0 < grid_x, grid_x < tiles));
     let r8    = aam_all @3 (core.nat.mul (E, esz) == 16, core.nat.mul (C, esz) == 128,
                             aam_all @N ‹i: N;
                                 let tm = aam_all @4 (wg, 0 < nr#i, nr#i <= 256, core.select (0 < nc#i, core.nat.rem (nc#i, C) == 0, ff));
@@ -2701,6 +2785,8 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     // The tile a work-group runs in round `r`: its own, or with fewer work-groups than tiles every `G`-th from its own on.
     let persists = G < simt_prod @Rn (tiles, ‹Rn; tt›);
     let tile_of = λ (r: Nat): Nat = core.select (persists, core.nat.add (group, core.nat.mul (r, G)), group);
+    // A persistent Coop tree runs from its root once per step, as a Ws one does.
+    let rooted  = core.select (ws, tt, persists);
     let rounds  = core.select (persists, core.nat.div (core.nat.sub (core.nat.add (simt_prod @Rn (tiles, ‹Rn; tt›), G), core.nat.add (group, 1)), G), 1);
     // Every tile index is taken modulo its loop's tiles, which keeps it in range for the backend; a valid tile's indices already are.
     let corner_of = λ (t: Nat): «Rn; Nat» =
@@ -2830,16 +2916,16 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                 let bind  = λ (_: []): Out =
                     let (m1, m3, (acc, stat, sums)) = k ((((st#acc ← acc0)#bound ← tt)#stat ← ‹2; stat0›)#sums ← ‹2; 0:math.F32›);
                     (store (m1, acc, sums), m3, (acc, stat, sums));
-                // Under Ws the copying role has no unit, and phase 4 is the unit's exit.
+                // Run from the root, a fill binds no unit, and phase 4 is the unit's exit.
                 let leave = λ (_: []): Out = (store (st#gm, st#acc, st#sums), st#sm, regs st);
                 let roled = λ (_: []): Out = ((λ (_: []): Out = k unbound, (inner, leave)#(st#phase == 4))#(st#phase != 1)) ();
-                ((λ (_: []): Out = ((bind, inner)#(st#bound)) (), roled)#(ws)) ();
+                ((λ (_: []): Out = ((bind, inner)#(st#bound)) (), roled)#(rooted)) ();
             let run = match mode with
                 | Grid _ => tile | Threads _ => threads | Fixed _ => tile | Loop _ => tile | Peel _ => tile | Strided _ => tile | Chunked _ => tile | Piped _ => tile | Warps _ => tile;
             run ();
 
     let exec_alloc = λ (slot: Idx N, k: Body): Body =
-        let entry = λ (st: State): Out = k (refly.check (0 < ((st#views)#slot)#depth, st, "Aam: under a Ws Pipeline a shared slot is a TMA-staged one, allocated at the kernel's entry"));
+        let entry = λ (st: State): Out = k (refly.check (0 < ((st#views)#slot)#depth, st, "Aam: a tree run from its root stages its shared slots by TMA, allocated at the kernel's entry"));
         let here = λ (st: State): Out =
             let nr   = nrs#slot;
             let nc   = ncs#slot;
@@ -2869,7 +2955,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     let vs = st#views;
                     k ((st#views ← (vs#slot ← v))#sm ← m3));
             ((chunked, boxes, chunked, chunked, padded)#(core.idx 0 5 code)) ();
-        (here, entry)#(ws);
+        (here, entry)#(rooted);
 
     let exec_copy = λ (slot: Idx N, engine: Copy, pack: Bool, k: Body): Body =
         let code = aam_engine engine;
@@ -2990,7 +3076,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
                     ((st#gm, st#sm), regs st, ‹s: S; core.idx2nat s›) (fill, step);
                 (m1, m3, acc);
             ((by_group, by_mbar)#(tma)) ();
-        (here, roled)#(ws);
+        (here, roled)#(rooted);
 
     let mapk       = λ (slot: Idx N, k: Body): Body = ((λ (): Body = k, λ (): Body = exec_map (slot, k))#(mapped#slot)) ();
     let exec_space = λ (slot: Idx N, space: Space, k: Body): Body = match space with | Shared _ => exec_alloc (slot, k) | Regs _ => k;
@@ -3016,6 +3102,37 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
         (whole, whole, none, m1, m3, acc0, 0, 0, 0, 0, ‹S; 0I32›, ff, ff, ‹KD2; ‹2; ‹4; 0:math.F32›››, ‹NS; ‹4; 0:math.F32››, ‹2; 0:math.F32›, ‹2; 0:math.F32›, 0, 0),
         "gpu.aam_run: a tree contracts slots over loops that end in (m, n | k), or (m, n | k, d) with a producer over d");
     let coop = λ (): KMem = let (m1, m3, _) = (eval sched) st0; (m1, m3);
+    // The TMA-staged slots of a tree run from its root, allocated at the kernel's entry.
+    let entered = λ (m3: SharedM, body: [SharedM, Views] → KMem): KMem =
+        let Res    = [SharedM, Views] → KMem;
+        let staged = vec.fold.r @(Res, Idx N) @N (λ (i: Idx N, inner: Res): Res =
+            λ (m3: SharedM, vs: Views): KMem =
+                let nr = nrs#i;
+                let nc = ncs#i;
+                let alloc = λ (): KMem = simt_with_shared_ring @(«nr; «nc; T»», KMem) S m3 (λ (m3: SharedM, ring: «S; SharedPtr «nr; «nc; T»»»): KMem =
+                    inner (m3, vs#i ← (nr, nc, S, ring, 0, 0, ff) inj AamView T));
+                ((λ (): KMem = inner (m3, vs), alloc)#(engines#i == 1)) ()) (‹i: N; i›, body);
+        staged (m3, none);
+    let state = λ (vs: Views, brs: Bars, st: State) (ph: Nat, (m1: GlobalM, m3: SharedM), j i s: Nat, r: Regs): State =
+        ((((((mems (st, m1, m3, r))#views ← vs)#phase ← ph)#round ← j)#nth ← i)#turn ← s)#bars ← brs;
+    // Only the accumulators cross a step: a tree run from its root has no statistics.
+    let held = λ (acc: Acc): Regs = (acc, ‹2; stat0›, ‹2; 0:math.F32›);
+    let parity = λ (n: Nat): Nat = core.nat.rem (core.nat.div (n, S), 2);
+    // A persistent Coop tree: every work-item computes, and the first one starts the copies of the fills `S - 1` ahead.
+    let rounds_coop = λ (): KMem =
+        entered (m3, λ (m3: SharedM, vs: Views): KMem =
+            simt_with_shared_ring @(I64, KMem) S m3 (λ (m3: SharedM, fulls: «S; SharedPtr I64»): KMem =
+                let brs  = ‹s: S; shared_addr @I64 (fulls#s)›;
+                let sync = fenced_ring @S (mbar_ring @S (brs, parity, issuer));
+                let at   = state (vs, brs, st0);
+                fun fill (m: KMem, n s: Nat)@tt: KMem =
+                    let (m1, m3, _) = (eval sched) (at (1, m, core.nat.div (n, blocks), core.nat.rem (n, blocks), s, regs st0));
+                    return (m1, m3);
+                fun step (m: KMem, acc: Acc, j i s: Nat)@tt: [KMem, Acc] =
+                    let (m1, m3, (acc, _, _)) = (eval sched) (at (2, m, j, i, s, held acc));
+                    return ((m1, m3), acc);
+                let leave = λ (m: KMem, j: Nat, acc: Acc): KMem = let (m1, m3, _) = (eval sched) (at (4, m, j, 0, 0, held acc)); (m1, m3);
+                coop_fold @(Acc, Nat, S) (sync, core.bitcast I64 blocks, core.bitcast I64 rounds, lag) ((m1, m3), acc0, ‹s: S; core.idx2nat s›) (fill, step, leave)));
     // A Ws Pipeline's roles branch after the shared slots, the rings' mbarriers and one barrier of the work-group; a sub-partition's 16384 registers
     // go to the launch, 40 to the copying warpgroup and the rest to the units.
     let split = λ (): KMem =
@@ -3026,37 +3143,26 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
         let up       = simt_max (launch, simt_min (240, core.nat.mul (core.nat.div (core.nat.div (core.nat.sub (core.nat.mul (launch, groups), down), units), 8), 8)));
         let producer = CT <= item;
         let (m1, m3) = reg_budget launch (m1, m3);
-        let Res      = [SharedM, Views] → KMem;
-        let staged   = vec.fold.r @(Res, Idx N) @N (λ (i: Idx N, inner: Res): Res =
-            λ (m3: SharedM, vs: Views): KMem =
-                let nr = nrs#i;
-                let nc = ncs#i;
-                let alloc = λ (): KMem = simt_with_shared_ring @(«nr; «nc; T»», KMem) S m3 (λ (m3: SharedM, ring: «S; SharedPtr «nr; «nc; T»»»): KMem =
-                    inner (m3, vs#i ← (nr, nc, S, ring, 0, 0, ff) inj AamView T));
-                ((λ (): KMem = inner (m3, vs), alloc)#(engines#i == 1)) ()) (‹i: N; i›, λ (m3: SharedM, vs: Views): KMem =
+        entered (m3, λ (m3: SharedM, vs: Views): KMem =
             simt_with_shared_ring @(I64, KMem) S m3 (λ (m3: SharedM, fulls: «S; SharedPtr I64»): KMem =
                 simt_with_shared_ring @(I64, KMem) S m3 (λ (m3: SharedM, empties: «S; SharedPtr I64»): KMem =
                     let brs    = ‹s: S; shared_addr @I64 (fulls#s)›;
                     let ems    = ‹s: S; shared_addr @I64 (empties#s)›;
-                    let full   = mbar_ring @S (brs, λ (n: Nat): Nat = core.nat.rem (core.nat.div (n, S), 2), issuer);
+                    let full   = mbar_ring @S (brs, parity, issuer);
                     let vacant = λ (n: Nat): Nat = core.nat.rem (core.nat.add (core.nat.div (n, S), 1), 2);
                     let sync   = fenced_ring @S (consumer_ring @S (full, ems, units, producer, item, vacant, issuer));
-                    let state  = λ (st: State) (ph: Nat, (m1: GlobalM, m3: SharedM), j i s: Nat, r: Regs): State =
-                        ((((((mems (st, m1, m3, r))#views ← vs)#phase ← ph)#round ← j)#nth ← i)#turn ← s)#bars ← brs;
-                    // Only the accumulators cross a step: a Ws tree has no statistics.
-                    let held = λ (acc: Acc): Regs = (acc, ‹2; stat0›, ‹2; 0:math.F32›);
+                    let at     = state (vs, brs, st0);
                     fun fill (m: KMem, j i s: Nat)@tt: KMem =
-                        let (m1, m3, _) = (eval sched) (state st0 (1, m, j, i, s, regs st0));
+                        let (m1, m3, _) = (eval sched) (at (1, m, j, i, s, regs st0));
                         return (m1, m3);
                     fun step (m: KMem, acc: Acc, j i s: Nat)@tt: [KMem, Acc] =
-                        let (m1, m3, (acc, _, _)) = (eval sched) (state st0 (2, m, j, i, s, held acc));
+                        let (m1, m3, (acc, _, _)) = (eval sched) (at (2, m, j, i, s, held acc));
                         return ((m1, m3), acc);
-                    let leave = λ (m: KMem, j: Nat, acc: Acc): KMem = let (m1, m3, _) = (eval sched) (state st0 (4, m, j, 0, 0, held acc)); (m1, m3);
+                    let leave = λ (m: KMem, j: Nat, acc: Acc): KMem = let (m1, m3, _) = (eval sched) (at (4, m, j, 0, 0, held acc)); (m1, m3);
                     let regs_to = λ (inc: Bool, n: Nat) ((m1: GlobalM, m3: SharedM)): KMem = setmaxnreg (m1, m3, inc, n);
                     ws_fold @(Acc, Nat, S) (sync, core.bitcast I64 blocks, core.bitcast I64 rounds, producer, lag) ((m1, m3), acc0, ‹s: S; core.idx2nat s›) (fill, step)
                         (regs_to (ff, down), regs_to (tt, up), leave))));
-        staged (m3, none);
-    ((coop, split)#(ws)) ();
+    ((((coop, rounds_coop)#(persists)), split)#(ws)) ();
 
 /// The tree of a `wgmma` contraction over the loops `(m, n | k)`: `BM × BN` work-group tiles, a warpgroup per 64 rows, and a `Pipeline` of `stages`
 /// that copies both slots by TMA in steps of `BK` along `k`.
