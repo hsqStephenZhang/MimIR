@@ -90,15 +90,17 @@ struct MapRedPost {
 };
 
 /// `affine.map @(m, n) @(s_in, s_out) f idxs as mem` with the address space `as` of @p mem ↦ `[mem', coords]`.
+/// With @p inside, `affine.map_in`: the caller guarantees that every coordinate lies inside @p s_out.
 inline const Def* op_affine_map(const Def* f,
                                 const Def* m,
                                 const Def* n,
                                 const Def* s_in,
                                 const Def* s_out,
                                 const Def* idxs,
-                                const Def* mem) {
+                                const Def* mem,
+                                bool inside = false) {
     auto& w = mem->world();
-    auto a  = w.app(w.annex<affine::map>(), Defs{m, n});
+    auto a  = w.app(inside ? w.annex<affine::map_in>() : w.annex<affine::map>(), Defs{m, n});
     a       = w.app(a, Defs{s_in, s_out});
     a       = w.app(a, f);
     a       = w.app(a, idxs);

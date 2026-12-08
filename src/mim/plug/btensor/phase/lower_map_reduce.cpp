@@ -117,8 +117,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         auto [m, pref, done] = callback->vars<3>();
         auto rn              = ranks->nloops();
         DefVec indices(rn, [&](size_t d) { return w.call(core::conv::u, mr.Sr->proj(rn, d), pref->proj(rn, d)); });
-        auto [mapped, coords] = op_affine_map(map_init, mr.Ro, mr.Rn, mr.Sr, bounds, w.tuple(indices), m)->projs<2>();
-        auto [read, value]    = buffer::op_read(mapped, outs, *Shape(coords).fold(bounds))->projs<2>();
+        auto [mapped, coords]
+            = op_affine_map(map_init, mr.Ro, mr.Rn, mr.Sr, bounds, w.tuple(indices), m, true)->projs<2>();
+        auto [read, value] = buffer::op_read(mapped, outs, *Shape(coords).fold(bounds))->projs<2>();
         // A select rather than a branch keeps the seeding straight-line; a fresh cell's read value is discarded.
         if (fresh_lit && *fresh_lit)
             callback->app(true, done, {m, seed});
@@ -140,6 +141,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
     }
 
     // A `buffer.Buf` has its literal size-1 axes folded away, so the indices fold alike.
+    // A map-reduce reads only cells of its inputs.
     auto reader = [&](const Def* type, const char* name, u64 num, const Def* rank, const Def* bounds, const Def* rs,
                       const Def* ss, const Def* maps, const Def* buffers) {
         auto fun          = w.mut_lam(type->as<Pi>())->set(name);
@@ -149,7 +151,7 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         for (u64 i = 0; i != num; ++i) {
             auto si = ss->proj(num, i);
             auto [mapped, coords]
-                = op_affine_map(maps->proj(num, i), rs->proj(num, i), rank, bounds, si, indices, m)->projs<2>();
+                = op_affine_map(maps->proj(num, i), rs->proj(num, i), rank, bounds, si, indices, m, true)->projs<2>();
             auto [read, value] = buffer::op_read(mapped, buffers->proj(num, i), *Shape(coords).fold(si))->projs<2>();
             m                  = read;
             values[i]          = value;

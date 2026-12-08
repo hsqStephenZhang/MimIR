@@ -532,10 +532,13 @@ bool LowerToMem::shares(const Def* input, bool contraction, u64 work, bool linea
     return w.app(w.app(f, w.lit_nat(uses_[input])), w.lit_bool(linear)) == w.lit_tt();
 }
 
-bool LowerToMem::wants(bool into) {
+bool LowerToMem::wants(bool into, u64 work, u64 rows) {
     auto& w = new_world();
     auto pe = w.driver().arg_nat("tensor", "pe-fuse").value_or(1);
-    return pe == 2 || (pe == 1 && w.app(w.annex<tensor::fuse_policy>(), w.lit_bool(into)) == w.lit_tt());
+    return pe == 2
+        || (pe == 1
+            && w.app(w.annex<tensor::fuse_policy>(), {w.lit_bool(into), w.lit_nat(work), w.lit_nat(rows)})
+                   == w.lit_tt());
 }
 
 namespace {
@@ -580,7 +583,7 @@ const Def* LowerToMem::tile_of(const App* input) {
 }
 
 std::optional<LowerToMem::Staged>
-LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into) {
+LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into, u64 rows) {
     auto& w = new_world();
     auto _  = fe::Restore(fuse_depth_, fuse_depth_ + 1);
     if (!Lit::isa(r) || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)) return {};
@@ -590,7 +593,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
         auto [ok, prod, contraction, work] = tile->projs<4>();
         auto c                             = Lit::isa<bool>(contraction);
         auto n                             = Lit::isa(work);
-        if (ok != w.lit_tt() || !c || !n || !shares(input, *c, *n, false) || !wants(into)) return {};
+        if (ok != w.lit_tt() || !c || !n || !shares(input, *c, *n, false) || !wants(into, *n, rows)) return {};
         for (const App* h = app; h; h = h->callee()->isa<App>())
             for (auto x : rewrite(h->arg())->projs())
                 if (Axm::isa<buffer::Buf>(x->type())) anchors_.emplace_back(x);
@@ -635,12 +638,13 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     auto gen         = PeGeneric{};
     auto contraction = pe_cpu_plan(c, &plan, true) == w.lit_tt();
     auto linear      = contraction && w.app(w.app(w.annex<tensor::aff_linear>(), {Rn, r}), map) == w.lit_tt();
-    if (!shares(input, contraction, work, linear) || !wants(into)) return {};
+    if (!shares(input, contraction, work, linear) || !wants(into, work, rows)) return {};
     if (contraction) {
         std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
         maps                                  = plan.maps;
-        tree_of = w.app(w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
-                        {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, fuse, cheap});
+        tree_of                               = w.app(
+            w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
+            {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, fuse, cheap});
     } else if (pe_generic_plan(c, &gen)) {
         std::tie(xs, sis, prods, fuse, cheap) = generic_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, gen.maps);
         maps                                  = gen.maps;
@@ -676,6 +680,15 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
     return Staged{w.app(fill, xs), contraction, work};
+}
+
+const Def* LowerToMem::mem_after(const Def* old_args, const Def* args) {
+    auto _ = fe::Restore(anchors_, {});
+    auto n = old_args->num_projs();
+    for (size_t i = 0; i != n; ++i)
+        if (auto x = args->proj(n, i); floats(old_args->proj(n, i)) && Axm::isa<buffer::Buf>(x->type()))
+            anchors_.emplace_back(x);
+    return anchored_mem();
 }
 
 bool LowerToMem::floats(const Def* old_def) {
@@ -839,10 +852,14 @@ std::array<const Def*, 5> LowerToMem::pe_slots(const App* app,
     auto old_is = app->arg()->proj(2, 0);
     auto ai     = Lit::as(a);
     auto staged = std::array<std::optional<Staged>, 2>{};
+    auto old_mr = map_red(app->callee()->as<App>());
+    auto ranks  = old_mr.ranks();
+    auto rows   = ranks && ranks->ro >= 2 ? Lit::isa(old_mr.Sr->proj(ranks->nloops(), ranks->ro - 2)).value_or(0) : 0;
     // One staged slot per contraction: the policy bands the loop it reads, which the other slot's producer would not
     // read.
     for (auto s : {ai, 1 - ai})
-        if (may_fuse && (staged[s] = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), true)))
+        if (may_fuse
+            && (staged[s] = fuse_producer(old_is->proj(2, s), maps->proj(2, s), Rn, Ris->proj(2, s), true, rows)))
             break;
     return slots(app, 2, Rn, Ris, Sis, Tis, maps, staged);
 }
@@ -891,7 +908,7 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
             prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
         }
     }
-    auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris}), {maps, w.tuple(work)});
+    auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris, Tis}), {maps, w.tuple(work)});
     return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse), cheap};
 }
 
@@ -915,7 +932,8 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto [levels, nlevels]             = cpu_levels(rn);
     auto [xs, sis, prods, fuse, cheap] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
     auto tree = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
-                      {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, sizes, dyn, fuse, cheap});
+                      {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, sizes,
+                       dyn, fuse, cheap});
     if (levels) {
         auto n = w.lit_nat(nlevels);
         tree   = w.app(w.app(w.annex<tensor::sched_levels>(), {w.lit_nat(2), mr.Rn, n}),
@@ -1179,8 +1197,34 @@ void LowerToMem::fill(const fe::Vector<std::pair<const App*, const Def*>>& sunk,
     }
 }
 
+const Def* LowerToMem::lower_view(const App* app) {
+    auto& w = new_world();
+    auto pr = is_pure_read(app);
+    if (!pr || !w.driver().arg_nat("tensor", "pe-view").value_or(1)) return nullptr;
+    // A caller frees what it passes and what it gets back, so a view of a parameter could be freed twice.
+    auto base = pr->src->isa<Extract>() ? pr->src->as<Extract>()->tuple() : pr->src;
+    if (base->isa<Var>()) return nullptr;
+    auto mr = map_red(rewrite(app->callee())->as<App>());
+    auto R = rewrite(pr->R), S = rewrite(pr->S);
+    auto ri = Lit::isa(R), ro = Lit::isa(mr.Ro);
+    auto si = ri ? lit_projs(S, *ri) : std::nullopt;
+    auto so = ro ? lit_projs(mr.So, *ro) : std::nullopt;
+    if (!si || !so
+        || std::ranges::fold_left(*si, u64(1), std::multiplies{})
+               != std::ranges::fold_left(*so, u64(1), std::multiplies{}))
+        return nullptr;
+    auto expected = w.app(w.app(w.annex<tensor::reshape_aff>(), {R, mr.Ro}), {S, mr.So});
+    auto a        = aff_canon(rewrite(pr->aff), mr.Ro, R);
+    if (!a || a != aff_canon(expected, mr.Ro, R)) return nullptr;
+    auto src = rewrite(pr->src);
+    if (!Axm::isa<buffer::Buf>(src->type())) return nullptr;
+    log().i("view the row-major reshape of {} as {}", S, mr.So);
+    return w.app(w.app(w.annex<buffer::alias>(), {mr.Ro, mr.So, mr.To}), {R, S, src});
+}
+
 const Def* LowerToMem::lower_map_reduce(const App* app) {
     if (auto out = drained(app)) return out;
+    if (auto out = lower_view(app)) return out;
     if (auto pe = lower_pe_cpu(app)) return pe;
     if (auto pe = lower_pe_generic(app)) return pe;
     // Thin bufferization: map the SSA `tensor.map_reduce_post` onto the buffer-world `btensor.map_reduce_post`,
@@ -1254,8 +1298,13 @@ const Def* LowerToMem::lower_pad(const App* app) {
     auto s_out = w.tuple(so);
 
     // `{T, r}` is inferred: `s_in` pins `r`, and `input`'s `buffer.Buf (r, s_in, T)` pins `T`.
-    auto [am, dst] = buffer::op_alloc(r, s_out, T, fresh_mem())->projs<2>();
-    auto [m, out]  = w.call<btensor::pad>(s_in, Defs{mode, lo, hi}, s_out, Defs{am, dst, input, value})->projs<2>();
+    auto [am, dst] = buffer::op_alloc(r, s_out, T, mem_after(app->arg(), w.tuple({input, value})))->projs<2>();
+    // A constant pad fills its box like the producer a consumer stages, which writes the interior without a clamp.
+    if (auto tile = tile_of(app); tile && tile->proj(4, 0) == w.lit_tt()) {
+        auto fill = w.app(w.app(w.app(w.annex<tensor::prod_fill>(), {r, T}), s_out), tile->proj(4, 1));
+        return w.app(fill, {am, dst})->proj(2, 1);
+    }
+    auto [m, out] = w.call<btensor::pad>(s_in, Defs{mode, lo, hi}, s_out, Defs{am, dst, input, value})->projs<2>();
     return out;
 }
 
@@ -1294,7 +1343,7 @@ const Def* LowerToMem::lower_concat(const App* app) {
     op             = w.app(op, ax);
     op             = w.app(op, Sis);
     op             = w.app(op, s_out);
-    auto [am, dst] = buffer::op_alloc(r, s_out, T, fresh_mem())->projs<2>();
+    auto [am, dst] = buffer::op_alloc(r, s_out, T, mem_after(app->arg(), arg))->projs<2>();
     auto [m, out]  = w.app(op, w.tuple({am, dst, arg}))->projs<2>();
     return out;
 }
@@ -1410,7 +1459,7 @@ const Def* LowerToMem::lower_gather(const App* app) {
     auto index                  = rewrite(old_index);
 
     auto op                 = w.app(w.annex<btensor::gather>(), {T, r});
-    auto [am, dst]          = buffer::op_alloc(r, s_idx, T, fresh_mem())->projs<2>();
+    auto [am, dst]          = buffer::op_alloc(r, s_idx, T, mem_after(app->arg(), w.tuple({input, index})))->projs<2>();
     auto [out_mem, out_buf] = w.call(op, Defs{s_src, s_idx}, dim, Defs{am, dst, input, index})->projs<2>();
     return out_buf;
 }
@@ -1430,7 +1479,7 @@ const Def* LowerToMem::lower_scatter(const App* app) {
     auto updates                             = rewrite(old_updates);
 
     auto op        = w.app(w.annex<btensor::scatter>(), {T, r});
-    auto [am, dst] = buffer::op_alloc(r, s_src, T, fresh_mem())->projs<2>();
+    auto [am, dst] = buffer::op_alloc(r, s_src, T, mem_after(app->arg(), w.tuple({input, index, updates})))->projs<2>();
     auto [out_mem, out_buf]
         = w.call(op, Defs{s_src, s_idx, s_updates}, dim, Defs{am, dst, input, index, updates})->projs<2>();
     return out_buf;

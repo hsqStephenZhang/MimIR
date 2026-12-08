@@ -404,6 +404,18 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                 init_cell (m, pref, seeded);
             (range_nest (r, Sr) U (affine_for @U, 0, ro) at_cell) (‹r; 0I32›, m, u, done);
 
+        let row_ok = core.bit2.and 2 (vdim + 1 == ro, rr == 0);
+        let rd     = (0, vdim)#row_ok;
+        // ROWWISE: without reduction loops each cell is written once, so the vector dim runs as the innermost loop of the cells themselves.
+        con rowwise (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
+            con at_cell (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+                con folded (m: mem.M 0, v: To) =
+                    wb (m, u, v, pref, k);
+                con seeded (m: mem.M 0, init: To) =
+                    (range_nest (r, Sr) To (affine_for @To, ro, u_lo) win) (pref, m, init, folded);
+                init_cell (m, pref, seeded);
+            (range_nest (r, Sr) U (novec_for @U, 0, rd) (range_nest (r, Sr) U (vec_for @U, rd, rd + 1) at_cell)) (‹r; 0I32›, m, u, done);
+
         // VECTORIZED: the vector dim as the innermost loop over a row of accumulators — refill the
         // row per output row, fold whole rows in lockstep, then write the row back cell by cell.
         con vectorized (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
@@ -574,7 +586,7 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
             (range_nest (r, Sr) U (novec_for @U, 0, rv_bd) at_block) (‹r; 0I32›, m, u, done_panel);
 
         con run (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
-            (((((classic, vectorized)#vec_ok, blocked)#block_ok, registers)#register_ok, redvec)#redvec_ok)
+            ((((((classic, vectorized)#vec_ok, rowwise)#row_ok, blocked)#block_ok, registers)#register_ok, redvec)#redvec_ok)
                 (m, u, done);
         run;
     nest;
@@ -605,7 +617,8 @@ priv anx lam map_reduce_post_impl {nis nps: Nat}
             read_inputs ((m, indices), combine);
         con wb (m: mem.M 0, output: Output, acc: To, ivs: «Rn; I32», k: Cn [mem.M 0, Output])@tt =
             let indices = ‹d: Rn; core.conv.u (Sr#d) (ivs#d, 0I32)#(Ro <= core.bitcast Nat d)›;
-            let (m, coords) = affine.map @(Ro, Rn) @(Sr, So) map_out indices @0 m;
+            // A map-reduce writes only cells of its output.
+            let (m, coords) = affine.map_in @(Ro, Rn) @(Sr, So) map_out indices @0 m;
             con write (m: mem.M 0, value: Tp)@tt =
                 con written (m: mem.M 0)@tt = k (m, output);
                 write_output ((m, output, coords, value), written);

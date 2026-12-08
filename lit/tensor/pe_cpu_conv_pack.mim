@@ -3,6 +3,8 @@
 // RUN: %mim -VVV -p opt -X tensor:cpu-conv=1 %s -o - 2>&1 | %FileCheck %s --check-prefix=DIRECT
 
 // A window sliding by one along a row of at least 32 runs as a direct convolution with an outer-product tile, the strided one as an implicit im2col.
+// Its tile is two vectors wide and eight rows high; a narrower piece of the row takes sixteen rows.
+// CHECK: Split 3, 32, Fixed
 // CHECK-COUNT-2: Split 2, 8, Fixed
 // CHECK-NOT: Split 2, 8, Fixed
 

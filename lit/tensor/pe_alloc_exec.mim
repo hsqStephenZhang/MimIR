@@ -47,3 +47,13 @@ extern fun plain_mm (m: mem.M 0, a: buffer.Buf (2, (19, 29), F32), b: buffer.Buf
     let (m, c) = tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((19, 29), (29, 37)))
         ((19, 37), (19, 37, 29)) (mac, 0.0:F32) ij (ik, kj) (tensor.sched_leaf @(2, 3) 3, (19, 37, 29), (ff, ff, ff)) (m, (a, b));
     return (m, c);
+
+// Packs that fill their panels in another loop order, the lanes outermost, hold the same cells.
+extern fun turned_mm (m: mem.M 0, a: buffer.Buf (2, (19, 29), F32), b: buffer.Buf (2, (29, 37), F32))
+    : [mem.M 0, buffer.Buf (2, (19, 37), F32)] =
+    let tree = tensor.sched_par @(2, 3) ((0, 16, 0), tensor.sched_seq @(2, 3) (2, 8,
+        tensor.sched_pack_ord @(2, 3) (1, 8, 1₂, dep#1₂, (1, (3, 2, 1, 0)), tensor.sched_par @(2, 3) ((8, 0, 0),
+            tensor.sched_pack_ord @(2, 3) (0, 4, 0₂, dep#0₂, (1, (3, 0, 1, 2)), reg)))));
+    let (m, c) = tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((19, 29), (29, 37)))
+        ((19, 37), (19, 37, 29)) (mac, 0.0:F32) ij (ik, kj) (tree, (19, 37, 29), (ff, ff, ff)) (m, (a, b));
+    return (m, c);

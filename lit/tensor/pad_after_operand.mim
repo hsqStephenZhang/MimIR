@@ -1,0 +1,19 @@
+// RUN: %mim -p opt %s -o - | %FileCheck %s
+
+// A pad of a computed tensor allocates its buffer after the operand is computed and frees it after its consumer.
+// CHECK-LABEL: extern con pad_late
+// CHECK-NOT: «40, 24;
+// CHECK: con slot ({{.*}}: core.Ptr («37, 20;
+// CHECK: mem.malloc («40, 24; [[T:.*]]», 0) ({{.*}}, 3840)
+// CHECK: mem.free @ («40, 24; [[T]]», 0)
+plugin tensor;
+plugin core;
+plugin math;
+plugin affine;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun pad_late (a: tensor.Tensor 2 (37, 20) F32, b: tensor.Tensor 2 (20, 20) F32, c: tensor.Tensor 2 (24, 19) F32): tensor.Tensor 2 (40, 19) F32 =
+    let t = tensor.product_2d R (a, b);
+    return (tensor.product_2d R (tensor.pad (37, 20) (0, (2, 1), (1, 3)) (t, 0.5:F32), c));

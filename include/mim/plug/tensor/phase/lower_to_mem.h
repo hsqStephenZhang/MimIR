@@ -47,6 +47,8 @@ private:
     const Def* lower_splat(const App*);
     const Def* lower_generate(const App*);
     const Def* lower_broadcast(const App*);
+    /// A row-major reshape reads a whole buffer in its own order, so it re-views it instead of copying it.
+    const Def* lower_view(const App*);
     const Def* lower_map_reduce(const App*);
     const Def* lower_pe_cpu(const App*);
     const Def* lower_pe_generic(const App*);
@@ -89,15 +91,17 @@ private:
     std::pair<const Def*, u64> cpu_levels(u64 rn);
     /// Whether `tensor.fuse_shared` stages a producer with the given facts, given how many consumers read @p input.
     bool shares(const Def* input, bool contraction, u64 work, bool linear);
-    /// Whether `tensor.fuse_policy` stages a producer in a consumer that is a contraction if @p into.
-    bool wants(bool into);
+    /// Whether `tensor.fuse_policy` stages a producer of @p work in a consumer that is a contraction over @p rows rows
+    /// if @p into.
+    bool wants(bool into, u64 work, u64 rows);
     /// Whether the axiom that the old App @p app applies has an annex `<axiom>_tile`.
     bool tileable(const App* app);
     /// The `tensor.Tile` of the old axiom App @p input by its annex `<axiom>_tile`, if the axiom has one.
     const Def* tile_of(const App* input);
     /// The producer for the old input @p input of a slot read through @p map, if it is staged in a consumer that is a
-    /// contraction if @p into.
-    std::optional<Staged> fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into);
+    /// contraction over @p rows rows if @p into.
+    std::optional<Staged>
+    fuse_producer(const Def* input, const Def* map, const Def* Rn, const Def* r, bool into, u64 rows = 0);
     /// @p old_def lowered on its own, outside the consumer being lowered.
     const Def* whole(const Def* old_def);
     /// Whether the consumers of the map-reduce @p app read it from its tiles rather than have it staged in theirs.
@@ -173,6 +177,9 @@ private:
     size_t fuse_depth_ = 0;
     /// A fresh memory after one read of each of the anchors_, so they are computed where the consumer is.
     const Def* anchored_mem();
+    /// A fresh memory after one read of each computed buffer among the operands @p args (old @p old_args), so that an
+    /// allocation on it is not hoisted above them and lives only while the op runs.
+    const Def* mem_after(const Def* old_args, const Def* args);
     /// Whether the loops that read @p old_def, a tensor operand, could end up computing it.
     bool floats(const Def* old_def);
 };

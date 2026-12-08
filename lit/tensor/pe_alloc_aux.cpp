@@ -7,6 +7,7 @@
 extern "C" {
 float* alloc_mm(float*, float*);
 float* plain_mm(float*, float*);
+float* turned_mm(float*, float*);
 }
 
 int main() {
@@ -21,7 +22,12 @@ int main() {
     int bad     = 0;
     for (int i = 0; i != M * N; ++i)
         if (std::fabs(got[i] - want[i]) > 1e-4f * (1 + std::fabs(want[i]))) ++bad;
-    std::free(got), std::free(want);
     if (bad) std::printf("alloc_mm: %d wrong\n", bad);
-    return bad != 0;
+    float* turned = turned_mm(a.data(), b.data());
+    int off       = 0;
+    for (int i = 0; i != M * N; ++i)
+        if (std::fabs(turned[i] - want[i]) > 1e-4f * (1 + std::fabs(want[i]))) ++off;
+    if (off) std::printf("turned_mm: %d wrong\n", off);
+    std::free(got), std::free(want), std::free(turned);
+    return bad != 0 || off != 0;
 }

@@ -928,7 +928,12 @@ std::optional<std::string> Emitter::emit_mem(BB& bb, const std::string& name, co
         auto ptr_t = convert(Axm::expect<mem::Ptr>(def->proj(2, 1)->type(), "a `mem.Ptr`"));
         auto i8ptr = std::string();
         // A buffer of a page or more is what vector loops sweep, and a 512-bit load must not straddle cache lines.
-        if (auto bytes = Lit::isa(n); bytes && *bytes >= 4096) {
+        auto bytes = Lit::isa(n);
+        // Only `ll_rt.ll` carries the wrapper, not the runtime of a host emitter for another backend.
+        if (bytes && *bytes >= 2 << 20 && rt_module_.contains("@mim_alloc_huge(")) {
+            declare_rt("i8* @mim_alloc_huge(i64)");
+            i8ptr = bb.assign(name + "i8", "call i8* @mim_alloc_huge(i64 {})", *bytes);
+        } else if (bytes && *bytes >= 4096) {
             declare("i8* @aligned_alloc(i64, i64)");
             i8ptr = bb.assign(name + "i8", "call i8* @aligned_alloc(i64 64, i64 {})", (*bytes + 63) / 64 * 64);
         } else {
@@ -1072,8 +1077,11 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         auto a    = emit(exp->arg());
         auto t    = convert(exp->type());
         auto mode = Lit::isa(exp->uncurry_args<3>()[0]);
-        if (exp.id() == math::exp::exp && t == "float" && mode && (*mode & std::to_underlying(math::Mode::afn)))
-            return fast_expf(bb, name, a, static_cast<math::Mode>(*mode));
+        if (exp.id() == math::exp::exp && t == "float") {
+            if (mode && (*mode & std::to_underlying(math::Mode::afn)))
+                return afn_expf(bb, name, a, static_cast<math::Mode>(*mode));
+            return strict_expf(bb, name, a);
+        }
         std::string f = "llvm.";
         f += (exp.sub() & sub_t(math::exp::log)) ? "log" : "exp";
         f += (exp.sub() & sub_t(math::exp::bin)) ? "2" : (exp.sub() & sub_t(math::exp::dec)) ? "10" : "";
@@ -1082,11 +1090,18 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         declare("{} @{}({})", t, f, t);
         return bb.assign(name, "tail call {} @{}({} {})", t, f, t, a);
     } else if (auto er = Axm::isa<math::er>(def)) {
-        auto a = emit(er->arg());
-        auto t = convert(er->type());
+        auto a    = emit(er->arg());
+        auto t    = convert(er->type());
+        auto mode = Lit::isa(er->uncurry_args<3>()[0]);
+        if (er.id() == math::er::f && t == "float") {
+            if (mode && (*mode & std::to_underlying(math::Mode::afn)))
+                return afn_erff(bb, name, a, static_cast<math::Mode>(*mode));
+            return strict_erff(bb, name, a);
+        }
         auto f = er.id() == math::er::f ? std::string("erf") : std::string("erfc");
         f += detail::math_suffix(er->type());
-        declare("{} @{}({})", t, f, t);
+        // `erf` sets no `errno`; declared pure, a loop over it vectorizes through a vector math library.
+        declare("{} @{}({}){}", t, f, t, er.id() == math::er::f ? " nounwind willreturn memory(none)" : "");
         return bb.assign(name, "tail call {} @{}({} {})", t, f, t, a);
     } else if (auto gamma = Axm::isa<math::gamma>(def)) {
         auto a        = emit(gamma->arg());
@@ -1235,54 +1250,208 @@ std::optional<std::string> Emitter::emit_vec(BB& bb, const std::string& name, co
     return std::nullopt;
 }
 
-// Cephes' expf without branches, so that a loop around it vectorizes: 2^n · p(r) for x = n·ln 2 + r.
-// The reduction stays strict, since reassociating its two-part ln 2 loses the low bits of r.
-std::string Emitter::fast_expf(BB& bb, const std::string& name, const std::string& a, math::Mode mode) {
-    auto k = [](f32 v) { return std::format("0x{:016x}", std::bit_cast<u64>(f64(v))); };
+static std::string f64_hex(f64 v) { return std::format("0x{:016x}", std::bit_cast<u64>(v)); }
+
+// exp of a double in [−104, 89] as 2^k·p(r), with r = x − k·ln 2 in two parts and p of degree 12.
+// Its relative error is near 1e-16, so every float argument rounds correctly.
+std::string Emitter::exp_f64(BB& bb, const std::string& name, const std::string& x) {
     auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
-    // Below `lo` the result is no normal float and becomes 0; above `hi`, ln of the largest float, it overflows.
-    auto lo = k(-87.33654f), hi = k(88.72284f);
+    declare("double @llvm.rint.f64(double)");
+    declare("double @llvm.fma.f64(double, double, double)");
+    auto k   = bb.assign(n("k0"), "fmul double {}, {}", x, f64_hex(0x1.71547652b82fep+0));
+    k        = bb.assign(n("k"), "tail call double @llvm.rint.f64(double {})", k);
+    auto nk  = bb.assign(n("nk"), "fneg double {}", k);
+    auto r   = bb.assign(n("r0"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", nk,
+                         f64_hex(0x1.62e42fefa39efp-1), x);
+    r        = bb.assign(n("r"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", nk,
+                         f64_hex(0x1.abc9e3b39803fp-56), r);
+    auto p   = f64_hex(1.0 / 479001600.0);
+    f64 fact = 479001600.0;
+    for (int i = 12; i-- > 0;) {
+        fact = i == 0 ? 1.0 : fact / (i + 1);
+        p = bb.assign(n(std::format("p{}", i)), "tail call double @llvm.fma.f64(double {}, double {}, double {})", p, r,
+                      f64_hex(1.0 / fact));
+    }
+    auto e = bb.assign(n("ki"), "fptosi double {} to i64", k);
+    e      = bb.assign(n("kb"), "add i64 {}, 1023", e);
+    e      = bb.assign(n("ks"), "shl i64 {}, 52", e);
+    auto s = bb.assign(n("s"), "bitcast i64 {} to double", e);
+    return bb.assign(name, "fmul double {}, {}", p, s);
+}
+
+// A float exp computed in double, without a call, so that a loop around it vectorizes.
+std::string Emitter::strict_expf(BB& bb, const std::string& name, const std::string& a) {
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("double @llvm.minnum.f64(double, double)");
+    declare("double @llvm.maxnum.f64(double, double)");
+    auto x = bb.assign(n("x"), "fpext float {} to double", a);
+    // Beyond these bounds the float result is 0 or ∞ anyway.
+    x      = bb.assign(n("hi"), "tail call double @llvm.minnum.f64(double {}, double {})", x, f64_hex(89.0));
+    x      = bb.assign(n("lo"), "tail call double @llvm.maxnum.f64(double {}, double {})", x, f64_hex(-104.0));
+    auto y = exp_f64(bb, n("e"), x);
+    y      = bb.assign(n("f"), "fptrunc double {} to float", y);
+    auto q = bb.assign(n("nan"), "fcmp uno float {}, 0.0", a);
+    return bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
+}
+
+static std::string horner_f64(BB& bb, const std::string& name, std::span<const f64> c, const std::string& u) {
+    auto p = f64_hex(c.back());
+    for (auto i = c.size() - 1; i-- > 0;)
+        p = bb.assign(std::format("{}.{}", name, i), "tail call double @llvm.fma.f64(double {}, double {}, double {})",
+                      p, u, f64_hex(c[i]));
+    return p;
+}
+
+// A float erf in double without a call: x·Q(x²) below 1, 1 − e^(−x²)·R(x) up to 4, and ±1 beyond.
+// Q and R interpolate at Chebyshev nodes; all but 4 floats round correctly.
+std::string Emitter::strict_erff(BB& bb, const std::string& name, const std::string& a) {
+    static constexpr std::array<f64, 11> Q
+        = {0.9654687386698673,     -0.14053608902272122,    0.019852496688983864,   -0.0022854855610623184,
+           0.00021751715603847516, -1.7537169899206237e-05, 1.2233827558562044e-06, -7.511464577090118e-08,
+           4.11576058992764e-09,   -2.0456997595543134e-10, 9.207614215658363e-12};
+    static constexpr std::array<f64, 19> R
+        = {0.2108063640611436,     -0.11152102018524909,    0.05611049344515329,    -0.027005296631221847,
+           0.012489373868989915,   -0.005570706763932134,   0.0024036478700630057,  -0.0010058268022436496,
+           0.0004090833745575366,  -0.00016203163441207017, 6.258568298880475e-05,  -2.3559770355414817e-05,
+           8.695458597811284e-06,  -3.221891464444791e-06,  1.1378095084762592e-06, -3.2130466212324755e-07,
+           1.1124295248853861e-07, -7.42817995568538e-08,   2.4076469105542354e-08};
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("double @llvm.fabs.f64(double)");
+    declare("double @llvm.copysign.f64(double, double)");
+    declare("double @llvm.minnum.f64(double, double)");
+    declare("double @llvm.maxnum.f64(double, double)");
+    declare("double @llvm.fma.f64(double, double, double)");
+    auto x     = bb.assign(n("x"), "fpext float {} to double", a);
+    auto ax    = bb.assign(n("ax"), "tail call double @llvm.fabs.f64(double {})", x);
+    auto t     = bb.assign(n("t0"), "fmul double {}, {}", ax, ax);
+    t          = bb.assign(n("t"), "tail call double @llvm.minnum.f64(double {}, double {})", t, f64_hex(1.0));
+    auto u     = bb.assign(n("u"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", t, f64_hex(2.0),
+                           f64_hex(-1.0));
+    auto small = bb.assign(n("small"), "fmul double {}, {}", ax, horner_f64(bb, n("q"), Q, u));
+    auto xr    = bb.assign(n("xr0"), "tail call double @llvm.minnum.f64(double {}, double {})", ax, f64_hex(4.0));
+    xr         = bb.assign(n("xr"), "tail call double @llvm.maxnum.f64(double {}, double {})", xr, f64_hex(1.0));
+    auto sq    = bb.assign(n("sq"), "fmul double {}, {}", xr, xr);
+    sq         = bb.assign(n("nsq"), "fneg double {}", sq);
+    auto e     = exp_f64(bb, n("e"), sq);
+    auto v     = bb.assign(n("v"), "tail call double @llvm.fma.f64(double {}, double {}, double {})", xr,
+                           f64_hex(1.0 / 1.5), f64_hex(-2.5 / 1.5));
+    auto big   = bb.assign(n("er"), "fmul double {}, {}", e, horner_f64(bb, n("r"), R, v));
+    big        = bb.assign(n("big"), "fsub double {}, {}", f64_hex(1.0), big);
+    auto lt    = bb.assign(n("lt"), "fcmp olt double {}, {}", ax, f64_hex(1.0));
+    auto y     = bb.assign(n("y"), "select i1 {}, double {}, double {}", lt, small, big);
+    y          = bb.assign(n("sy"), "tail call double @llvm.copysign.f64(double {}, double {})", y, x);
+    y          = bb.assign(n("f"), "fptrunc double {} to float", y);
+    auto q     = bb.assign(n("nan"), "fcmp uno float {}, 0.0", a);
+    return bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
+}
+
+static std::string f32_hex(f32 v) { return f64_hex(f64(v)); }
+
+static std::string horner_f32(BB& bb, const std::string& name, std::span<const f32> c, const std::string& u) {
+    auto p = f32_hex(c.back());
+    for (auto i = c.size() - 1; i-- > 0;)
+        p = bb.assign(std::format("{}.{}", name, i), "tail call float @llvm.fma.f32(float {}, float {}, float {})", p,
+                      u, f32_hex(c[i]));
+    return p;
+}
+
+// exp of a float in [−104, 89] as 2^k·(1 + t), t = r + r²·p(r), r = x − k·ln 2 with ln 2 in two parts.
+// The high part of r enters t unrounded and 2^k scales 1 + t in one fma, which rounds subnormal results once.
+// Over all floats the error is at most 0.853 ulp; p is a Chebyshev fit of (e^r − 1 − r)/r² on |r| ≤ ln 2/2.
+std::string Emitter::exp_f32(BB& bb, const std::string& name, const std::string& x) {
+    static constexpr std::array<f32, 6> P
+        = {0x1p-1f, 0x1.555556p-3f, 0x1.5554e8p-5f, 0x1.1110ep-7f, 0x1.6d44d2p-10f, 0x1.a1267p-13f};
+    constexpr f32 ln2_hi = 0x1.62e43p-1f;
+    constexpr f32 ln2_lo = f32(0.69314718055994530942 - f64(ln2_hi));
+    auto n               = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("float @llvm.rint.f32(float)");
+    declare("float @llvm.fma.f32(float, float, float)");
     declare("float @llvm.minnum.f32(float, float)");
     declare("float @llvm.maxnum.f32(float, float)");
-    declare("float @llvm.floor.f32(float)");
-    auto x   = bb.assign(n("hi"), "tail call float @llvm.minnum.f32(float {}, float {})", a, hi);
-    x        = bb.assign(n("x"), "tail call float @llvm.maxnum.f32(float {}, float {})", x, lo);
-    auto fx  = bb.assign(n("fx"), "fmul fast float {}, {}", x, k(1.44269504088896341f));
-    fx       = bb.assign(n("half"), "fadd fast float {}, {}", fx, k(0.5f));
-    auto fl  = bb.assign(n("n"), "tail call float @llvm.floor.f32(float {})", fx);
-    auto r   = bb.assign(n("r1"), "fmul float {}, {}", fl, k(0.693359375f));
-    r        = bb.assign(n("r2"), "fsub float {}, {}", x, r);
-    auto c2  = bb.assign(n("r3"), "fmul float {}, {}", fl, k(-2.12194440e-4f));
-    r        = bb.assign(n("r"), "fsub float {}, {}", r, c2);
-    auto p   = k(1.9875691500e-4f);
-    size_t i = 0;
-    for (auto c : {1.3981999507e-3f, 8.3334519073e-3f, 4.1665795894e-2f, 1.6666665459e-1f, 5.0000001201e-1f}) {
-        auto m = bb.assign(n(std::format("m{}", i)), "fmul fast float {}, {}", p, r);
-        p      = bb.assign(n(std::format("p{}", i++)), "fadd fast float {}, {}", m, k(c));
-    }
-    auto rr = bb.assign(n("rr"), "fmul fast float {}, {}", r, r);
-    auto y  = bb.assign(n("y1"), "fmul fast float {}, {}", p, rr);
-    y       = bb.assign(n("y2"), "fadd fast float {}, {}", y, r);
-    y       = bb.assign(n("y"), "fadd fast float {}, {}", y, k(1.0f));
-    // 2^n goes straight into the exponent of p(r), which is 126 or 127: at n = 128 then r ≤ 0, and at n = −126 r ≥ 0, so no result leaves the normal range.
-    auto e   = bb.assign(n("ni"), "fptosi float {} to i32", fl);
-    e        = bb.assign(n("es"), "shl i32 {}, 23", e);
-    auto yb  = bb.assign(n("yb"), "bitcast float {} to i32", y);
-    yb       = bb.assign(n("vb"), "add i32 {}, {}", yb, e);
-    y        = bb.assign(n("v"), "bitcast i32 {} to float", yb);
-    auto has = [mode](math::Mode m) { return (std::to_underlying(mode) & std::to_underlying(m)) != 0; };
-    auto inf = !has(math::Mode::ninf), nan = !has(math::Mode::nnan);
-    auto u = bb.assign(n("under"), "fcmp olt float {}, {}", a, lo);
-    y      = bb.assign(inf || nan ? n("flush") : name, "select i1 {}, float 0.0, float {}", u, y);
-    if (inf) {
-        auto o = bb.assign(n("over"), "fcmp ogt float {}, {}", a, k(88.72284f));
-        y      = bb.assign(nan ? n("inf") : name, "select i1 {}, float 0x7ff0000000000000, float {}", o, y);
-    }
-    if (nan) {
-        auto q = bb.assign(n("nan"), "fcmp uno float {}, 0.0", a);
-        y      = bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
-    }
-    return y;
+    auto k = bb.assign(n("k0"), "fmul float {}, {}", x, f32_hex(0x1.715476p+0f));
+    k      = bb.assign(n("k1"), "tail call float @llvm.rint.f32(float {})", k);
+    // 2^−149 is the least subnormal; below it r leaves the fitted range, but only results under 2^−149 do.
+    k       = bb.assign(n("k"), "tail call float @llvm.maxnum.f32(float {}, float {})", k, f32_hex(-149.0f));
+    auto nk = bb.assign(n("nk"), "fneg float {}", k);
+    auto rh = bb.assign(n("rh"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", nk, f32_hex(ln2_hi), x);
+    auto rl = bb.assign(n("rl"), "fmul float {}, {}", nk, f32_hex(ln2_lo));
+    auto r  = bb.assign(n("r"), "fadd float {}, {}", rh, rl);
+    auto p  = horner_f32(bb, n("p"), P, r);
+    auto rr = bb.assign(n("rr"), "fmul float {}, {}", r, r);
+    auto t  = bb.assign(n("t0"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", rr, p, rl);
+    t       = bb.assign(n("t"), "fadd float {}, {}", rh, t);
+    // 2^128 is no float, so the top power is split off as a final doubling.
+    auto kc   = bb.assign(n("kc"), "tail call float @llvm.minnum.f32(float {}, float {})", k, f32_hex(127.0f));
+    auto ki   = bb.assign(n("ki"), "fptosi float {} to i32", kc);
+    auto k1   = bb.assign(n("ka"), "ashr i32 {}, 1", ki);
+    auto k2   = bb.assign(n("kb"), "sub i32 {}, {}", ki, k1);
+    auto pow2 = [&](const std::string& e, std::string_view tag) {
+        auto b = bb.assign(n(std::format("{}b", tag)), "add i32 {}, 127", e);
+        b      = bb.assign(n(std::format("{}s", tag)), "shl i32 {}, 23", b);
+        return bb.assign(n(std::format("{}f", tag)), "bitcast i32 {} to float", b);
+    };
+    auto s  = bb.assign(n("s"), "fmul float {}, {}", pow2(k1, "sa"), pow2(k2, "sb"));
+    auto y  = bb.assign(n("y"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", t, s, s);
+    auto up = bb.assign(n("up"), "fcmp ogt float {}, {}", k, kc);
+    auto d  = bb.assign(n("d"), "select i1 {}, float 2.0, float 1.0", up);
+    return bb.assign(name, "fmul float {}, {}", y, d);
+}
+
+static std::string
+keep_nan(BB& bb, const std::string& name, const std::string& a, const std::string& y, math::Mode mode) {
+    if (fe::has_flag(mode, math::Mode::nnan)) return y;
+    auto q = bb.assign(name + ".nan", "fcmp uno float {}, 0.0", a);
+    return bb.assign(name, "select i1 {}, float {}, float {}", q, a, y);
+}
+
+// The `afn` float exp: `exp_f32` without a call, so that a loop around it vectorizes; ±∞ fall out of the clamp.
+std::string Emitter::afn_expf(BB& bb, const std::string& name, const std::string& a, math::Mode mode) {
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("float @llvm.minnum.f32(float, float)");
+    declare("float @llvm.maxnum.f32(float, float)");
+    auto x = bb.assign(n("hi"), "tail call float @llvm.minnum.f32(float {}, float {})", a, f32_hex(89.0f));
+    x      = bb.assign(n("x"), "tail call float @llvm.maxnum.f32(float {}, float {})", x, f32_hex(-104.0f));
+    auto y = exp_f32(bb, fe::has_flag(mode, math::Mode::nnan) ? name : n("e"), x);
+    return keep_nan(bb, name, a, y, mode);
+}
+
+// The `afn` float erf: x + x·Q(x²) below 1 and 1 − e^(−x²)·R(x) up to 4, in float with the exp of `exp_f32`.
+// x² enters the exp in two parts; Q and R are Chebyshev fits; over all floats the error is at most 1.07 ulp.
+std::string Emitter::afn_erff(BB& bb, const std::string& name, const std::string& a, math::Mode mode) {
+    static constexpr std::array<f32, 7> Q = {0x1.06eba8p-3f, -0x1.81273ep-2f,  0x1.ce2d1p-4f, -0x1.b7fabap-6f,
+                                             0x1.54127p-8f,  -0x1.a45088p-11f, 0x1.4a569p-14f};
+    static constexpr std::array<f32, 12> R
+        = {0x1.afbb3ep-3f, -0x1.c8ca44p-4f,  0x1.cba93p-5f,   -0x1.ba751ap-6f, 0x1.99146ap-7f,  -0x1.6cf598p-8f,
+           0x1.3deefp-9f,  -0x1.09b9bep-10f, 0x1.8208cep-12f, -0x1.35277p-13f, 0x1.93dfe4p-14f, -0x1.2b2c3ep-15f};
+    auto n = [&](std::string_view s) { return std::format("{}.{}", name, s); };
+    declare("float @llvm.fabs.f32(float)");
+    declare("float @llvm.copysign.f32(float, float)");
+    declare("float @llvm.minnum.f32(float, float)");
+    declare("float @llvm.maxnum.f32(float, float)");
+    declare("float @llvm.fma.f32(float, float, float)");
+    auto ax    = bb.assign(n("ax"), "tail call float @llvm.fabs.f32(float {})", a);
+    auto t     = bb.assign(n("t0"), "fmul float {}, {}", a, a);
+    t          = bb.assign(n("t"), "tail call float @llvm.minnum.f32(float {}, float {})", t, f32_hex(1.0f));
+    auto small = bb.assign(n("small"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", ax,
+                           horner_f32(bb, n("q"), Q, t), ax);
+    auto xr    = bb.assign(n("xr0"), "tail call float @llvm.minnum.f32(float {}, float {})", ax, f32_hex(4.0f));
+    xr         = bb.assign(n("xr"), "tail call float @llvm.maxnum.f32(float {}, float {})", xr, f32_hex(1.0f));
+    auto hi    = bb.assign(n("sq"), "fmul float {}, {}", xr, xr);
+    auto nhi   = bb.assign(n("nsq"), "fneg float {}", hi);
+    auto lo    = bb.assign(n("sqlo"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", xr, xr, nhi);
+    auto e     = exp_f32(bb, n("e0"), nhi);
+    auto ne    = bb.assign(n("ne"), "fneg float {}", e);
+    e          = bb.assign(n("e"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", ne, lo, e);
+    auto v     = bb.assign(n("v"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", xr,
+                           f32_hex(0x1.555556p-1f), f32_hex(-0x1.aaaaaap+0f));
+    ne         = bb.assign(n("nee"), "fneg float {}", e);
+    auto big   = bb.assign(n("big"), "tail call float @llvm.fma.f32(float {}, float {}, float {})", ne,
+                           horner_f32(bb, n("r"), R, v), f32_hex(1.0f));
+    auto lt    = bb.assign(n("lt"), "fcmp olt float {}, {}", ax, f32_hex(1.0f));
+    auto y     = bb.assign(n("y"), "select i1 {}, float {}, float {}", lt, small, big);
+    y          = bb.assign(fe::has_flag(mode, math::Mode::nnan) ? name : n("sy"),
+                           "tail call float @llvm.copysign.f32(float {}, float {})", y, a);
+    return keep_nan(bb, name, a, y, mode);
 }
 
 std::string Emitter::emit_bb_impl(BB& bb, const Def* def) {

@@ -88,6 +88,35 @@ extern con explicit (m: mem.M 0, return: Cn mem.M 0) =
     let m      = mem.free (m, p);
     return m;
 
+// The second loop starts from the memory after the last read of the first pointer, which does not make it read that pointer: the pointer dies before the loop.
+// CHECK-LABEL: extern con history
+// CHECK: let [[P:[a-z_0-9]+]] = mem.alloc (I32, 0) m
+// CHECK: con ex2
+// CHECK-NOT: [[P]]#tt
+// CHECK: return_
+// CHECK: mem.free @ (I32, 0) ({{.*}}, [[P]]#tt)
+// CHECK-NEXT: hd2 (
+extern con history (m: mem.M 0, n: I32, return: Cn [mem.M 0, I32]) =
+    let (m, p) = mem.alloc (I32, 0) m;
+    let m      = mem.store (m, p, 1I32);
+    con hd (m: mem.M 0, i: I32) =
+        con bd (m: mem.M 0) =
+            let (m, _) = mem.load (m, p);
+            hd (m, i + 1I32);
+        con nx (m: mem.M 0) =
+            let (m, v) = mem.load (m, p);
+            let (m, q) = mem.alloc (I32, 0) m;
+            let m      = mem.store (m, q, v);
+            con hd2 (m: mem.M 0, j: I32, t: I32) =
+                con bd2 (m: mem.M 0) =
+                    let (m, w) = mem.load (m, q);
+                    hd2 (m, j + 1I32, t + w);
+                con ex2 (m: mem.M 0) = return (m, t);
+                (ex2, bd2)#(core.icmp.ul (j, n)) m;
+            hd2 (m, 0I32, 0I32);
+        (nx, bd)#(core.icmp.ul (i, n)) m;
+    hd (m, 0I32);
+
 // Handed to a join point, the pointer flows into its parameter and is freed there.
 // CHECK-LABEL: extern fun join
 // CHECK: let [[P:[a-z_0-9]+]] = mem.alloc (I32, 0)

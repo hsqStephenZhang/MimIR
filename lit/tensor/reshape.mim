@@ -11,6 +11,7 @@
 // GONE-NOT: linearize
 
 plugin tensor;
+plugin core;
 
 // Flatten 2x3 -> 6: out[k] = input[(k / 3) % 2][k % 3].
 // CHECK-DAG: extern con flatten
@@ -38,3 +39,10 @@ extern fun reshape213 (input: tensor.Tensor 2 (2, 3) I32): tensor.Tensor 3 (2, 1
 // CHECK-DAG: extern con reshape2323
 extern fun reshape2323 (input: tensor.Tensor 3 (2, 6, 3) I32): tensor.Tensor 4 (2, 3, 2, 3) I32 =
     return (tensor.reshape (2, 6, 3) (2, 3, 2, 3) (input));
+
+// A row-major reshape of a buffer the function computes is a view of it, not a copy.
+// CHECK-DAG: extern con flatten_product
+// CHECK-DAG: core.bitcast @ (core.Ptr («2, 3; I32», 0)) (core.Ptr («6; I32», 0))
+let R: tensor.Ring = (I32, 0I32, core.wrap.add 0, core.wrap.mul 0);
+extern fun flatten_product (a: tensor.Tensor 2 (2, 4) I32, b: tensor.Tensor 2 (4, 3) I32): tensor.Tensor 1 6 I32 =
+    return (tensor.reshape (2, 3) 6 (tensor.product_2d R (a, b)));

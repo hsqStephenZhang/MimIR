@@ -382,6 +382,25 @@ const Def* canon_aff(const Def* n, const Def* m, const Def* s, const Def* vals, 
 
 } // namespace
 
+bool reassociates(const Def* op) {
+    auto& w = op->world();
+    if (op == w.annex(core::nat::add) || op == w.annex(core::nat::mul)) return true;
+    // The primitive with its mode and implicit applied; its mode is the first of them.
+    auto mode = [&]() { return Lit::isa(op->as<App>()->callee()->as<App>()->arg()); };
+    if (auto ar = Axm::isa<math::arith, 1>(op)) {
+        if (ar.id() != math::arith::add && ar.id() != math::arith::mul) return false;
+        return mode() && (*mode() & std::to_underlying(math::Mode::reassoc));
+    }
+    if (auto wr = Axm::isa<core::wrap, 1>(op))
+        return (wr.id() == core::wrap::add || wr.id() == core::wrap::mul) && mode() == 0;
+    return false;
+}
+
+bool ring_reassociates(const Def* ring) {
+    auto [_, zero, add, mul] = ring->projs<4>();
+    return reassociates(add) && reassociates(mul);
+}
+
 namespace {
 
 // Whether the primitive `op` reassociates exactly or by its math mode and has `init` as its unit.
@@ -391,10 +410,8 @@ bool monoid_op(const Def* op, const Def* init) {
         auto width = math::isa_f(init->type());
         return width && init == math::lit_f(w, *width, v);
     };
-    // The primitive with its mode and implicit applied; its mode is the first of them.
-    auto mode = [&]() { return Lit::isa(op->as<App>()->callee()->as<App>()->arg()); };
     if (auto ar = Axm::isa<math::arith, 1>(op)) {
-        if (!mode() || !(*mode() & std::to_underlying(math::Mode::reassoc))) return false;
+        if (!reassociates(op)) return false;
         return (ar.id() == math::arith::add && unit(0.0)) || (ar.id() == math::arith::mul && unit(1.0));
     }
     if (auto ex = Axm::isa<math::extrema, 1>(op)) {
@@ -402,7 +419,7 @@ bool monoid_op(const Def* op, const Def* init) {
         return unit(max ? -std::numeric_limits<f64>::infinity() : std::numeric_limits<f64>::infinity());
     }
     if (auto wr = Axm::isa<core::wrap, 1>(op)) {
-        if (mode() != 0) return false;
+        if (!reassociates(op)) return false;
         return (wr.id() == core::wrap::add && Lit::isa(init) == 0)
             || (wr.id() == core::wrap::mul && Lit::isa(init) == 1);
     }
@@ -487,12 +504,16 @@ Selection pick_rule(const App* callee, bool final, bool bounded, bool kernel = f
     }
     auto lit_ext  = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)).has_value()); });
     auto zero_ext = DefVec(rn, [&](size_t d) { return w.lit_bool(Lit::isa(mr.Sr->proj(rn, d)) == 0); });
-    auto reads = DefVec(nis), units = DefVec(nis);
+    auto reads = DefVec(nis), units = DefVec(nis), steps = DefVec(nis), pers = DefVec(nis);
     for (size_t i = 0; i != nis; ++i) {
         auto R    = mr.Ris->proj(nis, i);
         reads[i]  = w.app(w.app(w.annex<tensor::aff_reads_raw>(), {mr.Rn, R}), affs[i]);
         auto unit = w.app(w.annex<tensor::aff_unit_raw>(), {mr.Rn, R});
         units[i]  = w.tuple(DefVec(rn, [&](size_t d) { return w.app(unit, {affs[i], w.lit_idx(rn, d)}); }));
+        auto step = w.app(w.annex<tensor::aff_step_raw>(), {mr.Rn, R});
+        steps[i]  = w.tuple(DefVec(rn, [&](size_t d) { return w.app(step, {affs[i], w.lit_idx(rn, d)}); }));
+        auto per  = w.app(w.annex<tensor::aff_per_raw>(), {mr.Rn, R});
+        pers[i]   = w.tuple(DefVec(rn, [&](size_t d) { return w.app(per, {affs[i], w.lit_idx(rn, d)}); }));
     }
     // Only `Generic` asks for a monoid, and it is selected under `final` alone.
     auto merge = reduce_monoid(mr.comb, mr.init);
@@ -504,7 +525,8 @@ Selection pick_rule(const App* callee, bool final, bool bounded, bool kernel = f
                            w.lit_bool(merge != nullptr), w.lit_bool(bounded)});
     sel      = w.app(w.app(sel, w.tuple(lit_ext)), w.tuple(zero_ext));
     sel      = w.app(sel, {w.lit_bool(loops.has_value()), w.tuple(lv), w.tuple(eq)});
-    auto rule = w.app(w.app(sel, w.tuple(reads)), w.tuple(units));
+    auto rule = w.app(w.app(w.app(sel, w.tuple(reads)), w.tuple(units)), w.tuple(steps));
+    rule      = w.app(rule, w.tuple(pers));
     // Facts that are no literals leave the rule open; a lowering takes them as failed.
     if (!rule->isa<Name>()) {
         if (final) w.log().w("pe_select stays stuck on literal facts of the map-reduce over {}", mr.Sr);
@@ -523,8 +545,13 @@ const Def* pe_cpu_plan(const App* callee, PeCpu* plan, bool final) {
     if (!sel.decided) return final ? w.lit_ff() : nullptr;
     auto cpu = sel.as(PeRule_ctor::Cpu);
     if (!cpu) return w.lit_ff();
-    auto [a, dep, unit_b] = cpu->projs<3>();
-    if (plan) *plan = {sel.bytes, a, dep, unit_b, sel.maps};
+    auto [a, dep, unit_b, step_b, per_b] = cpu->projs<5>();
+    if (plan) {
+        auto mr  = btensor::MapRedPost::of(callee);
+        auto ai  = Lit::as(a);
+        auto lay = stage_layout(sel.maps->proj(2, ai), mr.Rn, mr.Ris->proj(2, ai), mr.Sis->proj(2, ai), mr.Sr);
+        *plan    = {sel.bytes, a, dep, unit_b, step_b, per_b, lay, sel.maps};
+    }
     return w.lit_tt();
 }
 
@@ -635,7 +662,53 @@ public:
         }
     }
 
+    /// The first of the trailing `rows` that are the digits of one linear form in the row-major `shape`, with that form
+    /// less the multiples of their size.
+    std::optional<std::pair<size_t, const Def*>> merged(const Def* rows, std::span<const u64> shape) {
+        auto m = shape.size();
+        if (m < 2) return {};
+        auto digit = [&](size_t i, u64 stride) -> std::optional<Lin> {
+            auto mod = decode(rows->proj(m, i));
+            if (!mod || mod->index() != E::Mod || num(mod->value()->proj(2, 1)) != shape[i]) return {};
+            auto x = mod->value()->proj(2, 0);
+            if (stride != 1) {
+                auto div = decode(x);
+                if (!div || div->index() != E::FDiv || num(div->value()->proj(2, 1)) != stride) return {};
+                x = div->value()->proj(2, 0);
+            }
+            return lin(x);
+        };
+        auto form = digit(m - 1, 1);
+        if (!form) return {};
+        auto size = shape[m - 1];
+        auto j    = m - 1;
+        for (; j != 0; --j) {
+            auto l = digit(j - 1, size);
+            if (!l || l->coefs != form->coefs || l->offset != form->offset) break;
+            if (!mul_to(size, shape[j - 1])) return {};
+        }
+        if (j == m - 1 || size == 0) return {};
+        auto rest = Lin{std::vector<u64>(extents_.size(), 0), form->offset % size};
+        auto hi   = rest.offset;
+        for (size_t i = 0; i != extents_.size(); ++i) {
+            if (form->coefs[i] % size == 0) continue;
+            if (!extents_[i] || *extents_[i] == 0) return {};
+            rest.coefs[i] = form->coefs[i];
+            if (!add_span(hi, form->coefs[i], *extents_[i])) return {};
+        }
+        if (hi >= size) return {};
+        return std::pair{j, emit(rest)};
+    }
+
 private:
+    // An overflow leaves the form unproven, so that callers keep the row or copy.
+    static bool add_to(u64& x, u64 y) { return !__builtin_add_overflow(x, y, &x); }
+    static bool mul_to(u64& x, u64 y) { return !__builtin_mul_overflow(x, y, &x); }
+    static bool add_span(u64& hi, u64 coef, u64 extent) {
+        auto span = coef;
+        return mul_to(span, extent - 1) && add_to(hi, span);
+    }
+
     static const Inj* decode(const Def* e) {
         auto name = e->isa<Name>();
         return name ? name->op()->isa<Inj>() : nullptr;
@@ -676,8 +749,8 @@ private:
                 auto x = lin(v->proj(2, 0)), y = lin(v->proj(2, 1));
                 if (!x || !y) return {};
                 for (size_t i = 0; i != extents_.size(); ++i)
-                    res.coefs[i] = x->coefs[i] + y->coefs[i];
-                res.offset = x->offset + y->offset;
+                    if (!add_to(res.coefs[i] = x->coefs[i], y->coefs[i])) return {};
+                if (!add_to(res.offset = x->offset, y->offset)) return {};
                 return res;
             }
             case E::Mul:
@@ -688,8 +761,8 @@ private:
                 if (!x || !c) return {};
                 if (inj->index() == E::Mul) {
                     for (auto& coef : x->coefs)
-                        coef *= *c;
-                    x->offset *= *c;
+                        if (!mul_to(coef, *c)) return {};
+                    if (!mul_to(x->offset, *c)) return {};
                     return x;
                 }
                 if (*c == 0) return {};
@@ -703,7 +776,7 @@ private:
                     } else {
                         if (!extents_[i] || *extents_[i] == 0) return {};
                         rem.coefs[i] = x->coefs[i];
-                        hi += x->coefs[i] * (*extents_[i] - 1);
+                        if (!add_span(hi, x->coefs[i], *extents_[i])) return {};
                     }
                 }
                 if (hi >= *c) return {};
@@ -758,6 +831,63 @@ const Def* aff_digits(const Def* aff, const Def* n, const Def* m, const Def* ext
     auto new_rows = DefVec(*r, [&](size_t j) { return digits.build(rows->proj(*r, j)); });
     if (std::ranges::equal(new_rows, DefVec(*r, [&](size_t j) { return rows->proj(*r, j); }))) return aff;
     return w.app(w.app(w.annex<tensor::aff_map>(), {n, m, s}), {vals, w.tuple(new_rows)});
+}
+
+const Def* normalize_aff_digits_in(const Def*, const Def* c, const Def* arg) {
+    auto [n, m]   = c->as<App>()->args<2>();
+    auto [ext, f] = arg->projs<2>();
+    auto rn       = Lit::isa(n);
+    if (!rn || !Lit::isa(m) || !aff_canon(f, n, m)) return nullptr;
+    for (size_t i = 0; i != *rn; ++i)
+        if (!Lit::isa(ext->proj(*rn, i))) return nullptr;
+    return aff_digits(f, n, m, ext);
+}
+
+const Def* normalize_aff_same(const Def*, const Def* c, const Def* arg) {
+    auto& w     = arg->world();
+    auto [n, m] = c->as<App>()->args<2>();
+    auto [f, g] = arg->projs<2>();
+    auto x = aff_canon(f, n, m), y = aff_canon(g, n, m);
+    if (!x || !y || !x->is_closed() || !y->is_closed()) return nullptr;
+    return w.lit_bool(x == y);
+}
+
+const Def* stage_layout(const Def* aff, const Def* n, const Def* m, const Def* shape, const Def* extents) {
+    auto& w   = n->world();
+    auto none = w.app(w.annex<tensor::stage_box>(), n);
+    auto rn = Lit::isa(n), r = Lit::isa(m);
+    auto data = rn && r ? aff_canon(aff, n, m) : nullptr;
+    auto name = data ? data->isa<Name>() : nullptr;
+    if (!name || name->op()->num_projs() != 3) return none;
+    auto [s, vals, rows] = name->op()->projs<3>();
+    if (Lit::isa(s) != 0) return none;
+    auto dims = std::vector<u64>(*r);
+    for (size_t i = 0; i != *r; ++i) {
+        auto d = Lit::isa(shape->proj(*r, i));
+        if (!d) return none;
+        dims[i] = *d;
+    }
+    auto ext = std::vector<std::optional<u64>>(*rn);
+    for (size_t i = 0; i != *rn; ++i)
+        ext[i] = Lit::isa(extents->proj(*rn, i));
+    auto digits = AffDigits(w, n, s, std::move(ext));
+    auto merged = digits.merged(rows, dims);
+    if (!merged) return none;
+    auto [keep, row] = *merged;
+    auto size        = u64(1);
+    for (size_t i = keep; i != *r; ++i)
+        size *= dims[i];
+    auto r2    = w.lit_nat(keep + 1);
+    auto s2    = w.tuple(DefVec(keep + 1, [&](size_t i) { return w.lit_nat(i == keep ? size : dims[i]); }));
+    auto rows2 = w.tuple(DefVec(keep + 1, [&](size_t i) { return i == keep ? row : rows->proj(*r, i); }));
+    auto use   = w.app(w.app(w.annex<tensor::aff_map>(), {n, r2, s}), {vals, rows2});
+    // Only a layout that the interpreter's own test accepts is proposed.
+    auto shown = w.app(w.app(w.annex<tensor::reshape_aff>(), {m, r2}), {shape, s2});
+    auto back  = w.app(w.app(w.annex<tensor::aff_compose>(), {n, r2, m}), {shown, use});
+    auto same  = w.app(w.app(w.annex<tensor::aff_same>(), {n, m}),
+                       {data, w.app(w.app(w.annex<tensor::aff_digits_in>(), {n, m}), {extents, back})});
+    if (same != w.lit_tt()) return none;
+    return w.app(w.app(w.annex<tensor::stage_lay>(), n), {r2, s2, use});
 }
 
 const Def* aff_lam(const Def* f, const Def* n, const Def* m) {
@@ -838,7 +968,8 @@ const Def* normalize_cpu_knobs(const Def*, const Def* c, const Def*) {
     return w.tuple({w.lit_nat(vr.bytes), knob("group-registers", vr.count), knob("group-cache", 262144),
                     knob("cpu-mr", 0), knob("cpu-nr", 0), knob("cpu-mc", 0), knob("cpu-nc", 0), knob("cpu-kc", 0),
                     knob("cpu-order", 0), knob("cpu-dyn-k", 1), knob("cpu-pack-b", 0),
-                    knob("cpu-conv", w.driver().is_loaded("gpu") ? 3 : 0)});
+                    knob("cpu-conv", w.driver().is_loaded("gpu") ? 3 : 0), knob("cpu-pack-a", 0), knob("cpu-laps", 0),
+                    knob("cpu-short", 0), knob("cpu-epi", 0)});
 }
 
 /// A tuple by its elements, since a tuple of equal elements would print as a pack.
@@ -858,7 +989,19 @@ void show_tree(std::string& out, const Def* tree, size_t depth) {
     if (!inj || inj->index() >= names.size()) {
         out += std::format("{}{}\n", indent, tree);
     } else if (inj->index() == SchedTree_ctor::Leaf) {
-        out += std::format("{}Leaf {}\n", indent, inj->value());
+        auto [vdim, lane] = inj->value()->projs<2>();
+        auto v = Lit::isa(vdim), l = Lit::isa(lane);
+        if (v && l && *l != *v + 1)
+            out += std::format("{}Leaf {}, {}\n", indent, *v, *l);
+        else
+            out += std::format("{}Leaf {}\n", indent, vdim);
+    } else if (inj->index() == SchedTree_ctor::Stage) {
+        auto [slot, lay, body] = inj->value()->projs<3>();
+        auto name              = lay->isa<Name>();
+        auto r                 = name && name->op()->num_projs() == 3 ? Lit::isa(name->op()->proj(3, 0)) : std::nullopt;
+        auto view = r && *r != 0 ? std::format(", view {}", show_elems(name->op()->proj(3, 1), *r)) : std::string();
+        out += std::format("{}Stage {}{}\n", indent, Lit::isa(slot).value_or(0), view);
+        show_tree(out, body, depth + 1);
     } else {
         auto arg  = inj->value();
         auto n    = arg->num_projs();

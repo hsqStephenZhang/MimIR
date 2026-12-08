@@ -28,15 +28,17 @@ plugin affine;
 
 let F32 = math.F32;
 let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let mode_r = core.nat.add (math.mode.contract, math.mode.reassoc);
+let Rr: tensor.Ring = (F32, 0:F32, math.arith.add mode_r, math.arith.mul mode_r);
 
 // Reassociated to A·(B·D).
 extern fun chain2 (a: tensor.Tensor 2 (40, 24) F32, b: tensor.Tensor 2 (24, 36) F32, d: tensor.Tensor 2 (36, 20) F32): tensor.Tensor 2 (40, 20) F32 =
-    return (tensor.product_2d R (tensor.product_2d R (a, b), d));
+    return (tensor.product_2d Rr (tensor.product_2d Rr (a, b), d));
 
 // Reassociated to A·((B1·B2)·B3): both inner products are fused, one inside the other's producer.
 extern fun chain3 (a: tensor.Tensor 2 (40, 12) F32, b1: tensor.Tensor 2 (12, 24) F32, b2: tensor.Tensor 2 (24, 16) F32,
                    b3: tensor.Tensor 2 (16, 20) F32): tensor.Tensor 2 (40, 20) F32 =
-    return (tensor.product_2d R (tensor.product_2d R (tensor.product_2d R (a, b1), b2), b3));
+    return (tensor.product_2d Rr (tensor.product_2d Rr (tensor.product_2d Rr (a, b1), b2), b3));
 
 // An elementwise producer: relu(A) is one leaf per band of A's rows.
 fun relu (_: F32, x: F32)@tt: F32 = return (math.extrema.fmax 0 (x, 0:F32));

@@ -337,7 +337,7 @@ Reassoc::dispatch(const Def* head, const Def* res_ty, fe::View<Leaf> mats, Defs 
 const Def* Reassoc::reassoc(const App* app) {
     auto head = app->callee()->as<App>()->callee()->as<App>();
     auto link = isa_link(app, head->arg());
-    if (!link) return nullptr;
+    if (!link || !ring_reassociates(head->arg())) return nullptr;
 
     auto [t1, t2] = app->args<2>();
     auto mats     = Leaves();

@@ -1,0 +1,28 @@
+// RUN: %mim -VVV -p opt %s -o - 2>&1 | %FileCheck %s
+
+// A window over a short row packs its input as one panel as wide as the flattened output, which the register tile then cuts; it is filled in rows of 14.
+// Its weights are read through a view of their buffer with one row per output channel, which leaves no division in their map.
+// CHECK: Stage 0, view (8, 36)
+// CHECK: Pack 2, 196, 1, (tt, ff, tt, tt), (14,
+// CHECK: Split 2, 32, Fixed
+
+// Transposed weights step a whole row per output, so they keep their narrow panels.
+// CHECK: Pack 1, 32, 1, (ff, tt, tt), (1,
+
+// A strided window steps two cells per output column, so it gets one panel as wide as the row.
+// CHECK: Pack 3, 40, 1, (tt, tt, ff, tt, tt), (1,
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+extern fun flat (x: tensor.Tensor 4 (1, 4, 14, 14) F32, w: tensor.Tensor 4 (8, 4, 3, 3) F32): tensor.Tensor 4 (1, 8, 14, 14) F32 =
+    return (tensor.conv R ((1, 1), (1, 1), (1, 1)) (x, w));
+
+extern fun linear (x: tensor.Tensor 2 (16, 48) F32, w: tensor.Tensor 2 (40, 48) F32): tensor.Tensor 2 (16, 40) F32 =
+    return (tensor.product_2d R (x, tensor.transpose_2d w));
+
+extern fun strided (x: tensor.Tensor 4 (1, 4, 80, 80) F32, w: tensor.Tensor 4 (8, 4, 3, 3) F32): tensor.Tensor 4 (1, 8, 40, 40) F32 =
+    return (tensor.conv R ((2, 2), (1, 1), (1, 1)) (x, w));

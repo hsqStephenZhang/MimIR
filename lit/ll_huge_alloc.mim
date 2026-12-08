@@ -1,0 +1,31 @@
+// RUN: rm -f %t.ll %t.ext.ll %t
+// RUN: %mim -p opt %s -p ll -X ll:o=%t.ll
+// RUN: %FileCheck %s < %t.ll
+// RUN: %if system-linux %{ clang %t.ll -o %t -Wno-override-module %}
+// RUN: %if system-linux %{ %t ; test $? -eq 42 %}
+// RUN: %mim -p opt %s -p ll -X ll:rt=extern -X ll:o=%t.ext.ll
+// RUN: %FileCheck --check-prefix=EXTERN %s < %t.ext.ll
+
+// A buffer of 2 MiB or more comes from the runtime, which backs it with huge pages.
+// CHECK: define{{.*}}@mim_alloc_huge
+// CHECK-DAG: call i8* @mim_alloc_huge(i64 2097156)
+// CHECK-DAG: call i8* @aligned_alloc(i64 64, i64 4096)
+
+// The wrapper is only taken from an embedded runtime.
+// EXTERN-NOT: mim_alloc_huge
+// EXTERN: call i8* @aligned_alloc(i64 64, i64 2097216)
+// EXTERN-NOT: mim_alloc_huge
+
+plugin core;
+plugin mem;
+
+extern con main (m: mem.M 0, argc: I32, argv: mem.Ptr0 «core.idx2nat argc; mem.Ptr0 mem.Char», return: Cn [mem.M 0, I32]) =
+    let (m, big)   = mem.malloc («524289; I32», 0) (m, 2097156);
+    let (m, small) = mem.malloc («1024; I32», 0) (m, 4096);
+    let m          = mem.store (m, mem.lea (big, 524288_524289), 40I32);
+    let m          = mem.store (m, mem.lea (small, 1023_1024), 2I32);
+    let (m, x)     = mem.load (m, mem.lea (big, 524288_524289));
+    let (m, y)     = mem.load (m, mem.lea (small, 1023_1024));
+    let m          = mem.free @ («524289; I32», 0) (m, big);
+    let m          = mem.free @ («1024; I32», 0) (m, small);
+    return (m, core.wrap.add 0 (x, y));

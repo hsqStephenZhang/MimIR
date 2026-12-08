@@ -1,0 +1,28 @@
+// REQUIRES: system-linux
+// RUN: %mim -VVV -p opt %s -p ll -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -std=c++23 -O2 %S/view_shared_aux.cpp %t0.ll -o %t0.exec -Wno-override-module -Wl,--wrap=malloc,--wrap=aligned_alloc,--wrap=calloc,--wrap=free
+// RUN: %t0.exec
+// RUN: %mim -p opt %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim
+// RUN: clang++ -std=c++23 -O2 -fsanitize=address -DNO_COUNT %S/view_shared_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// A row-major reshape of a computed buffer is a view of it, also while another consumer still reads that buffer.
+// The function frees the viewed buffer only when it does not hand it out, and hands out a view of its result without freeing it.
+// CHECK-COUNT-3: view the row-major reshape of (8, 12) as 96
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add 0, math.arith.mul 0);
+let `+ = tensor.binary (math.arith.add 0);
+
+lam twice (x: F32): F32 = math.arith.add 0 (x, x);
+
+extern fun shared (a: tensor.Tensor 2 (8, 16) F32, b: tensor.Tensor 2 (16, 12) F32): tensor.Tensor 1 100 F32 =
+    let x = tensor.product_2d R (a, b);
+    let p = tensor.pad 96 (0, 2, 2) (tensor.reshape (8, 12) 96 x, 0:F32);
+    return (p + tensor.pad 96 (0, 2, 2) (tensor.reshape (8, 12) 96 (tensor.unary twice x), 0:F32));
+
+extern fun handed (a: tensor.Tensor 2 (8, 16) F32, b: tensor.Tensor 2 (16, 12) F32): tensor.Tensor 1 96 F32 =
+    return (tensor.reshape (8, 12) 96 (tensor.product_2d R (a, b)));
