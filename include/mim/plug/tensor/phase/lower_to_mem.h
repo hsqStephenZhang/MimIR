@@ -47,6 +47,8 @@ private:
     const Def* lower_splat(const App*);
     const Def* lower_generate(const App*);
     const Def* lower_broadcast(const App*);
+    /// A row-major reshape reads a whole buffer in its own order, so it re-views it instead of copying it.
+    const Def* lower_view(const App*);
     const Def* lower_map_reduce(const App*);
     const Def* lower_pe_cpu(const App*);
     const Def* lower_pe_generic(const App*);

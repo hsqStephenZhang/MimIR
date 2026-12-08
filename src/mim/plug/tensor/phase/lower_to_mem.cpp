@@ -1185,8 +1185,34 @@ void LowerToMem::fill(const fe::Vector<std::pair<const App*, const Def*>>& sunk,
     }
 }
 
+const Def* LowerToMem::lower_view(const App* app) {
+    auto& w = new_world();
+    auto pr = is_pure_read(app);
+    if (!pr || !w.driver().arg_nat("tensor", "pe-view").value_or(1)) return nullptr;
+    // A caller frees what it passes and what it gets back, so a view of a parameter could be freed twice.
+    auto base = pr->src->isa<Extract>() ? pr->src->as<Extract>()->tuple() : pr->src;
+    if (base->isa<Var>()) return nullptr;
+    auto mr = map_red(rewrite(app->callee())->as<App>());
+    auto R = rewrite(pr->R), S = rewrite(pr->S);
+    auto ri = Lit::isa(R), ro = Lit::isa(mr.Ro);
+    auto si = ri ? lit_projs(S, *ri) : std::nullopt;
+    auto so = ro ? lit_projs(mr.So, *ro) : std::nullopt;
+    if (!si || !so
+        || std::ranges::fold_left(*si, u64(1), std::multiplies{})
+               != std::ranges::fold_left(*so, u64(1), std::multiplies{}))
+        return nullptr;
+    auto expected = w.app(w.app(w.annex<tensor::reshape_aff>(), {R, mr.Ro}), {S, mr.So});
+    auto a        = aff_canon(rewrite(pr->aff), mr.Ro, R);
+    if (!a || a != aff_canon(expected, mr.Ro, R)) return nullptr;
+    auto src = rewrite(pr->src);
+    if (!Axm::isa<buffer::Buf>(src->type())) return nullptr;
+    log().i("view the row-major reshape of {} as {}", S, mr.So);
+    return w.app(w.app(w.annex<buffer::alias>(), {mr.Ro, mr.So, mr.To}), {R, S, src});
+}
+
 const Def* LowerToMem::lower_map_reduce(const App* app) {
     if (auto out = drained(app)) return out;
+    if (auto out = lower_view(app)) return out;
     if (auto pe = lower_pe_cpu(app)) return pe;
     if (auto pe = lower_pe_generic(app)) return pe;
     // Thin bufferization: map the SSA `tensor.map_reduce_post` onto the buffer-world `btensor.map_reduce_post`,

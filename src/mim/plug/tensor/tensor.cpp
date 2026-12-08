@@ -41,6 +41,7 @@ static constexpr PluginArg known_args[] = {
     {"pe-drain=<n>", "With `pe-fuse`, hand the finished tiles of a map-reduce with several consumers to those that read each of its coordinates along a distinct loop with a literal factor and offset (default `0`, which stages or computes them on their own)."},
     {"cpu-pack-b=<n>", "Whether the CPU tiling packs `B`: `0` decides by the number of rows and the size of `B` (default), `1` always, `2` never."},
     {"cpu-pack-a=<n>", "Where the CPU tiling packs `A`: `0` once outside the loops before `M` that only `B` reads when there are any, else per cache block (default), `1` always once outside every loop, `2` always per cache block."},
+    {"pe-view=<n>", "Lower a row-major reshape of a whole buffer to a view of that buffer (default `1`), or `0` to a copy."},
     {"cpu-laps=<n>", "Whether the CPU tiling stages a fused slot outside the loops before `M` over which its boxes overlap, per `tensor.stage_laps`: `0` where that rule says so (default), `1` never."},
     {"cpu-short=<n>", "Whether the CPU tiling splits a static last loop shorter than one vector into power-of-two pieces, per `tensor.cpu_leaf`: `0` where that rule says so (default), `1` never."},
     {"gpu-epilogue=<n>", "With the `gpu` plugin loaded, `1` fuses a trailing elementwise map into the epilogue of a map-reduce that reads a window (a convolution), or of a contraction with less than a wave of output tiles over a long K, as on the CPU; the default `0` gives it a kernel of its own, so that the contraction may split K."},
