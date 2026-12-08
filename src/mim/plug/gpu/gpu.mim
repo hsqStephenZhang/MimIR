@@ -4336,9 +4336,10 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     // go to the launch, 40 to the copying warpgroup and the rest to the units.
     let split = λ (): KMem =
         let groups   = core.nat.add (units, 1);
-        let launch   = simt_min (255, core.nat.mul (core.nat.div (core.nat.div (16384, core.nat.mul (32, groups)), 8), 8));
+        let launch   = simt_min (248, core.nat.mul (core.nat.div (core.nat.div (16384, core.nat.mul (32, groups)), 8), 8));
         let down     = 40;
-        let up       = simt_min (240, core.nat.mul (core.nat.div (core.nat.div (core.nat.sub (512, down), units), 8), 8));
+        // The units raise their registers by no more than the copying warpgroup frees of the launch's, and never lower them.
+        let up       = simt_max (launch, simt_min (240, core.nat.mul (core.nat.div (core.nat.div (core.nat.sub (core.nat.mul (launch, groups), down), units), 8), 8)));
         let producer = CT <= item;
         let (m1, m3) = reg_budget launch (m1, m3);
         let Res      = [SharedM, Views] → KMem;

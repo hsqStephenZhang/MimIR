@@ -1408,9 +1408,9 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t groups = bm / 64 + (ws ? 1 : 0);
     nat_t regs = 0, up = 0, down = 0;
     if (ws) {
-        regs = std::min<nat_t>(255, 16384 / (32 * groups) / 8 * 8);
+        regs = std::min<nat_t>(248, 16384 / (32 * groups) / 8 * 8);
         down = 40;
-        up   = std::min<nat_t>(240, (16384 / 32 - down) / (groups - 1) / 8 * 8);
+        up   = std::max(regs, std::min<nat_t>(240, (regs * groups - down) / (groups - 1) / 8 * 8));
     }
     auto cap = w.driver().arg_nat("gpu", "maxnreg");
     if (cap) regs = *cap;
