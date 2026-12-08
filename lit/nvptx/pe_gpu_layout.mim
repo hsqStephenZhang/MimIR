@@ -1,9 +1,9 @@
 // RUN: rm -f %t.ll %t_dev.ll
 // RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 
-// A linear layer's weight is contiguous along the reduction, which the tree loads fastest; the kernel takes the other layout.
+// Either layout of a linear layer's weight runs through the tree.
 // CHECK-DAG: tile the contraction over (64, 96, 128) on GPU with gpu.simt_run
-// CHECK-DAG: tile the contraction over (64, 128, 96) on GPU with gpu.simt_tiled_kernel_v4
+// CHECK-DAG: tile the contraction over (64, 128, 96) on GPU with gpu.simt_run
 plugin tensor;
 plugin core;
 plugin math;

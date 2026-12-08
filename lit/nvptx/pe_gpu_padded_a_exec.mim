@@ -5,7 +5,7 @@
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
 
 // Rows of 10 weights in rows of 14 step by 1 along K except at 10, 20 and 30, so no run of 4 along K is one load.
-// CHECK: define ptx_kernel void @mapReduceSimtKernel
+// CHECK: define ptx_kernel void @mapReduceTreeKernel
 // CHECK-NOT: load <4 x float>, <4 x float> addrspace(1)*
 // EXEC: padded rows passed
 plugin tensor;

@@ -1,11 +1,8 @@
-// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: rm -f %t.ll %t_dev.ll %t %t3.ll %t3_dev.ll %t3
 // RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/split_ordered_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=TREE
-// RUN: %if system-linux && cuda %{ clang++ -O2 %S/split_ordered_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
-// RUN: %if system-linux && cuda %{ %t2 | %FileCheck %s --check-prefix=EXEC %}
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=AAM
 // RUN: %if system-linux && cuda %{ clang++ -O2 -DTF32 %S/split_ordered_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
@@ -13,25 +10,19 @@
 // A sum without `math.mode.reassoc` keeps its order: no split, no atomics, and no Tensor Core even with TF32.
 // One with it splits its reduction into parts that a second kernel adds in order, so that every run gives the same bits.
 // Only one whose addition also asks for `math.mode.unordered` adds its parts into the output in arrival order.
-// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK:      simt_run ({{.*}}split=16)
 // CHECK:      add the 16 parts of the contraction over (49, 512, 4608) in arrival order
-// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=16)
+// CHECK:      simt_run ({{.*}}split=16)
 // CHECK:      sum the 16 parts of the contraction over (49, 512, 4608) in order
-// CHECK:      simt_tiled_kernel_v4 ({{.*}}split=1)
+// CHECK:      simt_run ({{.*}}split=1)
 // CHECK-NOT:  parts
 // DEV-DAG: define ptx_kernel void @mapReducePartSumKernel
 // DEV-DAG: atomicrmw fadd
-// TREE:      simt_run ({{.*}}split=16)
-// TREE:      add the 16 parts
-// TREE:      simt_run ({{.*}}split=16)
-// TREE:      sum the 16 parts
-// TREE:      simt_run ({{.*}}split=1)
-// TREE-NOT:  parts
 // AAM:      gpu.aam_run ({{.*}}split=16
 // AAM:      add the 16 parts
 // AAM:      gpu.aam_run ({{.*}}split=16
 // AAM:      sum the 16 parts
-// AAM:      simt_tiled_kernel_v4 ({{.*}}split=1)
+// AAM:      simt_run ({{.*}}split=1)
 // AAM-NOT:  parts
 // EXEC: strict: 4 runs identical
 // EXEC: ordered: 4 runs identical

@@ -3,10 +3,10 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_v4_edge_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
 
-// The 4-wide kernel with N a multiple of 4 but not of BN: the last N block's B chunks beyond N are skipped.
+// The 4-wide tree with N a multiple of 4 but not of BN: the last N block's B chunks beyond N are skipped.
 
-// CHECK-DAG: tile the contraction over (64, 100, 64) on GPU with gpu.simt_tiled_kernel_v4 (BM=64, BN=64,
-// CHECK-DAG: tile the contraction over (70, 68, 36) on GPU with gpu.simt_tiled_kernel_v4
+// CHECK-DAG: tile the contraction over (64, 100, 64) on GPU with gpu.simt_run (BM=64, BN=64,
+// CHECK-DAG: tile the contraction over (70, 68, 36) on GPU with gpu.simt_run
 // EXEC: all v4 edge shapes passed
 
 plugin tensor;

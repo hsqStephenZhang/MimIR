@@ -3,7 +3,7 @@
 
 // On the GPU a product that fills a wave of tiles keeps its epilogue, unlike a convolution or a product that splits K.
 // CHECK-NOT: define ptx_kernel void @mapReduceKernel
-// CHECK: define ptx_kernel void @mapReduceSimtKernel
+// CHECK: define ptx_kernel void @mapReduceTreeKernel
 // CHECK-NOT: define ptx_kernel
 
 plugin tensor;

@@ -3,7 +3,7 @@
 
 // With the GPU a convolution runs its pixels as one loop whatever its row length, which the contraction kernel tiles.
 // CHECK-NOT: gpu.simt_reduce_kernel
-// CHECK-DAG: tile the contraction over (1, 8, 12544, 36) on GPU with gpu.simt_tiled_kernel
-// CHECK-DAG: tile the contraction over (1, 8, 1600, 36) on GPU with gpu.simt_tiled_kernel
-// CHECK-DAG: tile the contraction over (1, 8, 400, 36) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (1, 8, 12544, 36) on GPU with gpu.simt_run
+// CHECK-DAG: tile the contraction over (1, 8, 1600, 36) on GPU with gpu.simt_run
+// CHECK-DAG: tile the contraction over (1, 8, 400, 36) on GPU with gpu.simt_run
 // CHECK-NOT: gpu.simt_reduce_kernel

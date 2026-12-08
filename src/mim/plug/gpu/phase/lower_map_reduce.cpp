@@ -1727,8 +1727,8 @@ std::optional<Vector<nat_t>> out_loops(World& w, const btensor::MapRedPost& mr, 
 
 struct SimtPlan {
     nat_t B, M, N, K;
-    nat_t BM, BN, BK, TM, TN, Pad, Dbuf, Split;
-    bool vec4, a_v4, b_v4, b_k4;
+    nat_t BM, BN, BK, TM, TN, Dbuf, Split;
+    bool vec4, b_k4;
     Vector<nat_t> batch_dims;
     Vector<nat_t> out_loops; ///< The loop each output coordinate is.
     bool atomic = false;     ///< The parts of a split add into the output in arrival order.
@@ -1764,8 +1764,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
                                               nat_t rr,
                                               const Vector<nat_t>& out_dims,
                                               bool may_split,
-                                              bool window = false,
-                                              bool tree   = false) {
+                                              bool window = false) {
     auto reject = [&](const char* why) -> std::optional<SimtPlan> {
         w.log().d("gpu.pe-simt skip {}: {}", mr.Sr, why);
         return std::nullopt;
@@ -1838,7 +1837,6 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
     nat_t bk     = w.driver().arg_nat("gpu", "bk").value_or(0);
     nat_t tm     = w.driver().arg_nat("gpu", "tm").value_or(0);
     nat_t tn     = w.driver().arg_nat("gpu", "tn").value_or(0);
-    nat_t pad    = w.driver().arg_nat("gpu", "pad").value_or(1);
     nat_t dbuf   = w.driver().arg_nat("gpu", "dbuf").value_or(1);
     // Split-K adds partial sums into C, so it needs a float sum and no epilogue.
     bool split_ok = bytes == 4 && may_split && math::isa_f(mr.To) && K % 16 == 0;
@@ -1864,8 +1862,7 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
             {32, 64, 4, 4, 0.62},   {32, 32, 4, 4, 0.55},
         };
         Vector<Tile> cands(std::begin(tiles), std::end(tiles));
-        // Only `gpu.simt_run` takes the 128 × 128 tile with 128 work-items of 8 × 16 cells.
-        if (tree && w.driver().arg_nat("gpu", "wide-tile").value_or(1)) cands[0] = {128, 128, 8, 16, 0.89};
+        if (w.driver().arg_nat("gpu", "wide-tile").value_or(1)) cands[0] = {128, 128, 8, 16, 0.89};
         double best = -1;
         for (auto t : cands) {
             if (bytes > 4 && t.bn > 64) continue;
@@ -1910,31 +1907,13 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
         return true;
     };
 
-    bool a_v4 = vec4 && (is_inner_contig(0, ro, K) || steps_flat(w, mr, 0, ro, K));
-    bool b_v4 = vec4 && is_inner_contig(1, n_ax, N);
-    bool b_k4 = vec4 && !b_v4 && is_inner_contig(1, ro, K);
+    bool b_k4 = vec4 && !is_inner_contig(1, n_ax, N) && is_inner_contig(1, ro, K);
 
     if (auto s = w.driver().arg_nat("gpu", "split-k")) split = *s;
     if (!vec4 || !split_ok || split == 0 || K % (bk * split) != 0) split = 1;
 
-    auto plan = SimtPlan{B,
-                         M,
-                         N,
-                         K,
-                         bm,
-                         bn,
-                         bk,
-                         tm,
-                         tn,
-                         pad,
-                         dbuf,
-                         split,
-                         vec4,
-                         a_v4,
-                         b_v4,
-                         b_k4,
-                         std::move(batch_dims),
-                         std::move(*loops)};
+    auto plan
+        = SimtPlan{B, M, N, K, bm, bn, bk, tm, tn, dbuf, split, vec4, b_k4, std::move(batch_dims), std::move(*loops)};
     // Partial sums of a split reduction add into the output at its loops.
     if (plan.permuted()) plan.Split = 1;
     return plan;
@@ -1956,227 +1935,6 @@ SimtLevels simt_levels(World& w, const SimtPlan& p) {
     // A band of whole tiles only, since every work-group tile of a `Grid` is whole.
     bool band = gr > 1 && gm > gr && gn > gr && gm % gr == 0;
     return {warp ? 4 * p.TM : 0, warp ? 8 * p.TN : 0, band ? gr : 1};
-}
-
-/// Builds a shared-memory + register-tiled SIMT contraction kernel via `gpu.simt_tiled_kernel`.
-Lam* build_simt_kernel(World& w,
-                       const SimtPlan& plan,
-                       const Def* Ro,
-                       const Def* Sr,
-                       const Def* So,
-                       const Mapped& ins,
-                       const Def* Tis,
-                       const Def* To,
-                       const Def* init,
-                       Lam* global_comb,
-                       const Mapped& post_ins,
-                       Lam* global_post,
-                       const Def* out_dptr,
-                       const Grid& grid) {
-    auto nis        = ins.n();
-    auto nps        = post_ins.n();
-    auto ro         = plan.batch_dims.size() + 2;
-    auto nloops_nat = ro + 1;
-    auto n          = w.lit_nat(nloops_nat);
-
-    auto global_ty = w.annex<gpu::GlobalM>();
-    auto shared_ty = w.annex<gpu::SharedM>();
-    auto const_ty  = w.annex<gpu::ConstM>();
-    auto local_ty  = w.annex<gpu::LocalM>();
-    auto nat_ty    = w.type_nat();
-    auto i64_ty    = w.type_i64();
-    auto [Ta, Tb]  = Tis->projs<2>();
-    auto parts     = Parts{w, plan.atomic ? 1 : plan.Split, plan.B, plan.K / plan.Split};
-    auto So_w      = parts.shape(So, ro);
-
-    DefVec arg_tys(nis + nps + 1);
-    for (size_t i = 0; i != nis; ++i)
-        arg_tys[i] = ins.dptrs[i]->type();
-    for (size_t j = 0; j != nps; ++j)
-        arg_tys[nis + j] = post_ins.dptrs[j]->type();
-    arg_tys[nis + nps] = out_dptr->type();
-
-    auto kernel
-        = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
-                         w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set("mapReduceSimtKernel");
-    auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
-
-    DefVec k_dptrs(nis);
-    for (size_t i = 0; i != nis; ++i)
-        k_dptrs[i] = k_args->proj(nis + nps + 1, i);
-    DefVec k_post_dptrs(nps);
-    for (size_t j = 0; j != nps; ++j)
-        k_post_dptrs[j] = k_args->proj(nis + nps + 1, nis + j);
-    auto k_out_dptr = k_args->proj(nis + nps + 1, nis + nps);
-
-    auto m_lit = w.lit_nat(plan.M);
-    auto n_lit = w.lit_nat(plan.N);
-    auto k_lit = w.lit_nat(plan.K);
-
-    auto to_idx = [&](const Def* size, const Def* nat_val) {
-        return w.call(core::conv::u, size, w.call<core::bitcast>(i64_ty, nat_val));
-    };
-
-    auto make_reader = [&](size_t slot, const Def* elem_ty, bool is_a, const char* name) -> Lam* {
-        auto lam = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, elem_ty}))->set(name);
-        auto [rm, rbatch, r0, r1] = lam->vars<4>();
-        auto [part, rb]           = parts.of(rbatch);
-        auto [bm, bcoords]        = unflatten_index(w, w.call<core::bitcast>(i64_ty, rb), plan.batch_dims, rm);
-        DefVec iters_v            = bcoords;
-        if (is_a) {
-            iters_v.push_back(to_idx(m_lit, r0));
-            iters_v.push_back(w.lit_idx(plan.N, 0));
-            iters_v.push_back(to_idx(k_lit, parts.k(part, r1)));
-        } else {
-            iters_v.push_back(w.lit_idx(plan.M, 0));
-            iters_v.push_back(to_idx(n_lit, r1));
-            iters_v.push_back(to_idx(k_lit, parts.k(part, r0)));
-        }
-        auto [mc_mem, coords]
-            = btensor::op_affine_map(ins.maps[slot], ins.rs[slot], n, Sr, ins.ss[slot], w.tuple(iters_v), bm)
-                  ->projs<2>();
-        auto ld = w.call<mem::load>(Defs{mc_mem, mem::op_lea_tuple(k_dptrs[slot], *Shape(coords).fold(ins.ss[slot]))});
-        lam->set(true, ld);
-        return lam;
-    };
-
-    auto read_a = make_reader(0, Ta, true, "readA");
-    auto read_b = make_reader(1, Tb, false, "readB");
-
-    auto write_c = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, To}, global_ty)->set("writeC");
-    auto [wm, wbatch, wm_nat, wn_nat, wacc] = write_c->vars<5>();
-    auto [wpart, wb]                        = parts.of(wbatch);
-    auto [wbm, wbcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb), plan.batch_dims, wm);
-    DefVec wcoords_v     = wbcoords;
-    wcoords_v.push_back(to_idx(m_lit, wm_nat));
-    wcoords_v.push_back(to_idx(n_lit, wn_nat));
-    auto write_coords = w.tuple(wcoords_v);
-
-    auto pcur = wbm;
-    DefVec post_elems(nps);
-    for (size_t j = 0; j != nps; ++j) {
-        auto [pc_mem, pcoords]
-            = btensor::op_affine_map(post_ins.maps[j], post_ins.rs[j], Ro, So, post_ins.ss[j], write_coords, pcur)
-                  ->projs<2>();
-        auto [rd_mem, rd_val]
-            = w.call<mem::load>(Defs{pc_mem, mem::op_lea_tuple(k_post_dptrs[j], *Shape(pcoords).fold(post_ins.ss[j]))})
-                  ->projs<2>();
-        pcur          = rd_mem;
-        post_elems[j] = rd_val;
-    }
-    auto [post_mem, elem_post]
-        = w.app(cps::op_cps2ds_dep(global_post), w.tuple({pcur, wacc, w.tuple(post_elems)}))->projs<2>();
-    auto out_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(parts.dst(wpart, wcoords_v))).fold(So_w));
-    if (plan.atomic)
-        write_c->set(true, w.app(w.app(w.annex<gpu::atomic_add>(), {To, w.annex<gpu::addr_space_global>()}),
-                                 {post_mem, out_ptr, elem_post}));
-    else
-        write_c->set(true, w.call<mem::store>(Defs{post_mem, out_ptr, elem_post}));
-
-    auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
-    auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
-
-    const Def* fin_pair;
-    if (plan.vec4) {
-        auto global_as = w.annex<gpu::addr_space_global>();
-        auto make_reader4
-            = [&](size_t slot, const Def* elem_ty, bool is_a, bool contig, Lam* scalar_rd, const char* name) -> Lam* {
-            auto arr4 = w.arr(4, elem_ty);
-            auto lam  = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty}, w.sigma({global_ty, arr4}))->set(name);
-            auto [rm, rbatch, r0, r1] = lam->vars<4>();
-            if (contig) {
-                auto [part, rb]    = parts.of(rbatch);
-                auto [bm, bcoords] = unflatten_index(w, w.call<core::bitcast>(i64_ty, rb), plan.batch_dims, rm);
-                DefVec iters_v     = bcoords;
-                if (is_a) {
-                    iters_v.push_back(to_idx(m_lit, r0));
-                    iters_v.push_back(w.lit_idx(plan.N, 0));
-                    iters_v.push_back(to_idx(k_lit, parts.k(part, r1)));
-                } else {
-                    iters_v.push_back(w.lit_idx(plan.M, 0));
-                    iters_v.push_back(to_idx(n_lit, r1));
-                    iters_v.push_back(to_idx(k_lit, parts.k(part, r0)));
-                }
-                auto [mc_mem, coords]
-                    = btensor::op_affine_map(ins.maps[slot], ins.rs[slot], n, Sr, ins.ss[slot], w.tuple(iters_v), bm)
-                          ->projs<2>();
-                auto base_ptr = mem::op_lea_tuple(k_dptrs[slot], *Shape(coords).fold(ins.ss[slot]));
-                auto vld      = w.app(w.app(w.annex<gpu::vload4>(), {elem_ty, global_as}), {mc_mem, base_ptr});
-                lam->set(true, vld);
-            } else {
-                const Def* cm = rm;
-                DefVec vals(4);
-                for (nat_t l = 0; l != 4; ++l) {
-                    auto c1        = l == 0 ? r1 : w.call(core::nat::add, Defs{r1, w.lit_nat(l)});
-                    auto [nm, val] = w.app(scalar_rd, Defs{cm, rbatch, r0, c1})->projs<2>();
-                    cm             = nm;
-                    vals[l]        = val;
-                }
-                lam->set(true, w.tuple({cm, w.tuple(vals)}));
-            }
-            return lam;
-        };
-
-        auto read_a4 = make_reader4(0, Ta, true, plan.a_v4, read_a, "readA4");
-        auto read_b4 = make_reader4(1, Tb, false, plan.b_v4, read_b, "readB4");
-
-        // Check whether global_post is the identity `return (m, acc)` so we can emit direct `vstore4`.
-        bool post_is_id = is_identity_post(global_post, nps);
-
-        auto arr4_o   = w.arr(4, To);
-        auto write_c4 = w.mut_lam(Defs{global_ty, nat_ty, nat_ty, nat_ty, arr4_o}, global_ty)->set("writeC4");
-        auto [wm4, wb4, wr4, wc0, wv4] = write_c4->vars<5>();
-        if (plan.atomic) {
-            auto [wbm4, wbcoords4] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wb4), plan.batch_dims, wm4);
-            const Def* cm          = wbm4;
-            for (nat_t l = 0; l != 4; ++l) {
-                DefVec coords = wbcoords4;
-                coords.push_back(to_idx(m_lit, wr4));
-                coords.push_back(to_idx(n_lit, l == 0 ? wc0 : w.call(core::nat::add, Defs{wc0, w.lit_nat(l)})));
-                auto ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(coords)).fold(So));
-                cm       = w.app(w.app(w.annex<gpu::atomic_add>(), {To, global_as}), {cm, ptr, wv4->proj(4, l)});
-            }
-            write_c4->set(true, cm);
-        } else if (post_is_id) {
-            auto [wpart4, wbb4]    = parts.of(wb4);
-            auto [wbm4, wbcoords4] = unflatten_index(w, w.call<core::bitcast>(i64_ty, wbb4), plan.batch_dims, wm4);
-            DefVec wcoords4        = wbcoords4;
-            wcoords4.push_back(to_idx(m_lit, wr4));
-            wcoords4.push_back(to_idx(n_lit, wc0));
-            auto base_ptr = mem::op_lea_tuple(k_out_dptr, *Shape(w.tuple(parts.dst(wpart4, wcoords4))).fold(So_w));
-            auto vst      = w.app(w.app(w.annex<gpu::vstore4>(), {To, global_as}), {wbm4, base_ptr, wv4});
-            write_c4->set(true, vst);
-        } else {
-            const Def* cm = wm4;
-            for (nat_t l = 0; l != 4; ++l) {
-                auto col = l == 0 ? wc0 : w.call(core::nat::add, Defs{wc0, w.lit_nat(l)});
-                cm       = w.app(write_c, Defs{cm, wb4, wr4, col, wv4->proj(4, l)});
-            }
-            write_c4->set(true, cm);
-        }
-
-        const Def* simt = w.annex<gpu::simt_tiled_kernel_v4>();
-        simt            = w.app(simt, {Ta, Tb, To});
-        simt = w.app(simt, {w.lit_nat(parts.n * plan.B), m_lit, n_lit, w.lit_nat(plan.K / parts.n), w.lit_nat(plan.BM),
-                            w.lit_nat(plan.BN), w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN),
-                            w.lit_nat(plan.Pad), w.lit_nat(plan.Dbuf), w.lit_nat(parts.n > 1 ? 1 : plan.Split)});
-        simt = w.app(simt, {init, global_comb});
-        simt = w.app(simt, {read_a4, read_b4, read_a, read_b, write_c4, write_c});
-        fin_pair = w.app(simt, {k_global, k_shared, group_nat, item_nat});
-    } else {
-        const Def* simt = w.annex<gpu::simt_tiled_kernel>();
-        simt            = w.app(simt, {Ta, Tb, To});
-        simt     = w.app(simt, {w.lit_nat(plan.B), m_lit, n_lit, k_lit, w.lit_nat(plan.BM), w.lit_nat(plan.BN),
-                                w.lit_nat(plan.BK), w.lit_nat(plan.TM), w.lit_nat(plan.TN), w.lit_nat(plan.Pad)});
-        simt     = w.app(simt, {init, global_comb});
-        simt     = w.app(simt, {read_a, read_b, write_c});
-        fin_pair = w.app(simt, {k_global, k_shared, group_nat, item_nat});
-    }
-    auto [fin_global, fin_shared] = fin_pair->projs<2>();
-
-    kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
-    return kernel;
 }
 
 bool mentions_def(const Def* root, const Def* target, DefSet& seen) {
@@ -4319,14 +4077,10 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         kernel
             = build_tc_kernel(w, *tc_plan, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, post_map, global_post, dst, grid);
     } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split);
-               // Measured: the tree loads a second input that is contiguous along the reduction twice as fast as the
-               // kernel.
                // Measured: a tile of a single row (a depthwise convolution) is slower than a thread per cell.
-               plan
-               && (pe_tree == 2 || (tree && (!plan->permuted() || plan->M >= 16))
-                   || (pe_tree == 0 && ((plan->permuted() && plan->M >= 16) || plan->b_k4)))) {
+               plan && (pe_tree == 2 || !plan->permuted() || plan->M >= 16 || plan->b_k4)) {
         {
-            auto p  = *plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split, false, true);
+            auto p  = *plan;
             auto lv = simt_levels(w, p);
             log().i("tile the contraction over {} on GPU with gpu.simt_run (BM={}, BN={}, BK={}, TM={}, TN={}, "
                     "WM={}, WN={}, GM={}, split={})",
@@ -4379,17 +4133,6 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
         }
     }
     if (kernel) {
-    } else if (auto plan = plan_simt_contraction(w, mr, nis_n, ro, rr, out_dims, may_split);
-               plan && !plan->permuted()) {
-        log().i("tile the contraction over {} on GPU with gpu.simt_tiled_kernel{} (BM={}, BN={}, BK={}, TM={}, TN={}, "
-                "dbuf={}, split={})",
-                Sr, plan->vec4 ? "_v4" : "", plan->BM, plan->BN, plan->BK, plan->TM, plan->TN, plan->Dbuf, plan->Split);
-        plan->atomic = plan->Split > 1 && order == 2;
-        auto dst     = split_dst(plan->Split, plan->atomic);
-        grid         = plan->grid();
-        kernel       = build_simt_kernel(
-            w, *plan, mr.Ro, Sr, mr.So, Mapped{in_desc.rs, in_desc.ss, in_dptrs, in_desc.maps}, mr.Tis, mr.To, mr.init,
-            global_comb, Mapped{post_desc.rs, post_desc.ss, post_dptrs, post_desc.maps}, global_post, dst, grid);
     } else if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
                auto loops = ro != 0 && w.driver().arg_nat("gpu", "cell-tree").value_or(1)
                               ? out_loops(w, mr, ro, rn)

@@ -5,7 +5,7 @@
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
 
 // Weights read along their flattened window, as a convolution's, are contiguous and load 4 at a time; N = 99 keeps the other input scalar.
-// CHECK: define ptx_kernel void @mapReduceSimtKernel
+// CHECK: define ptx_kernel void @mapReduceTreeKernel
 // CHECK: load <4 x float>, <4 x float> addrspace(1)*
 // EXEC: reshaped weights passed
 plugin tensor;

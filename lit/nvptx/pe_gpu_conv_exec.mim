@@ -6,7 +6,7 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/../tensor/pe_cpu_conv_aux.cpp %t_tree.ll -lcuda -o %t_tree -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t_tree %}
 
-// CHECK-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (2, 11, 221, 45) on GPU with gpu.simt_run
 // A grouped convolution permutes its output loops, which only a tree kernel writes; its tiles here are too low for one by default.
 // Its addition does not reassociate, so no work-items share a cell, and a work-item per cell folds it.
 

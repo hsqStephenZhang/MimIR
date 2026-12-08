@@ -9,7 +9,7 @@
 // CHECK-DAG: tile the tf32 contraction over (1, 24, 81, 144) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B, split=2
 // CHECK-DAG: tile the tf32 contraction over (2, 48, 90, 32) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1), gathering B{{$}}
 // A window of 27 elements is no whole number of 16-byte chunks.
-// CHECK-DAG: tile the contraction over (1, 16, 400, 27) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (1, 16, 400, 27) on GPU with gpu.simt_run
 // CHECK-DAG: tile the tf32 contraction over (64, 72, 40) on GPU with gpu.tc_tiled_kernel_m16n8k16 (BM=32, BN=32, BK=8, WY=1, WX=2, Stages=4, b_k_major=1){{$}}
 // NOGATHER-NOT: gathering B
 

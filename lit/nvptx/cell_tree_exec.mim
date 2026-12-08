@@ -39,7 +39,6 @@
 // REDDEV: shfl.sync.bfly
 
 // ALL-NOT: gpu.simt_reduce_kernel
-// ALL-NOT: gpu.simt_tiled_kernel
 // ALL: llvm-extract --rfunc='^(mapReduceCellTreeKernel|padTreeKernel|concatTreeKernel)_'
 // ALL: opt -mtriple=nvptx64-nvidia-cuda -passes="function({{.*}}loop-unroll),default<O2>,nvvm-reflect"
 // ALLDEV-NOT: @mapReduceKernel

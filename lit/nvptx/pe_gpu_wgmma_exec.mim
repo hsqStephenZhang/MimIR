@@ -27,7 +27,7 @@
 
 // A combiner that reads A through `g` with `g 0 = 0` maps each landed A tile in shared memory; `max (a, 1)` does not qualify.
 // CHECK-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=3, b_k_major=0, prologue on A)
-// CHECK-DAG: tile the contraction over (130, 128, 136) on GPU with gpu.simt_tiled_kernel
+// CHECK-DAG: tile the contraction over (130, 128, 136) on GPU with gpu.simt_run
 // A separate pointwise producer of A is fused into the product when its own pass would cost more than the tile map.
 // CHECK-DAG: tile the f16 contraction over (768, 128, 128) on GPU with gpu.tc_wgmma_kernel (BM=64, BN=128, BK=64, Stages=2, b_k_major=0, prologue on A)
 
