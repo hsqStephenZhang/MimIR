@@ -13,7 +13,7 @@
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t4.ll -lcuda -o %t4 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t4 %}
 
-// CHECK-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
+// CHECK-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=4, b_k_major=0)
 // CHECK-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
 // CHECK-DAG: tile the f16 contraction over ‹3; 128› on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=2, b_k_major=1)
 // CHECK-DAG: tile the f16 contraction over (141, 152, 136) on GPU with gpu.aam_run (BM=64, BN=128, BK=64, Stages=3, b_k_major=0)
@@ -34,7 +34,7 @@
 // A persistent kernel on one SM runs every tile in turn on one ring.
 // PERSIST-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=128, BN=256, BK=64, Stages=4, b_k_major=0, warp-specialized, persistent over 1 CTAs)
 
-// WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
+// WG2-DAG: tile the f16 contraction over ‹3; i8› on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=4, b_k_major=0)
 // WG2-DAG: tile the bf16 contraction over (128, 128, 192) on GPU with gpu.aam_run (BM=128, BN=128, BK=64, Stages=3, b_k_major=0)
 
 // DEV-DAG: define ptx_kernel void @mapReduceAamWgmmaKernel

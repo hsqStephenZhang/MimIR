@@ -1429,8 +1429,13 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     nat_t bytes_per_stage = (bm + bn) * 128 + 16;
     nat_t max_stages      = std::max<nat_t>(1, (224 * 1024) / bytes_per_stage);
     nat_t k_tiles         = (K + bk - 1) / bk;
-    // Keep 2-3 CTAs/SM resident in H200's 228 KiB SMEM for <= 128x128 tiles; use 4 stages on 1-CTA/SM tiles.
-    nat_t pref_stages = (bm + bn <= 256) ? 3 : 4;
+    nat_t tiles           = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
+    nat_t sms             = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
+    // An SM of an H200 holds as many of the grid's work-groups as it gets, as far as 228 KiB of shared memory fit them
+    // at 3 stages each, and gives each at most 4 stages, which hide a copy best (measured).
+    nat_t smem_sm     = 228 * 1024;
+    nat_t resident    = std::max<nat_t>(1, std::min((tiles + sms - 1) / sms, smem_sm / (3 * bytes_per_stage)));
+    nat_t pref_stages = std::min<nat_t>(4, smem_sm / (resident * bytes_per_stage));
     // `gpu.ring_fold` needs two slots even for a single K tile.
     if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
     // A persistent ring runs on across tiles, so its slots stay literal only if a tile's blocks fill whole turns.
@@ -1443,8 +1448,7 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
 
     if (ws && (bm / 64 + 1) * 128 > 1024) return reject("ws_threads");
-    nat_t tiles = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
-    nat_t ctas  = persistent ? std::min<nat_t>(tiles, w.driver().arg_nat("gpu", "sms").value_or(132)) : 0;
+    nat_t ctas = persistent ? std::min(tiles, sms) : 0;
     // The tiles a persistent kernel's work-groups run at the same time share panels in L2 best when they make one group
     // of rows (measured on an H200).
     nat_t group = 8;
