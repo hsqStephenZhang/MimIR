@@ -683,6 +683,8 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
 }
 
 const Def* LowerToMem::mem_after(const Def* old_args, const Def* args) {
+    // A host read of an operand would bring a kernel's result back from the device.
+    if (new_world().driver().is_loaded("gpu")) return fresh_mem();
     auto _ = fe::Restore(anchors_, {});
     auto n = old_args->num_projs();
     for (size_t i = 0; i != n; ++i)
@@ -1300,7 +1302,8 @@ const Def* LowerToMem::lower_pad(const App* app) {
     // `{T, r}` is inferred: `s_in` pins `r`, and `input`'s `buffer.Buf (r, s_in, T)` pins `T`.
     auto [am, dst] = buffer::op_alloc(r, s_out, T, mem_after(app->arg(), w.tuple({input, value})))->projs<2>();
     // A constant pad fills its box like the producer a consumer stages, which writes the interior without a clamp.
-    if (auto tile = tile_of(app); tile && tile->proj(4, 0) == w.lit_tt()) {
+    // A GPU pipeline launches the pad as a kernel instead.
+    if (auto tile = w.driver().is_loaded("gpu") ? nullptr : tile_of(app); tile && tile->proj(4, 0) == w.lit_tt()) {
         auto fill = w.app(w.app(w.app(w.annex<tensor::prod_fill>(), {r, T}), s_out), tile->proj(4, 1));
         return w.app(fill, {am, dst})->proj(2, 1);
     }
