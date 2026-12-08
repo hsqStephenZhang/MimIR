@@ -1,5 +1,5 @@
 // RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log
-// RUN: %mim -VV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %mim -VV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
 // RUN: %FileCheck %s --input-file=%t.log
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_pers_f16_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}

@@ -1,14 +1,14 @@
 // RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log %t3.ll %t3_dev.ll %t3
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
 // RUN: %FileCheck %s --input-file=%t.log
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 -X gpu:attn-bm=32 -X gpu:attn-bn=32 -X gpu:attn-stages=3 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:attn-bm=32 -X gpu:attn-bn=32 -X gpu:attn-stages=3 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
 // RUN: %FileCheck %s --input-file=%t2.log --check-prefix=SMALL
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}
-// RUN: %mim -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 -X gpu:aam-test-red=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
+// RUN: %mim -p opt -p gpu -X gpu:tf32=1 -X gpu:aam-test-red=1 %S/pe_gpu_attn_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll
 // RUN: %FileCheck %s --input-file=%t3_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 -DARGMAX %S/pe_gpu_attn_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 %}

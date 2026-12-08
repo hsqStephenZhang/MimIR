@@ -1,9 +1,9 @@
 // RUN: rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log
-// RUN: %mim -VVV -p opt -p gpu -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
 // RUN: %FileCheck %s --input-file=%t.log
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_wgmma_rows_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
 // RUN: %FileCheck %s --input-file=%t2.log --check-prefix=TF32
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_wgmma_rows_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}

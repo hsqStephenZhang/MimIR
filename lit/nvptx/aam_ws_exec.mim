@@ -1,24 +1,24 @@
 // RUN: rm -rf %t.d && mkdir %t.d && cd %t.d && rm -f %t.ll %t_dev.ll %t %t.log %t2.ll %t2_dev.ll %t2 %t2.log %t3.ll %t3_dev.ll %t3 %t3.log %t4.ll %t4_dev.ll %t4 %t4.log %t5.ll %t5_dev.ll %t5 %t5.log
-// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:aam=1 %S/pe_gpu_wgmma_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 %S/pe_gpu_wgmma_exec.mim -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll > %t.log 2>&1
 // RUN: %FileCheck %s --input-file=%t.log
 // RUN: %FileCheck %s --input-file=%t.log --check-prefix=CERT
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:ws=1 -X gpu:aam=1 %S/pe_gpu_tf32_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:ws=1 %S/pe_gpu_tf32_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll > %t2.log 2>&1
 // RUN: %FileCheck %s --input-file=%t2.log --check-prefix=TF32
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefix=DEV2
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:aam=1 %S/pe_gpu_wgmma_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll > %t3.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:sms=1 %S/pe_gpu_wgmma_exec.mim -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll > %t3.log 2>&1
 // RUN: %FileCheck %s --input-file=%t3.log --check-prefix=PERS
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll > %t4.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 %s -p nvptx -X nvptx:o=%t4.ll -X nvptx:o-dev=%t4_dev.ll > %t4.log 2>&1
 // RUN: %FileCheck %s --input-file=%t4.log --check-prefix=DEEP
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_ws_aux.cpp %t4.ll -lcuda -o %t4 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ timeout 60 %t4 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t5.ll -X nvptx:o-dev=%t5_dev.ll > %t5.log 2>&1
+// RUN: %mim -VVV -p opt -p gpu -X gpu:ws=1 -X gpu:persistent=1 -X gpu:sms=1 %s -p nvptx -X nvptx:o=%t5.ll -X nvptx:o-dev=%t5_dev.ll > %t5.log 2>&1
 // RUN: %FileCheck %s --input-file=%t5.log --check-prefix=DEEP-PERS
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/aam_ws_aux.cpp %t5.ll -lcuda -o %t5 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ timeout 60 %t5 %}

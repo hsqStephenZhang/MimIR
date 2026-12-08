@@ -2702,7 +2702,7 @@ AttnMaps attn_maps(const AttnParts& p) {
                     ext(p.pv, ro2 - 1)};
 }
 
-/// Builds the kernel of a softmax attention over `tc_attn_kernel`, whose operand @p o is kernel argument `slot (o)` at
+/// Builds the kernel of a softmax attention through `gpu.aam_run`, whose operand @p o is kernel argument `slot (o)` at
 /// the strides `strides (o)`, or the constant `value (o)` if not null; the last kernel argument is the output.
 /// @p order is what both contractions permit, as `reduce_order` says.
 Lam* build_attn_kernel(World& w,
@@ -2736,7 +2736,7 @@ Lam* build_attn_kernel(World& w,
     auto kernel
         = w.mut_con(Defs{global_ty, shared_ty, const_ty, local_ty, w.type_idx(grid.n_groups), w.type_idx(grid.n_items),
                          w.sigma(Defs{}), w.sigma(arg_tys), w.cn({global_ty, shared_ty, const_ty, local_ty})})
-              ->set(w.driver().arg_nat("gpu", "aam").value_or(0) != 0 ? "attnAamKernel" : "attnTcKernel");
+              ->set("attnAamKernel");
     auto [k_global, k_shared, k_const, k_local, group_id, item_id, k_shared_ptrs, k_args, k_ret] = kernel->vars<9>();
     auto i32 = [&](const Def* nat_val) {
         return w.call(core::conv::u, w.lit_nat(nat_t(1) << 32), w.call<core::bitcast>(i64_ty, nat_val));
@@ -2826,67 +2826,58 @@ Lam* build_attn_kernel(World& w,
         B *= d;
     auto group_nat = grid.n_groups == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(group_id);
     auto item_nat  = grid.n_items == 1 ? w.lit_nat_0() : w.call<core::idx2nat>(item_id);
-    const Def* tc  = nullptr;
-    if (w.driver().arg_nat("gpu", "aam").value_or(0) != 0) {
-        // The loops are `(b, q, v | t, d)`: the batch as one loop, queries, value columns, keys and the query-key
-        // dimension.
-        // Slot 3 is the scores, which the tree produces from the queries and keys.
-        auto three  = w.lit_nat(3);
-        auto four   = w.lit_nat(4);
-        auto five   = w.lit_nat(5);
-        auto Sr5    = w.tuple({w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Dv), w.lit_nat(am.Lk), w.lit_nat(am.D)});
-        auto at_ty  = w.arr(5, nat_ty);
-        auto ptr_at = [&](Lam* ptr, nat_t r, nat_t c, const char* name) {
-            auto lam = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
-            auto at  = lam->var(2, 1);
-            return lam->set(true, w.app(ptr, {lam->var(2, 0), at->proj(5, 0), at->proj(5, r), at->proj(5, c)}));
-        };
-        auto score_at = w.mut_lam(Defs{global_ty, at_ty, f32}, w.sigma({global_ty, f32}))->set("scoreAt");
-        auto s_at     = score_at->var(3, 1);
-        score_at->set(true, w.app(score, {score_at->var(3, 0), s_at->proj(5, 0), s_at->proj(5, 1), s_at->proj(5, 3),
-                                          score_at->var(3, 2)}));
-        auto write_at = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(2, f32)}, global_ty)->set("writeAt");
-        auto o_at     = write_at->var(3, 1);
-        write_at->set(true, w.app(write, {write_at->var(3, 0), o_at->proj(3, 0), o_at->proj(3, 1), o_at->proj(3, 2),
-                                          write_at->var(3, 2)}));
-        auto pack_ty = w.sigma({w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty})),
-                                w.pi(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))});
-        auto ptr_ty  = w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}));
-        auto outer   = w.tuple({w.lit_nat(1), three, three, w.lit_nat(1)});
-        auto inner   = w.tuple({four, four, w.lit_nat(2), three});
-        auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
-        auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
-        auto cert    = w.app(w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
-                                         {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(),
-                                          w.lit_nat(order), w.lit_nat_0()}),
-                                   slots),
-                             tree);
-        auto mask    = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
-        w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
-        if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
-            cert->blame("gpu.aam_check rejects the certificate of the attention over {}: rules {}", Sr5, *broken)
-                .bail();
-        auto round = w.mut_lam(f32, f32)->set("roundTf32");
-        round->set(true, w.app(w.annex<gpu::round_tf32>(), round->var()));
-        auto red = w.driver().arg_nat("gpu", "aam-test-red").value_or(0) != 0
-                     ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
-                     : w.app(w.annex<gpu::aam_red_softmax>(), exl);
-        tc       = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
-        tc       = w.app(tc, {Sr5, w.lit_nat(1), w.lit_nat_0(), w.lit_ff(), w.lit_nat(order)});
-        tc       = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
-        tc = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
-                        w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
-                                 ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
-                        w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3, 4),
-                        aam_no_write(w, 3, 8)});
-        tc = w.app(tc, {slots, score_at, red});
-        tc = run_tree(w, four, five, tc, 1, tree);
-    } else {
-        tc = w.annex<gpu::tc_attn_kernel>();
-        tc = w.app(tc, {w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Lk), w.lit_nat(am.D), w.lit_nat(am.Dv),
-                        w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
-        tc = w.app(tc, {ptr_q, ptr_k, ptr_v, score, exl, write});
-    }
+    // The loops are `(b, q, v | t, d)`: the batch as one loop, queries, value columns, keys and the query-key
+    // dimension.
+    // Slot 3 is the scores, which the tree produces from the queries and keys.
+    auto three  = w.lit_nat(3);
+    auto four   = w.lit_nat(4);
+    auto five   = w.lit_nat(5);
+    auto Sr5    = w.tuple({w.lit_nat(B), w.lit_nat(am.Lq), w.lit_nat(am.Dv), w.lit_nat(am.Lk), w.lit_nat(am.D)});
+    auto at_ty  = w.arr(5, nat_ty);
+    auto ptr_at = [&](Lam* ptr, nat_t r, nat_t c, const char* name) {
+        auto lam = w.mut_lam(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}))->set(name);
+        auto at  = lam->var(2, 1);
+        return lam->set(true, w.app(ptr, {lam->var(2, 0), at->proj(5, 0), at->proj(5, r), at->proj(5, c)}));
+    };
+    auto score_at = w.mut_lam(Defs{global_ty, at_ty, f32}, w.sigma({global_ty, f32}))->set("scoreAt");
+    auto s_at     = score_at->var(3, 1);
+    score_at->set(true, w.app(score, {score_at->var(3, 0), s_at->proj(5, 0), s_at->proj(5, 1), s_at->proj(5, 3),
+                                      score_at->var(3, 2)}));
+    auto write_at = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(2, f32)}, global_ty)->set("writeAt");
+    auto o_at     = write_at->var(3, 1);
+    write_at->set(true, w.app(write, {write_at->var(3, 0), o_at->proj(3, 0), o_at->proj(3, 1), o_at->proj(3, 2),
+                                      write_at->var(3, 2)}));
+    auto pack_ty = w.sigma({w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, nat_ty})),
+                            w.pi(Defs{global_ty, nat_ty, at_ty}, w.sigma({global_ty, gptr_ty}))});
+    auto ptr_ty  = w.pi(Defs{global_ty, at_ty}, w.sigma({global_ty, gptr_ty}));
+    auto outer   = w.tuple({w.lit_nat(1), three, three, w.lit_nat(1)});
+    auto inner   = w.tuple({four, four, w.lit_nat(2), three});
+    auto tree    = w.app(w.annex<gpu::aam_attn_tree>(), {w.lit_nat(BM), w.lit_nat(BN), w.lit_nat(Stages)});
+    auto slots   = w.app(w.annex<gpu::aam_attn_slots>(), w.lit_tt());
+    auto cert    = w.app(
+        w.app(w.app(w.app(w.annex<gpu::aam_cert>(), {four, five}),
+                    {Sr5, outer, inner, core::op(core::trait::size, f32), w.lit_ff(), w.lit_nat(order), w.lit_nat_0()}),
+              slots),
+        tree);
+    auto mask = w.app(w.app(w.app(w.annex<gpu::aam_check>(), {four, five}), three), cert);
+    w.log().i("gpu.aam certificate of the attention over {}: {}, rules broken: {}", Sr5, cert, mask);
+    if (auto broken = Lit::isa<nat_t>(mask); broken && *broken != 0)
+        cert->blame("gpu.aam_check rejects the certificate of the attention over {}: rules {}", Sr5, *broken).bail();
+    auto round = w.mut_lam(f32, f32)->set("roundTf32");
+    round->set(true, w.app(w.annex<gpu::round_tf32>(), round->var()));
+    auto red      = w.driver().arg_nat("gpu", "aam-test-red").value_or(0) != 0
+                      ? w.app(w.annex<gpu::aam_red_argmax>(), w.tuple())
+                      : w.app(w.annex<gpu::aam_red_softmax>(), exl);
+    const Def* tc = w.app(w.annex<gpu::aam_run>(), {four, f32, three, five});
+    tc            = w.app(tc, {Sr5, w.lit_nat(1), w.lit_nat_0(), w.lit_ff(), w.lit_nat(order)});
+    tc            = w.app(tc, {w.annex<gpu::wgmma_tf32>(), w.annex<gpu::mma_m16n8k8_tf32>()});
+    tc = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
+                    w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
+                             ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
+                    w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3, 4),
+                    aam_no_write(w, 3, 8)});
+    tc = w.app(tc, {slots, score_at, red});
+    tc = run_tree(w, four, five, tc, 1, tree);
     auto [fg, fs] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fg, fs, k_const, k_local});
     return kernel;
@@ -4450,8 +4441,7 @@ const Def* LowerMapReduce::lower_attn(const App* app) {
     nat_t BN     = drv.arg_nat("gpu", "attn-bn").value_or(64);
     nat_t Stages = drv.arg_nat("gpu", "attn-stages").value_or(2);
     auto grid    = Grid{B * ((am.Lq + BM - 1) / BM), BM / 16 * 32, B * am.Lq * am.Dv};
-    log().i("compute the attention over {} with gpu.{} (BM={}, BN={}, Stages={})", mr2.Sr,
-            w.driver().arg_nat("gpu", "aam").value_or(0) != 0 ? "aam_run" : "tc_attn_kernel", BM, BN, Stages);
+    log().i("compute the attention over {} with gpu.aam_run (BM={}, BN={}, Stages={})", mr2.Sr, BM, BN, Stages);
 
     auto arg_tys = DefVec(dptrs.size(), [&](size_t i) { return dptrs[i]->type(); });
     auto order   = std::min(reduce_order(w, comb(parts.qk), parts.qk.To, parts.qk.init),

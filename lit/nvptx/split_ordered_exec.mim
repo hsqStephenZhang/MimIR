@@ -3,7 +3,7 @@
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/split_ordered_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t | %FileCheck %s --check-prefix=EXEC %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=AAM
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=AAM
 // RUN: %if system-linux && cuda %{ clang++ -O2 -DTF32 %S/split_ordered_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 | %FileCheck %s --check-prefix=EXEC %}
 

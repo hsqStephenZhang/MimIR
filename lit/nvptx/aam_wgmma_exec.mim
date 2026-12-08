@@ -5,7 +5,7 @@
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_wgmma_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %S/pe_gpu_tf32_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=TF32
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %S/pe_gpu_tf32_exec.mim -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=TF32
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefix=DEV2
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_tf32_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t2 %}

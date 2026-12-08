@@ -1,8 +1,8 @@
 // RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3 %t4.ll %t4_dev.ll %t4 %t5.ll %t5_dev.ll %t5 %t6.ll %t6_dev.ll %t6
-// RUN: %mim -p opt -p gpu -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefixes=CHECK,WIDE
 // RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefixes=ONLY
-// RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
+// RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefixes=CHECK,WIDE
 // RUN: %FileCheck %s --input-file=%t2_dev.ll --check-prefixes=ONLY
 // RUN: %mim -p opt -p gpu -X gpu:pe-wgmma=0 -X gpu:pe-tree=1 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll

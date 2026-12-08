@@ -1,19 +1,14 @@
-// RUN: rm -f %t.ll %t_dev.ll %t %t2.ll %t2_dev.ll %t2 %t3.ll %t3_dev.ll %t3
+// RUN: rm -f %t.ll %t_dev.ll %t %t3.ll %t3_dev.ll %t3
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll 2>&1 | %FileCheck %s
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 %s -p nvptx -X nvptx:o=%t2.ll -X nvptx:o-dev=%t2_dev.ll 2>&1 | %FileCheck %s --check-prefix=AAM
-// RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t2.ll -lcuda -o %t2 -Wno-override-module %}
-// RUN: %if system-linux && cuda %{ %t2 %}
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:aam=1 -X gpu:attn=0 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=BMM
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:attn=0 %s -p nvptx -X nvptx:o=%t3.ll -X nvptx:o-dev=%t3_dev.ll 2>&1 | %FileCheck %s --check-prefix=BMM
 // RUN: %if system-linux && cuda %{ clang++ -O2 %S/pe_gpu_attn_aux.cpp %t3.ll -lcuda -o %t3 -Wno-override-module %}
 // RUN: %if system-linux && cuda %{ %t3 %}
 
 // The batched matmuls of a 4-D `matmul`, as a frontend reshapes heads and batch into one loop, read the scores through a flat offset.
 // CHECK: fuse attention (4, 100, 64, 100) into one kernel
-// CHECK: compute the attention over (4, 100, 64, 100) with gpu.tc_attn_kernel
-// AAM: fuse attention (4, 100, 64, 100) into one kernel
-// AAM: compute the attention over (4, 100, 64, 100) with gpu.aam_run
+// CHECK: compute the attention over (4, 100, 64, 100) with gpu.aam_run
 // Unfused, both products copy 16-byte chunks of a head out of its wider rows.
 // BMM-NOT: gathering
 // BMM: tile the tf32 contraction over (4, 100, 100, 64) on GPU with gpu.aam_run ({{.*}}b_k_major=1)

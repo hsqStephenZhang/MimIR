@@ -10,8 +10,8 @@
 // RUN: %mim -VVV -p opt -p gpu %s 2>&1 | %FileCheck %s --check-prefix=OFF
 
 // CHECK: fuse attention (2, 2, 100, 64, 100) into one kernel
-// CHECK: compute the attention over (2, 2, 100, 64, 100) with gpu.tc_attn_kernel (BM=64, BN=64, Stages=2)
-// SMALL: compute the attention over (2, 2, 100, 64, 100) with gpu.tc_attn_kernel (BM=32, BN=32, Stages=3)
+// CHECK: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=64, BN=64, Stages=2)
+// SMALL: compute the attention over (2, 2, 100, 64, 100) with gpu.aam_run (BM=32, BN=32, Stages=3)
 // DEV: call { float, float, float, float } @llvm.nvvm.mma.m16n8k8.row.col.tf32
 // OFF-NOT: fuse attention
 

@@ -1,5 +1,5 @@
 // RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 %s 2>&1 | %FileCheck %s
-// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:pe-wgmma=0 -X gpu:aam=1 %s 2>&1 | %FileCheck %s --check-prefix=AAM
+// RUN: %mim -VVV -p opt -p gpu -X gpu:tf32=1 -X gpu:pe-wgmma=0 %s 2>&1 | %FileCheck %s --check-prefix=AAM
 
 // A Tensor Core fuses a multiply-add and reassociates within a step, so only a combiner with `math.mode.contract` and `math.mode.reassoc` gets one;
 // with `contract` alone or no mode, a contraction takes the strict path, TF32 or not.
