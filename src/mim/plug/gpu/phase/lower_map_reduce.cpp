@@ -4,6 +4,8 @@
 #include <cmath>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <map>
 #include <numeric>
 
@@ -1331,6 +1333,164 @@ struct WgmmaPlan {
     const char* dtype() const { return is_tf32 ? "tf32" : is_bf16 ? "bf16" : "f16"; }
 };
 
+/// What an SM of the target holds; the default is an H200.
+struct WgmmaDevice {
+    nat_t sms;
+    nat_t smem_sm    = 228 * 1024;
+    nat_t smem_block = 224 * 1024;
+    nat_t regs_sm    = 65536;
+    nat_t regs_item  = 255;
+    nat_t items      = 1024;
+};
+
+/// The data the default wgmma policy measured on an H200.
+struct WgmmaData {
+    /// A work-item holds `bn / 2` accumulators and at most `regs_extra` registers more, in rounds or not,
+    /// `regs_edge` if tiles at the edge store partly; lit/nvptx/aam_regs.mim checks this register model.
+    nat_t regs_extra = 64;
+    nat_t regs_edge  = 88;
+    /// A k-block's copy costs about the MMAs on `copy_cost` elements of the tile's rows and columns.
+    nat_t copy_cost = 32;
+    /// An SM gets as many work-groups as fit at `share_stages` stages each and gives each at most `best_stages`,
+    /// which hide a copy best.
+    nat_t share_stages = 3;
+    nat_t best_stages  = 4;
+    /// A wgmma narrower than this reads more of shared memory per MMA than the tensor cores take.
+    nat_t min_bn = 128;
+    /// The tile rows a grid's tiles are numbered down, and at most as many as one round of a persistent kernel fills,
+    /// whose tiles share panels in L2 best when they make one group of rows.
+    nat_t group     = 8;
+    nat_t group_max = 16;
+    /// A tile that does well once the grid has as many of it, best first.
+    /// The counts are about two waves and one wave of 132 SMs (measured).
+    std::array<std::array<nat_t, 3>, 3> ladder = {{{128, 256, 256}, {128, 128, 128}, {64, 128, 0}}};
+};
+
+/// A tile of a wgmma contraction, its stages, the work-groups an SM holds at once, and their cost.
+struct WgmmaTile {
+    nat_t bm, bn, st, fit, tiles, k_tiles, cost;
+};
+
+nat_t wgmma_regs(const WgmmaDevice& dev, const WgmmaData& data, nat_t bn, bool edge) {
+    return std::has_single_bit(bn) ? bn / 2 + (edge ? data.regs_edge : data.regs_extra) : dev.regs_item;
+}
+
+/// The tiles of an `M×N×K` contraction that `wgmma` can take (legal) and the SM can run (feasible), narrowed to `bm`,
+/// `bn` and `st` where these are nonzero; `dropped` names the rule that removed each pinned one.
+Vector<WgmmaTile> wgmma_tiles(const WgmmaDevice& dev,
+                              const WgmmaData& data,
+                              nat_t M,
+                              nat_t N,
+                              nat_t K,
+                              nat_t bk,
+                              bool ws,
+                              bool tf32,
+                              nat_t bm,
+                              nat_t bn,
+                              nat_t st,
+                              Vector<std::string>& dropped) {
+    Vector<WgmmaTile> res;
+    // A producer warp frees the two consumer warpgroups' registers for 64×256 accumulators each.
+    auto bms    = ws ? Vector<nat_t>{M >= 128 ? 128u : 64u} : Vector<nat_t>{64, 128, 192, 256};
+    auto bns    = ws ? Vector<nat_t>{N >= 256 ? 256u : N >= 128 ? 128u : 64u} : Vector<nat_t>{64, 128, 192, 256};
+    bool pinned = bm || bn || st;
+    if (bm) bms = {bm};
+    if (bn) bns = {bn};
+    for (auto m : bms)
+        for (auto n : bns) {
+            auto drop = [&](std::string_view rule) {
+                if (pinned) dropped.emplace_back(std::format("{}x{}: {}", m, n, rule));
+            };
+            if (m < 64 || m % 64 != 0 || n < 64 || n > 256 || n % 64 != 0) {
+                drop("illegal: a wgmma tile has multiples of 64 rows and 64 to 256 columns in steps of 64");
+                continue;
+            }
+            if (!bm && (m > 128 || m > M)) continue;
+            if (!bn && (n < data.min_bn || n > N || (tf32 && !std::has_single_bit(n)))) continue;
+            nat_t threads = (m / 64 + (ws ? 1 : 0)) * 128;
+            nat_t regs    = wgmma_regs(dev, data, n, M % m != 0 || N % n != 0);
+            if (threads > dev.items) {
+                drop(std::format("infeasible: more than {} work-items", dev.items));
+                continue;
+            }
+            // A chosen tile spills none of its registers; a pinned one gets an SM's share, as `gpu.aam_run` caps them.
+            if (!ws && !(bm && bn) && threads * regs > dev.regs_sm) {
+                drop("infeasible: the register model exceeds an SM's registers");
+                continue;
+            }
+            nat_t bytes    = (m + n) * 128 + 16;
+            nat_t k_tiles  = (K + bk - 1) / bk;
+            nat_t tiles    = ((M + m - 1) / m) * ((N + n - 1) / n);
+            nat_t resident = std::max<nat_t>(
+                1, std::min((tiles + dev.sms - 1) / dev.sms, dev.smem_sm / (data.share_stages * bytes)));
+            // `gpu.ring_fold` needs two slots even for a single K tile.
+            nat_t s = st ? st
+                         : std::min(std::max<nat_t>(1, dev.smem_block / bytes),
+                                    std::max<nat_t>(
+                                        2, std::min({k_tiles, data.best_stages, dev.smem_sm / (resident * bytes)})));
+            if (s < 2 || s * bytes > dev.smem_block) {
+                drop(std::format("infeasible: {} stages of {} bytes in {} bytes of shared memory", s, bytes,
+                                 dev.smem_block));
+                continue;
+            }
+            nat_t fit
+                = ws ? 1 : std::max<nat_t>(1, std::min(dev.smem_sm / (s * bytes), dev.regs_sm / (threads * regs)));
+            // The busiest SM runs its tiles' MMAs one after the other.
+            nat_t cost = ((tiles + dev.sms - 1) / dev.sms) * (m * n + data.copy_cost * (m + n));
+            res.push_back({m, n, s, fit, tiles, k_tiles, cost});
+        }
+    return res;
+}
+
+/// The default choice: the first tile of the ladder with enough tiles, then the tile of its rows and residency whose
+/// busiest SM does the least work.
+std::optional<WgmmaTile> choose_wgmma_tile(const WgmmaData& data, const Vector<WgmmaTile>& cands) {
+    std::optional<WgmmaTile> best;
+    for (auto [bm, bn, tiles] : data.ladder)
+        for (const auto& t : cands)
+            if (!best && t.bm == bm && t.bn == bn && t.tiles >= tiles) best = t;
+    if (!best) {
+        for (const auto& t : cands)
+            if (!best || t.bm * t.bn > best->bm * best->bn) best = t;
+        return best;
+    }
+    auto base = *best;
+    for (const auto& t : cands)
+        if (t.bm == base.bm && t.fit == base.fit && t.cost < best->cost) best = t;
+    return best;
+}
+
+struct WgmmaPlacement {
+    nat_t ctas;  ///< The work-groups of a persistent kernel, or `0`.
+    nat_t group; ///< The tile rows the tiles are numbered down.
+};
+
+/// A grid of more tiles than the SMs hold at once runs them in rounds on as many work-groups as they hold, if its
+/// rounds are whole turns of the ring or a producer warp feeds it; `dropped` names the rule that removed a pin.
+WgmmaPlacement wgmma_placement(const WgmmaDevice& dev,
+                               const WgmmaData& data,
+                               const WgmmaTile& t,
+                               nat_t N,
+                               bool ws,
+                               std::optional<nat_t> persistent,
+                               std::optional<nat_t> swizzle,
+                               Vector<std::string>& dropped) {
+    nat_t held  = dev.sms * t.fit;
+    bool rounds = ws || t.k_tiles % t.st == 0;
+    if (persistent.value_or(0) && !rounds)
+        dropped.emplace_back(std::format("persistent: illegal: aam_check rule 64 needs rounds of whole turns of the "
+                                         "ring, but {} k-blocks do not fill turns of {} stages",
+                                         t.k_tiles, t.st));
+    nat_t ctas  = rounds && persistent.value_or(t.tiles > held ? 1 : 0) != 0 ? std::min(t.tiles, held) : 0;
+    nat_t group = data.group;
+    if (ctas) {
+        group = 1;
+        while (group * 2 <= std::min(data.group_max, ctas / ((N + t.bn - 1) / t.bn)))
+            group *= 2;
+    }
+    return {ctas, swizzle.value_or(group)};
+}
+
 std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
                                                 const btensor::MapRedPost& mr,
                                                 nat_t nis,
@@ -1396,67 +1556,30 @@ std::optional<WgmmaPlan> plan_wgmma_contraction(World& w,
     if (!b_nn && !b_nt) return reject("b_map_or_shape");
     if (is_tf32 && !b_nt) return reject("tf32_b_not_k_major");
 
-    nat_t bm        = w.driver().arg_nat("gpu", "bm").value_or(0);
-    nat_t bn        = w.driver().arg_nat("gpu", "bn").value_or(0);
-    nat_t st        = w.driver().arg_nat("gpu", "wgmma-stages").value_or(0);
-    bool ws         = w.driver().arg_nat("gpu", "ws").value_or(0) != 0;
-    // A producer warp frees the two consumer warpgroups' registers for 64×256 accumulators each.
-    if (ws && bm == 0 && bn == 0) {
-        bm = M >= 128 ? 128 : 64;
-        bn = N >= 256 ? 256 : N >= 128 ? 128 : 64;
-    }
-    if (bm == 0 && bn == 0) {
-        if (M >= 128 && N >= 256 && ((M + 127) / 128) * ((N + 255) / 256) >= 256) {
-            bm = 128;
-            bn = 256;
-        } else if (M >= 128 && N >= 128 && ((M + 127) / 128) * ((N + 127) / 128) >= 128) {
-            bm = 128;
-            bn = 128;
-        } else if (N >= 128) {
-            bm = 64;
-            bn = 128;
-        } else {
-            bm = 64;
-            bn = 64;
-        }
-    } else {
-        if (bm == 0) bm = M >= 128 ? 128 : 64;
-        if (bn == 0) bn = N >= 128 ? 128 : 64;
-    }
-    if (bm < 64 || bm % 64 != 0 || (bm / 64) * 128 > 1024) return reject("bm");
-    if (bn < 64 || bn > 256 || bn % 64 != 0) return reject("bn");
-
-    nat_t bytes_per_stage = (bm + bn) * 128 + 16;
-    nat_t max_stages      = std::max<nat_t>(1, (224 * 1024) / bytes_per_stage);
-    nat_t k_tiles         = (K + bk - 1) / bk;
-    nat_t tiles           = ((M + bm - 1) / bm) * ((N + bn - 1) / bn);
-    nat_t sms             = std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1);
-    // An SM of an H200 holds as many of the grid's work-groups as it gets, as far as 228 KiB of shared memory fit them
-    // at 3 stages each, and gives each at most 4 stages, which hide a copy best (measured).
-    nat_t smem_sm     = 228 * 1024;
-    nat_t resident    = std::max<nat_t>(1, std::min((tiles + sms - 1) / sms, smem_sm / (3 * bytes_per_stage)));
-    nat_t pref_stages = std::min<nat_t>(4, smem_sm / (resident * bytes_per_stage));
-    // `gpu.ring_fold` needs two slots even for a single K tile.
-    if (st == 0) st = std::min<nat_t>(max_stages, std::max<nat_t>(2, std::min(k_tiles, pref_stages)));
-    if (st < 2 || st * bytes_per_stage > 224 * 1024) return reject("smem_limit");
-
-    if (ws && (bm / 64 + 1) * 128 > 1024) return reject("ws_threads");
-    // A grid of more tiles than the SMs hold at once runs them in rounds on as many work-groups as they hold;
-    // a producer-warp plan's launch takes all registers of an SM.
-    nat_t held      = sms * (ws ? 1 : std::max<nat_t>(1, smem_sm / (st * bytes_per_stage)));
-    bool persistent = w.driver().arg_nat("gpu", "persistent").value_or(tiles > held ? 1 : 0) != 0;
-    nat_t ctas      = persistent ? std::min(tiles, held) : 0;
-    // The tiles a persistent kernel's work-groups run at the same time share panels in L2 best when they make one group
-    // of rows (measured on an H200).
-    nat_t group = 8;
-    if (ctas) {
-        group = 1;
-        while (group * 2 <= std::min<nat_t>(16, ctas / ((N + bn - 1) / bn)))
-            group *= 2;
-    }
-    if (auto g = w.driver().arg_nat("gpu", "swizzle")) group = *g;
+    auto dev  = WgmmaDevice{std::max<nat_t>(w.driver().arg_nat("gpu", "sms").value_or(132), 1)};
+    auto knob = [&](const char* name) { return w.driver().arg_nat("gpu", name).value_or(0); };
+    bool ws   = knob("ws") != 0;
+    auto data = WgmmaData{};
+    Vector<std::string> dropped;
+    auto cands
+        = wgmma_tiles(dev, data, M, N, K, bk, ws, is_tf32, knob("bm"), knob("bn"), knob("wgmma-stages"), dropped);
+    auto tile  = choose_wgmma_tile(data, cands);
+    auto place = tile ? wgmma_placement(dev, data, *tile, N, ws, w.driver().arg_nat("gpu", "persistent"),
+                                        w.driver().arg_nat("gpu", "swizzle"), dropped)
+                      : WgmmaPlacement{0, 0};
+    for (const auto& why : dropped)
+        w.log().w("gpu: a pin of the wgmma contraction over {}x{}x{} is dropped, {}", M, N, K, why);
+    if (!tile) return reject("tile");
+    std::string listed;
+    for (const auto& t : cands)
+        listed += std::format("{}{}x{} s{} fit {} tiles {} cost {}", listed.empty() ? "" : ", ", t.bm, t.bn, t.st,
+                              t.fit, t.tiles, t.cost);
+    w.log().i("wgmma feasible tiles of {}x{}x{} on {} SMs: {}; chosen {}x{} with {} stages, {} resident{}", M, N, K,
+              dev.sms, listed, tile->bm, tile->bn, tile->st, tile->fit,
+              place.ctas ? std::format(", persistent over {} CTAs", place.ctas) : std::string());
     auto rows = lead == 0 ? Vector<nat_t>() : Vector<nat_t>(out_dims.begin(), out_dims.begin() + lead + 1);
-    return WgmmaPlan{M, N, K, bm, bn, st, is_bf16, is_tf32, b_nt, *pro_a, ws, ctas, group, 0, std::move(rows)};
+    return WgmmaPlan{M,    N,      K,  tile->bm,   tile->bn,    tile->st, is_bf16,        is_tf32,
+                     b_nt, *pro_a, ws, place.ctas, place.group, 0,        std::move(rows)};
 }
 
 /// Builds a multi-stage Hopper `TMA + mbarrier + wgmma` contraction kernel via `gpu.aam_run`.

@@ -1,0 +1,38 @@
+// RUN: rm -rf %t.d && mkdir -p %t.d/c64 %t.d/c128 %t.d/c256 %t.d/p64 %t.d/p128 %t.d/p256
+// RUN: cd %t.d/c64 && %mim -p opt -p gpu -X gpu:bm=64 -X gpu:bn=128 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: cd %t.d/c128 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=128 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: cd %t.d/c256 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=256 -X gpu:persistent=0 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: cd %t.d/p64 && %mim -p opt -p gpu -X gpu:bm=64 -X gpu:bn=128 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: cd %t.d/p128 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=128 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: cd %t.d/p256 && %mim -p opt -p gpu -X gpu:bm=128 -X gpu:bn=256 -X gpu:persistent=1 -X gpu:sms=1 -X gpu:wgmma-stages=4 %s -p nvptx -X nvptx:o=g.ll -X nvptx:o-dev=g_dev.ll
+// RUN: for d in c64:128:3 c128:256:1 c256:256:1 p64:128:3 p128:256:1 p256:256:1; do set -- $(echo $d | tr : ' '); cuobjdump -res-usage %t.d/$1/*.cubin | grep -o 'REG:[0-9]*' | awk -F: -v d=$1 -v t=$2 -v f=$3 '{ if (int(65536 / (t * 8 * int(($2 + 7) / 8))) < f) { print d, $0, "leaves fewer than", f, "work-groups"; bad = 1 } } END { exit bad }' || exit 1; done
+// REQUIRES: cuda
+// UNSUPPORTED: roundtrip
+
+// The planner places a wgmma kernel by a register model, `bn / 2` accumulators and 64 registers more per work-item, 88 with partial tiles at the edge, and must not hold more work-groups on an SM than the compiled kernel leaves room for.
+plugin tensor;
+plugin core;
+plugin math;
+
+let F16 = math.F16;
+let F32 = math.F32;
+let ra  = core.nat.add (math.mode.contract, math.mode.reassoc);
+
+fun mac (acc: F32, (a b: F16))@tt: F32 =
+    return (math.arith.add ra (acc, math.arith.mul ra (math.conv.f2f math.f32 a, math.conv.f2f math.f32 b)));
+fun narrow (_: F16, x: F32)@tt: F16 = return (math.conv.f2f math.f16 x);
+
+let id_2d = tensor.proj_map @(2, 2) (0, 1);
+let map_o = tensor.proj_map @(3, 2) (0, 1);
+let map_a = tensor.proj_map @(3, 2) (0, 2);
+let map_b = tensor.proj_map @(3, 2) (2, 1);
+
+extern fun regs_f16 (a: tensor.Tensor 2 (2048, 1024) F16, b: tensor.Tensor 2 (1024, 2048) F16): tensor.Tensor 2 (2048, 2048) F16 =
+    let c = tensor.map_reduce ((2048, 2048), (2048, 2048, 1024)) @((F16, F16), (2, 2), ((2048, 1024), (1024, 2048))) (mac, 0:F32) map_o (map_a, map_b) (a, b);
+    return (tensor.map_reduce ((2048, 2048), (2048, 2048)) @(F32, 2, (2048, 2048)) (narrow, 0:F16) id_2d (id_2d,) c);
+
+extern fun regs_f32 (a: tensor.Tensor 2 (2048, 1024) F16, b: tensor.Tensor 2 (1024, 2048) F16): tensor.Tensor 2 (2048, 2048) F32 =
+    return (tensor.map_reduce ((2048, 2048), (2048, 2048, 1024)) @((F16, F16), (2, 2), ((2048, 1024), (1024, 2048))) (mac, 0:F32) map_o (map_a, map_b) (a, b));
+
+extern fun regs_edge (a: tensor.Tensor 2 (4000, 1024) F16, b: tensor.Tensor 2 (1024, 4056) F16): tensor.Tensor 2 (4000, 4056) F32 =
+    return (tensor.map_reduce ((4000, 4056), (4000, 4056, 1024)) @((F16, F16), (2, 2), ((4000, 1024), (1024, 4056))) (mac, 0:F32) map_o (map_a, map_b) (a, b));
