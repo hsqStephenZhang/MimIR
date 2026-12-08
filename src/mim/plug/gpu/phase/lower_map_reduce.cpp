@@ -1000,16 +1000,15 @@ nat_t sector_cells(const Def* Tp, nat_t n) {
     return 0;
 }
 
-/// The `n`-element vector store into global memory.
-const Def* vstore_n(World& w, nat_t n, const Def* T) {
-    auto st = n == 4 ? w.annex<gpu::vstore4>() : w.annex<gpu::vstore8>();
-    return w.app(st, {T, w.annex<gpu::addr_space_global>()});
+/// The 8-element vector store into global memory.
+const Def* vstore8(World& w, const Def* T) {
+    return w.app(w.annex<gpu::vstore8>(), {T, w.annex<gpu::addr_space_global>()});
 }
 
-/// A `write4`/`write8` of a `gpu.aam_run` over @p ro output loops that never stores @p n cells at once.
-const Def* aam_no_write(World& w, nat_t ro, nat_t n) {
+/// A `write8` of a `gpu.aam_run` over @p ro output loops that never stores 8 cells at once.
+const Def* aam_no_write(World& w, nat_t ro) {
     auto global_ty = w.annex<gpu::GlobalM>();
-    auto lam       = w.mut_lam(Defs{global_ty, w.arr(ro, w.type_nat()), w.arr(n, w.annex<math::F32>())}, global_ty);
+    auto lam       = w.mut_lam(Defs{global_ty, w.arr(ro, w.type_nat()), w.arr(8, w.annex<math::F32>())}, global_ty);
     return lam->set("noWrite")->set(true, lam->var(3, 0));
 }
 
@@ -1256,9 +1255,10 @@ Lam* build_tc_kernel(World& w,
     auto out_at   = write_at->var(3, 1);
     write_at->set(true, w.app(write_c2, {write_at->var(3, 0), out_at->proj(3, 0), out_at->proj(3, 1),
                                          out_at->proj(3, 2), write_at->var(3, 2)}));
-    auto wide    = plan.atomic ? 0 : sector_cells(Tp, plan.N);
-    auto write_n = [&](nat_t n) -> const Def* {
-        if (n != wide) return aam_no_write(w, 3, n);
+    auto wide   = plan.atomic ? 0 : sector_cells(Tp, plan.N);
+    auto write8 = [&]() -> const Def* {
+        constexpr nat_t n = 8;
+        if (n != wide) return aam_no_write(w, 3);
         auto lam        = w.mut_lam(Defs{global_ty, w.arr(3, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
         auto [m, at, v] = lam->vars<3>();
         auto [b, r, c]  = at->projs<3>();
@@ -1270,7 +1270,7 @@ Lam* build_tc_kernel(World& w,
             auto [nm, pl, el] = w.app(cell_c, {cm, b, r, col, v->proj(n, l)})->projs<3>();
             cm = nm, es[l] = el, p0 = l == 0 ? pl : p0;
         }
-        return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, p0, w.tuple(es)}));
+        return lam->set(true, w.app(vstore8(w, Tp), {cm, p0, w.tuple(es)}));
     };
     auto pack  = w.tuple({pre_at, elem_at});
     auto outer = w.tuple({w.lit_nat_1(), w.lit_nat(plan.b_k_major ? 2 : 3)});
@@ -1300,8 +1300,7 @@ Lam* build_tc_kernel(World& w,
     tc = w.app(tc, {w.bot(w.arr(2, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                     w.tuple({ptr_at(ptr_a, 1, 3, "ptrAAt"),
                              ptr_at(ptr_b, plan.b_k_major ? 2 : 3, plan.b_k_major ? 3 : 2, "ptrBAt")}),
-                    w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write_n(4),
-                    write_n(8)});
+                    w.tuple({w.bot(pack->type()), pack}), outer, inner, id, write_at, w.lit_nat(wide), write8()});
     tc = w.app(tc, aam_sum(w, 4, slots));
     tc = run_tree(w, two, four, tc, 1, tree);
     auto [fin_global, fin_shared] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -1778,9 +1777,10 @@ Lam* build_wgmma_kernel(World& w,
     auto out_at       = write_at->var(3, 1);
     write_at->set(true,
                   w.app(write_c2, {write_at->var(3, 0), out_at->proj(2, 0), out_at->proj(2, 1), write_at->var(3, 2)}));
-    auto wide    = sector_cells(Tp, plan.N);
-    auto write_n = [&](nat_t n) -> const Def* {
-        if (n != wide) return aam_no_write(w, 2, n);
+    auto wide   = sector_cells(Tp, plan.N);
+    auto write8 = [&]() -> const Def* {
+        constexpr nat_t n = 8;
+        if (n != wide) return aam_no_write(w, 2);
         auto lam        = w.mut_lam(Defs{global_ty, w.arr(2, nat_ty), w.arr(n, To)}, global_ty)->set("writeVAt");
         auto [m, at, v] = lam->vars<3>();
         auto [r, c]     = at->projs<2>();
@@ -1791,13 +1791,13 @@ Lam* build_wgmma_kernel(World& w,
             auto [nm, el] = w.app(cell_c, {cm, r, col, v->proj(n, l)})->projs<2>();
             cm = nm, es[l] = el;
         }
-        return lam->set(true, w.app(vstore_n(w, n, Tp), {cm, out_ptr(r, c), w.tuple(es)}));
+        return lam->set(true, w.app(vstore8(w, Tp), {cm, out_ptr(r, c), w.tuple(es)}));
     };
     const Def* wg = w.app(w.annex<gpu::aam_run>(), {two, Ta, two, three});
     wg            = w.app(wg, {Sr, w.lit_nat(plan.group), w.lit_nat(plan.ctas), w.lit_ff(), w.lit_nat(plan.order)});
     wg            = w.app(wg, {wgmma_op, mma_op});
     wg = w.app(wg, {w.tuple({k_map_a, k_map_b}), w.bot(w.arr(2, ptr_ty)), w.bot(w.arr(2, pack_ty)), outer, inner, pro,
-                    write_at, w.lit_nat(wide), write_n(4), write_n(8)});
+                    write_at, w.lit_nat(wide), write8()});
     wg = w.app(wg, aam_sum(w, 3, slots));
     wg = run_tree(w, two, three, wg, 1, tree);
     auto [fin_global, fin_shared] = w.app(wg, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -1852,6 +1852,74 @@ bool is_identity_post(Lam* post, nat_t nps) {
         return rm == pm && rv == pacc;
     }
     return false;
+}
+
+/// A SIMT contraction tile of `bm × bn` cells, `tm × tn` of them per work-item.
+struct SimtTile {
+    nat_t bm, bn, tm, tn;
+    double eff;     ///< Fraction of cuBLAS a full grid of this tile reaches.
+    nat_t resident; ///< Work-groups of this tile an SM holds at once, by their registers and shared memory.
+};
+
+/// Measured SIMT contraction policy data of a device.
+struct SimtDevice {
+    std::array<SimtTile, 6> tiles;
+    double item_rate;  ///< Share of an SM's peak that one work-item reaches while the SM has issue slots to spare.
+    double split_rate; ///< Share of the speed left after zeroing C and adding partial sums atomically.
+};
+
+/// H200: `eff` at 4096³, `resident` from the 1024³ kernels, `split_rate` at 1024³, `item_rate` from 120 work-groups of
+/// 128 × 128 × 112 on 132 SMs, where 128 work-items of 8 × 16 cells took 1.78 times as long as 256 of 8 × 8.
+constexpr SimtDevice simt_h200 = {
+    {{{128, 128, 8, 16, 0.89, 2},
+      {128, 128, 8, 8, 0.86, 1},
+      {64, 128, 4, 8, 0.76, 2},
+      {64, 64, 4, 4, 0.64, 3},
+      {32, 64, 4, 4, 0.62, 7},
+      {32, 32, 4, 4, 0.55, 14}}},
+    0.0038,
+    0.85,
+};
+
+struct SimtTiling {
+    nat_t bm, bn, tm, tn, split;
+};
+
+/// The tile of @p dev and the split of K by @p pick_split that finish a `B × M × N` contraction of @p bytes cells
+/// soonest on @p sms SMs.
+/// An SM runs at a tile's `eff` or at what its resident work-items reach at `item_rate` each, whichever is less.
+/// Unless @p wide, tiles of more than 64 cells per work-item do not compete.
+template<class PickSplit>
+SimtTiling choose_simt_tile(const SimtDevice& dev,
+                            nat_t B,
+                            nat_t M,
+                            nat_t N,
+                            nat_t bytes,
+                            nat_t sms,
+                            bool wide,
+                            PickSplit pick_split) {
+    SimtTiling best_t{};
+    double best = -1, best_fill = -1;
+    for (auto t : dev.tiles) {
+        if ((bytes > 4 && t.bn > 64) || (!wide && t.tm * t.tn > 64)) continue;
+        nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
+        nat_t s     = pick_split(blocks);
+        nat_t items = (t.bm / t.tm) * (t.bn / t.tn);
+        auto rate   = [&](nat_t groups) { return std::min(t.eff, double(groups * items) * dev.item_rate); };
+        // The busiest SM runs its work-groups in waves of `resident`.
+        nat_t per_sm = (blocks * s + sms - 1) / sms, waves = per_sm / t.resident, rest = per_sm % t.resident;
+        double time = double(waves * t.resident) / rate(t.resident) + (rest ? double(rest) / rate(rest) : 0.0);
+        double cost = s > 1 ? dev.split_rate : 1.0;
+        // Rows and columns past M and N still load and multiply, which costs less than full tiles (M = 1, 8).
+        cost *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
+        double score = double(blocks * s) / double(sms) / time * cost;
+        // Tiles the model rates equal, such as small ones on SMs with issue slots to spare, go by `eff` and how much of
+        // the SMs their waves fill.
+        double fill = t.eff * double(blocks * s) / double((blocks * s + sms - 1) / sms * sms) * cost;
+        bool tie    = std::abs(score - best) <= 1e-9 * score;
+        if (tie ? fill > best_fill : score > best) best = score, best_fill = fill, best_t = {t.bm, t.bn, t.tm, t.tn, s};
+    }
+    return best_t;
 }
 
 std::optional<SimtPlan> plan_simt_contraction(World& w,
@@ -1949,29 +2017,9 @@ std::optional<SimtPlan> plan_simt_contraction(World& w,
         return s;
     };
     if (bm == 0 && bn == 0 && tm == 0 && tn == 0) {
-        // A bigger tile computes faster per block but leaves SMs idle in a partial last wave.
-        struct Tile {
-            nat_t bm, bn, tm, tn;
-            double eff; // fraction of cuBLAS a full grid of this tile reaches (H200, 4096³)
-        };
-        static constexpr Tile tiles[] = {
-            {128, 128, 8, 8, 0.86}, {64, 128, 4, 8, 0.76}, {64, 64, 4, 4, 0.64},
-            {32, 64, 4, 4, 0.62},   {32, 32, 4, 4, 0.55},
-        };
-        Vector<Tile> cands(std::begin(tiles), std::end(tiles));
-        if (w.driver().arg_nat("gpu", "wide-tile").value_or(1)) cands[0] = {128, 128, 8, 16, 0.89};
-        double best = -1;
-        for (auto t : cands) {
-            if (bytes > 4 && t.bn > 64) continue;
-            nat_t gm = (M + t.bm - 1) / t.bm, gn = (N + t.bn - 1) / t.bn, blocks = B * gm * gn;
-            nat_t s     = pick_split(blocks);
-            nat_t slots = (blocks * s + sms - 1) / sms * sms;
-            // Zeroing C and adding partial sums atomically cost about a sixth (H200, 1024³).
-            double score = t.eff * double(blocks * s) / double(slots) * (s > 1 ? 0.85 : 1.0);
-            // Rows and columns past M and N still load and multiply, which costs less than full tiles (M = 1, 8).
-            score *= std::sqrt(double(M * N) / double(gm * t.bm * gn * t.bn));
-            if (score > best) best = score, bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = s;
-        }
+        bool wide = w.driver().arg_nat("gpu", "wide-tile").value_or(1);
+        auto t    = choose_simt_tile(simt_h200, B, M, N, bytes, sms, wide, pick_split);
+        bm = t.bm, bn = t.bn, tm = t.tm, tn = t.tn, split = t.split;
     }
     if (bm == 0) bm = pick_b(M, bm_cap);
     if (bn == 0) bn = pick_b(N, bn_cap);
@@ -3020,8 +3068,7 @@ Lam* build_attn_kernel(World& w,
     tc = w.app(tc, {w.bot(w.arr(4, w.call<mem::Ptr>(Defs{w.arr(16, i64_ty), global_as}))),
                     w.tuple({ptr_at(ptr_q, 1, 4, "ptrQAt"), ptr_at(ptr_k, 3, 4, "ptrKAt"),
                              ptr_at(ptr_v, 3, 2, "ptrVAt"), w.bot(ptr_ty)}),
-                    w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3, 4),
-                    aam_no_write(w, 3, 8)});
+                    w.bot(w.arr(4, pack_ty)), outer, inner, round, write_at, w.lit_nat_0(), aam_no_write(w, 3)});
     tc = w.app(tc, {slots, score_at, red});
     tc = run_tree(w, four, five, tc, 1, tree);
     auto [fg, fs] = w.app(tc, {k_global, k_shared, group_nat, item_nat})->projs<2>();
@@ -3136,9 +3183,8 @@ Lam* build_cell_kernel(World& w,
     const Def* run = w.annex<gpu::simt_run>();
     run            = w.app(run, {w.lit_nat_1(), T, n, n, T});
     run = w.app(run, {w.lit_nat(grid.total), w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat_1(),
-                      w.lit_ff()});
-    run = w.app(run, {take, w.bot(T), take});
-    run = w.app(run, {rd, w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
+                      w.lit_ff(), take, w.bot(T), take, rd,
+                      w.bot(w.pi(Defs{global_ty, coords_ty}, w.sigma({global_ty, arr4}))), w.lit_ff(), w.lit_tt(),
                       w.lit_nat_0(), wr, wr, w.bot(w.pi(Defs{global_ty, coords_ty, arr4}, global_ty)), w.lit_ff(),
                       w.lit_ff(), w.lit_nat_0()});
     run = w.app(run, tree);
@@ -3902,13 +3948,66 @@ Lam* build_tree_kernel(World& w,
     run            = w.app(run, {w.lit_nat(nis), To, LRo, n, Tis});
     // Measured on H200: loading the next fragments early costs 2–18 % at 1024³ and 512 × 2048 × 8192.
     run = w.app(run, {LSr, w.lit_nat(w.driver().arg_nat("gpu", "pad").value_or(1)), w.lit_nat(vw),
-                      w.lit_bool(w.driver().arg_nat("gpu", "frag-pipe").value_or(0) != 0)});
-    run = w.app(run, {global_comb, init, merge});
-    run = w.app(run, {w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
+                      w.lit_bool(w.driver().arg_nat("gpu", "frag-pipe").value_or(0) != 0), global_comb, init, merge,
+                      w.tuple(reads), w.tuple(reads4), w.tuple(v4), w.tuple(deps), w.tuple(inner), write, accum, write4,
                       w.lit_bool(accum_ok), w.lit_bool(w4ok), w.lit_nat(reduce_order(w, global_comb, To, init))});
     run = run_tree(w, w.lit_nat(nis), n, run, 0, tree);
     auto [fin_global, fin_shared] = w.app(run, {k_global, k_shared, group_nat, item_nat})->projs<2>();
     kernel->app(true, k_ret, Defs{fin_global, fin_shared, k_const, k_local});
+    return kernel;
+}
+
+/// build_tree_kernel, shared with an earlier kernel of @p memo built from alpha-equal inputs.
+Lam* shared_tree_kernel(fe::Vector<std::pair<DefVec, Lam*>>& memo,
+                        World& w,
+                        const Def* tree,
+                        const Grid& grid,
+                        nat_t rn,
+                        const Def* Ro,
+                        const Def* Sr,
+                        const Def* So,
+                        const Mapped& ins,
+                        const Def* Tis,
+                        const Def* To,
+                        const Def* init,
+                        Lam* global_comb,
+                        const Def* merge,
+                        const Mapped& post_ins,
+                        Lam* global_post,
+                        const Def* out_dptr,
+                        bool accum_ok,
+                        nat_t vw,
+                        const Vector<nat_t>& loops,
+                        const char* name          = "mapReduceTreeKernel",
+                        bool flat                 = false,
+                        const Vector<bool>& runs4 = {},
+                        nat_t n_parts             = 1) {
+    auto types
+        = [&](const DefVec& defs) { return w.tuple(DefVec(defs.size(), [&](size_t i) { return defs[i]->type(); })); };
+    auto key
+        = DefVec{tree,
+                 w.tuple({w.lit_nat(grid.n_groups), w.lit_nat(grid.n_items), w.lit_nat(grid.total), w.lit_nat(rn)}),
+                 Ro,
+                 Sr,
+                 So,
+                 w.tuple({w.tuple(ins.rs), w.tuple(ins.ss), w.tuple(ins.maps), types(ins.dptrs)}),
+                 Tis,
+                 To,
+                 init,
+                 global_comb,
+                 merge ? merge : static_cast<const Def*>(w.tuple()),
+                 w.tuple({w.tuple(post_ins.rs), w.tuple(post_ins.ss), w.tuple(post_ins.maps), types(post_ins.dptrs)}),
+                 global_post ? static_cast<const Def*>(global_post) : w.tuple(),
+                 out_dptr->type(),
+                 w.tuple({w.lit_bool(accum_ok), w.lit_nat(vw), w.lit_bool(flat), w.lit_nat(n_parts)}),
+                 w.tuple(DefVec(loops.size(), [&](size_t i) { return w.lit_nat(loops[i]); })),
+                 w.tuple(DefVec(runs4.size(), [&](size_t i) { return w.lit_bool(runs4[i]); }))};
+    for (auto& [k, kernel] : memo)
+        if (std::ranges::equal(k, key, [](const Def* a, const Def* b) { return Check::test_alpha(a, b); }))
+            return kernel;
+    auto kernel = build_tree_kernel(w, tree, grid, rn, Ro, Sr, So, ins, Tis, To, init, global_comb, merge, post_ins,
+                                    global_post, out_dptr, accum_ok, vw, loops, name, flat, runs4, n_parts);
+    memo.emplace_back(std::move(key), kernel);
     return kernel;
 }
 
@@ -4116,9 +4215,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             grid       = p.grid();
             auto runs4 = Vector<bool>(
                 nis_n, [&](size_t i) { return p.vec4 && nis_n == 2 && rr == 1 && steps_flat(w, mr, i, rn - 1, p.K); });
-            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       nullptr, post_map, global_post, dst, p.atomic, p.vec4 ? 4 : 1, p.out_loops,
-                                       "mapReduceTreeKernel", false, runs4, np);
+            kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                        global_comb, nullptr, post_map, global_post, dst, p.atomic, p.vec4 ? 4 : 1,
+                                        p.out_loops, "mapReduceTreeKernel", false, runs4, np);
         }
     } else if (auto plan = !w.driver().arg_nat("gpu", "pe-window").value_or(0)
                              ? std::nullopt
@@ -4139,8 +4238,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                        {w.lit_nat(p.BM), w.lit_nat(p.BN), w.lit_nat(bc), w.lit_nat(p.TM), w.lit_nat(p.TN),
                         w.lit_nat(lv.WM), w.lit_nat(lv.WN), w.lit_nat(lv.GM), w.lit_bool(p.Dbuf != 0 && p.vec4)});
         grid   = p.grid();
-        kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                   nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1, p.out_loops);
+        kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                    global_comb, nullptr, post_map, global_post, out_dptr, false, p.vec4 ? 4 : 1,
+                                    p.out_loops);
     } else if (tree) {
         if (auto rplan = plan_simt_reduction(w, mr, ro, rr, out_dims, global_comb);
             rplan && ro != 0 && rr == 1 && writes_at_loops(w, mr, ro, rn)) {
@@ -4148,9 +4248,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
             log().i("reduce {} on GPU with gpu.simt_run (NT={})", Sr, rplan->NT);
             auto t = w.app(w.app(w.app(w.annex<gpu::simt_reduce_tree>(), mr.nis), w.lit_nat(rn)), w.lit_nat(rplan->NT));
             grid   = rplan->grid();
-            kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                       rplan->merge, post_map, global_post, out_dptr, false, 1,
-                                       Vector<nat_t>(ro, [](size_t d) { return d; }));
+            kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                        global_comb, rplan->merge, post_map, global_post, out_dptr, false, 1,
+                                        Vector<nat_t>(ro, [](size_t d) { return d; }));
         }
     }
     if (kernel) {
@@ -4173,9 +4273,9 @@ const Def* LowerMapReduce::lower_map_reduce_post(const App* app) {
                             })),
              w.lit_nat(nt)});
         grid   = Grid{ct.grid.n_groups, ct.grid.n_items * nt, ct.grid.total};
-        kernel = build_tree_kernel(w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init, global_comb,
-                                   nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr, false, 1, *loops,
-                                   "mapReduceCellTreeKernel", flat);
+        kernel = shared_tree_kernel(tree_kernels_, w, t, grid, rn, mr.Ro, Sr, mr.So, in_map, mr.Tis, mr.To, mr.init,
+                                    global_comb, nt > 1 ? rplan->merge : nullptr, post_map, global_post, out_dptr,
+                                    false, 1, *loops, "mapReduceCellTreeKernel", flat);
     } else if (rplan) {
         log().i("reduce {} on GPU with gpu.simt_reduce_kernel (OutN={}, RedK={}, NT={})", Sr, rplan->OutN, rplan->RedK,
                 rplan->NT);
