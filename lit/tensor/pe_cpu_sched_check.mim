@@ -186,15 +186,3 @@ lam probe_edge_narrow (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf
         (tensor.sched_seq @(2, 3) (0, 6, tensor.sched_pack @(2, 3) (0, 2, 0₂, (tt, ff, tt),
             tensor.sched_pack @(2, 3) (1, 8, 1₂, (ff, tt, tt), tensor.sched_leaf @(2, 3) 0))), (tensor.levels_unbounded, 16, 4), (tt, ff, ff))
         (m, (a, b));
-// CHECK: SchedTree: a CPU Split cannot bind its tiles to GPU work-groups or work-items
-lam probe_split_grid (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2, (4, 16), F32)): [mem.M 0, buffer.Buf (2, (4, 16), F32)] =
-    tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((4, 4), (4, 16)))
-        ((4, 16), (4, 16, 4)) (mac, 0:F32) (λ (o: «3; affine.Index»): «2; affine.Index» = (o#0₃, o#1₃)) (ik, kj)
-        (tensor.sched_split @(2, 3) (0, 2, tensor.SplitMode#Grid, tensor.sched_leaf @(2, 3) 3), (4, 16, 4), (ff, ff, ff))
-        (m, (a, b));
-// CHECK: SchedTree: a CPU Split cannot bind its tiles to GPU work-groups or work-items
-lam probe_split_warps (m: mem.M 0, a: buffer.Buf (2, (4, 4), F32), b: buffer.Buf (2, (4, 16), F32)): [mem.M 0, buffer.Buf (2, (4, 16), F32)] =
-    tensor.run_levels @(2, F32, 2, 3, (F32, F32), (2, 2), ((4, 4), (4, 16)))
-        ((4, 16), (4, 16, 4)) (mac, 0:F32) (λ (o: «3; affine.Index»): «2; affine.Index» = (o#0₃, o#1₃)) (ik, kj)
-        (tensor.sched_split @(2, 3) (0, 2, tensor.SplitMode#Warps, tensor.sched_leaf @(2, 3) 3), (4, 16, 4), (ff, ff, ff))
-        (m, (a, b));
