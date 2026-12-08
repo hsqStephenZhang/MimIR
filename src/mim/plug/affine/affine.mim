@@ -87,6 +87,18 @@ axm map: {m n: Nat}
        → mem.M a
        → [mem.M a, «i: m; Idx (sout#i)»];
 ///
+/// ### map_in
+///
+/// `map` whose caller guarantees every result inside its modulus, so that it narrows without a remainder.
+///
+axm map_in: {m n: Nat}
+       → {sin: «n; Nat», sout: «m; Nat»}
+       → ([«n; Index»] → «m; Index»)
+       → «i: n; Idx (sin#i)»
+       → {a: Nat}
+       → mem.M a
+       → [mem.M a, «i: m; Idx (sout#i)»];
+///
 /// ### id
 ///
 /// The identity map on affine indices.

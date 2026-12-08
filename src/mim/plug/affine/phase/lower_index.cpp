@@ -345,7 +345,8 @@ const Def* LowerIndex::rewrite_imm_App(const App* app) {
 
     // affine.map f idxs mem ↦ widen idxs to `Idx 0`, inline f (advancing the threaded mem through any div), and narrow
     // each result back to its target `Idx (sout#j)`; returns `(mem', narrowed)`.
-    if (Axm::isa<affine::map>(app)) {
+    if (Axm::isa<affine::map>(app) || Axm::isa<affine::map_in>(app)) {
+        bool inside = Axm::isa<affine::map_in>(app);
         // Extract f/idxs/sout from the *old* callee; we inline f's body at this call site rather than rewriting it into
         // a standalone lam, since its body may reference the threaded mem (from the divs) and would otherwise be open.
         auto [mn, sinout, f, idxs, _] = app->callee()->as<App>()->uncurry_args<5>();
@@ -419,6 +420,7 @@ const Def* LowerIndex::rewrite_imm_App(const App* app) {
             auto s = sout_n->proj(n_out, j);
             auto x = out_idxs->proj(n_out, j);
             // An index proven inside its extent narrows without the remainder a wrapping conversion costs.
+            if (inside) return w.call<core::idx>(core::Mode::nuw, s, w.call<core::idx2nat>(x));
             if (auto l = Lit::isa(s); l && j < range.size() && range[j] && range[j]->lo >= 0 && u64(range[j]->hi) < *l)
                 return w.call<core::idx>(core::Mode::nuw, s, w.call<core::idx2nat>(x));
             return w.call(core::conv::u, s, x);

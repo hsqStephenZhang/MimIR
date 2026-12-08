@@ -605,7 +605,8 @@ priv anx lam map_reduce_post_impl {nis nps: Nat}
             read_inputs ((m, indices), combine);
         con wb (m: mem.M 0, output: Output, acc: To, ivs: «Rn; I32», k: Cn [mem.M 0, Output])@tt =
             let indices = ‹d: Rn; core.conv.u (Sr#d) (ivs#d, 0I32)#(Ro <= core.bitcast Nat d)›;
-            let (m, coords) = affine.map @(Ro, Rn) @(Sr, So) map_out indices @0 m;
+            // A map-reduce writes only cells of its output.
+            let (m, coords) = affine.map_in @(Ro, Rn) @(Sr, So) map_out indices @0 m;
             con write (m: mem.M 0, value: Tp)@tt =
                 con written (m: mem.M 0)@tt = k (m, output);
                 write_output ((m, output, coords, value), written);
