@@ -530,9 +530,17 @@ bool LowerToMem::shares(const Def* input, bool contraction, u64 work, bool linea
     auto& w = new_world();
     // Inside a staged producer, each further producer computed again multiplies with the ones around it.
     bool all = w.driver().arg_nat("tensor", "pe-fuse").value_or(1) == 2;
-    if (!all && fuse_depth_ > 1 && uses_[input] > 1) return false;
+    // A map-reduce of the same consumer that reads the producer may share its staged box instead of computing it again.
+    u64 uses = uses_[input];
+    if (fuse_depth_ == 1 && w.driver().arg_nat("tensor", "pe-sibling").value_or(1))
+        for (auto other : cur_inputs_)
+            if (auto q = Axm::isa<tensor::map_reduce_post>(other); q && other != input)
+                if (auto rq = map_red(q->callee()->as<App>()).ranks())
+                    for (auto x : q->arg()->proj(2, 0)->projs(rq->nis))
+                        if (x == input && uses > 1) --uses;
+    if (!all && fuse_depth_ > 1 && uses > 1) return false;
     auto f = w.app(w.annex<tensor::fuse_shared>(), {w.lit_bool(contraction), w.lit_nat(work)});
-    return w.app(w.app(f, w.lit_nat(uses_[input])), w.lit_bool(linear)) == w.lit_tt();
+    return w.app(w.app(f, w.lit_nat(uses)), w.lit_bool(linear)) == w.lit_tt();
 }
 
 bool LowerToMem::wants(bool into, u64 work, u64 rows) {
@@ -635,6 +643,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     auto& w = new_world();
     auto _  = fe::Restore(fuse_depth_, fuse_depth_ + 1);
     if (!Lit::isa(r) || !w.driver().arg_nat("tensor", "pe-fuse").value_or(1)) return {};
+    if (auto s = share_sibling(input, map, Rn, r)) return s;
     if (auto app = input->isa<App>(); app && !Axm::isa<tensor::map_reduce_post>(input)) {
         auto tile = tile_of(app);
         if (!tile) return {};
@@ -704,7 +713,11 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
         for (u64 e = 0; e != ro; ++e)
             group_->members[member].inv[(*loops)[e]] = e;
     }
-    auto m_ = fe::Restore(member_, member);
+    auto m_        = fe::Restore(member_, member);
+    auto inv_loops = std::vector<u64>(ro);
+    for (u64 e = 0; e != ro; ++e)
+        inv_loops[(*loops)[e]] = e;
+    auto ctx = fe::Restore<std::optional<ShareCtx>>(share_ctx_, ShareCtx{siblings_, Rn, map, ro, inv_loops, cur_slot_, edges_});
     if (contraction) {
         std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
         maps                                  = plan.maps;
@@ -746,8 +759,49 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
     levels_members_.emplace_back(w.app(fill, xs));
-    auto by = w.app(w.app(w.annex<tensor::prod_by>(), {mr.Ro, mr.To}), w.lit_nat(levels_members_.size() - 1));
-    return Staged{by, contraction, work, member};
+    auto j  = levels_members_.size() - 1;
+    auto by = w.app(w.app(w.annex<tensor::prod_by>(), {mr.Ro, mr.To}), w.lit_nat(j));
+    return Staged{by, contraction, work, member, j, mr.To};
+}
+
+namespace {
+
+/// The loop each dimension of the map @p aff from @p Rn loops to rank @p r reads, if each reads one loop as it is.
+std::optional<fe::Vector<u64>> unit_loops(World& w, const Def* Rn, u64 r, const Def* aff) {
+    auto axes                              = w.app(w.app(w.annex<tensor::aff_axes>(), {Rn, w.lit_nat(r)}), aff);
+    auto [distinct, loops, scales, shifts] = axes->projs<4>();
+    auto ls = lit_projs(loops, r), sc = lit_projs(scales, r), sh = lit_projs(shifts, r);
+    if (distinct != w.lit_tt() || !ls || !sc || !sh) return {};
+    for (u64 e = 0; e != r; ++e)
+        if ((*sc)[e] != 1 || (*sh)[e] != 0) return {};
+    return ls;
+}
+
+} // namespace
+
+std::optional<LowerToMem::Staged>
+LowerToMem::share_sibling(const Def* input, const Def* map, const Def* Rn, const Def* r) {
+    auto& w = new_world();
+    if (!share_ctx_ || !w.driver().arg_nat("tensor", "pe-sibling").value_or(1)) return {};
+    auto& ctx = *share_ctx_;
+    for (const auto& sib : ctx.siblings) {
+        if (sib.input != input || !sib.staged.levels) continue;
+        // The producer reads the sibling at the coordinates its output loops compute, which the consumer reads at the
+        // same loops as the sibling: the box the sibling's `Stage` holds covers what a `Stage` inside it asks.
+        u64 rank    = *Lit::isa(r);
+        auto mine   = unit_loops(w, Rn, rank, map);
+        auto theirs = unit_loops(w, ctx.Rn, rank, sib.map);
+        auto via    = unit_loops(w, ctx.Rn, ctx.ro, ctx.map);
+        if (!mine || !theirs || !via) return {};
+        for (u64 e = 0; e != rank; ++e)
+            if ((*mine)[e] >= ctx.ro || (*via)[ctx.inv[(*mine)[e]]] != (*theirs)[e]) return {};
+        if (ctx.edges) ctx.edges->emplace_back(ctx.slot, sib.slot);
+        log().i("share the staged box of the producer of slot {} in its sibling of slot {}", sib.slot, ctx.slot);
+        auto T    = sib.staged.T;
+        auto prod = w.app(w.app(w.annex<tensor::prod_env>(), {r, T}), w.lit_nat(*sib.staged.levels));
+        return Staged{prod, false, 0, sib.staged.member, sib.staged.levels, T, true};
+    }
+    return {};
 }
 
 const Def* LowerToMem::levels_group() {
@@ -932,6 +986,9 @@ std::array<const Def*, 5> LowerToMem::pe_slots(const App* app,
     auto old_mr = map_red(app->callee()->as<App>());
     auto ranks  = old_mr.ranks();
     auto rows   = ranks && ranks->ro >= 2 ? Lit::isa(old_mr.Sr->proj(ranks->nloops(), ranks->ro - 2)).value_or(0) : 0;
+    auto sib_   = fe::Restore(siblings_, std::vector<Sibling>());
+    auto e_     = fe::Restore<std::vector<std::pair<u64, u64>>*>(edges_, nullptr);
+    auto in_    = fe::Restore(cur_inputs_, DefVec());
     // One staged slot per contraction: the policy bands the loop it reads, which the other slot's producer would not
     // read.
     for (auto s : {ai, 1 - ai})
@@ -950,9 +1007,18 @@ std::array<const Def*, 5> LowerToMem::generic_slots(const App* app,
     auto old_is = app->arg()->proj(2, 0);
     auto nis    = map_red(app->callee()->as<App>()).ranks()->nis;
     auto staged = fe::Vector<std::optional<Staged>>(nis);
-    for (size_t i = 0; i != nis; ++i)
+    // A later slot's producer may share the staged box of an earlier one; the tree then stages it inside that one.
+    auto edges = std::vector<std::pair<u64, u64>>();
+    auto sib_  = fe::Restore(siblings_, std::vector<Sibling>());
+    auto e_    = fe::Restore(edges_, &edges);
+    auto in_   = fe::Restore(cur_inputs_, DefVec(old_is->projs(nis)));
+    for (size_t i = 0; i != nis; ++i) {
+        auto c_   = fe::Restore(cur_slot_, u64(i));
         staged[i] = fuse_producer(old_is->proj(nis, i), maps->proj(nis, i), Rn, Ris->proj(nis, i), false);
-    return slots(app, nis, Rn, Ris, Sis, Tis, maps, staged);
+        if (staged[i] && staged[i]->levels && !staged[i]->shared)
+            siblings_.emplace_back(Sibling{old_is->proj(nis, i), *staged[i], i, maps->proj(nis, i)});
+    }
+    return slots(app, nis, Rn, Ris, Sis, Tis, maps, staged, edges);
 }
 
 std::array<const Def*, 5> LowerToMem::slots(const App* app,
@@ -962,16 +1028,28 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
                                             const Def* Sis,
                                             const Def* Tis,
                                             const Def* maps,
-                                            std::span<const std::optional<Staged>> staged) {
+                                            std::span<const std::optional<Staged>> staged,
+                                            std::span<const std::pair<u64, u64>> edges) {
     auto& w     = new_world();
     auto old_is = app->arg()->proj(2, 0);
     auto xs = DefVec(nis), sis = DefVec(nis), prods = DefVec(nis), fuse = DefVec(nis), work = DefVec(nis);
     for (size_t i = 0; i != nis; ++i) {
         auto r = Ris->proj(nis, i), T = Tis->proj(nis, i);
         auto& p = staged[i];
-        fuse[i] = w.lit_nat(p ? 1 + p->contraction : 0);
+        fuse[i] = w.lit_nat(p && !p->shared ? 1 + p->contraction : 0);
         work[i] = w.lit_nat(p ? p->work : 0);
-        if (p) {
+        if (p && p->shared) {
+            // The slot's buffer is never read: the box a `Stage` around it holds is.
+            auto shape = w.tuple(DefVec(*Lit::isa(r), [&](size_t) { return w.lit_nat(2); }));
+            xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
+            sis[i]     = shape;
+            prods[i]   = p->prod;
+            if (group_) {
+                group_->members[member_].reads.emplace_back(group_->slots.size(), maps->proj(nis, i), *Lit::isa(r));
+                group_->slots.emplace_back(Groups::Slot{
+                    .by = p->member, .what = "shared", .uses = uses_[old_is->proj(nis, i)], .bytes = elem_bytes(T)});
+            }
+        } else if (p) {
             // The slot's buffer is never read; it only fills the call's signature.
             auto shape = w.tuple(DefVec(*Lit::isa(r), [&](size_t) { return w.lit_nat(2); }));
             xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
@@ -993,6 +1071,13 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
         }
     }
     auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris, Tis}), {maps, w.tuple(work)});
+    if (!edges.empty()) {
+        auto after = std::vector<DefVec>(nis, DefVec(nis, w.lit_ff()));
+        for (auto [k, i] : edges)
+            after[k][i] = w.lit_tt();
+        auto rows = DefVec(nis, [&](size_t k) { return w.tuple(after[k]); });
+        cheap     = w.app(w.app(w.annex<tensor::stage_after>(), {w.lit_nat(nis), Rn}), {cheap, w.tuple(rows)});
+    }
     return {w.tuple(xs), w.tuple(sis), w.tuple(prods), w.tuple(fuse), cheap};
 }
 
@@ -1018,6 +1103,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto dyn                           = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_bool(!extent(d)); }));
     auto [levels, nlevels]             = cpu_levels(rn);
     auto members                       = fe::Restore(levels_members_, DefVec());
+    auto ctx_                          = fe::Restore<std::optional<ShareCtx>>(share_ctx_, std::nullopt);
     auto [xs, sis, prods, fuse, cheap] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
     auto tree = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
                       {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, sizes,
@@ -1088,7 +1174,14 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
         run = w.app(run, {memcomb, mr.init});
     }
     run = w.app(run, mr.map_out);
-    run = fn && !inner ? w.app(run, {plan.maps, prods}) : w.app(run, {plan.maps, prods, levels_group()});
+    if (fn && !inner) {
+        run = w.app(run, {plan.maps, prods});
+    } else if (fn) {
+        auto g = levels_group();
+        run    = w.app(run, {plan.maps, prods, g, w.app(w.annex<tensor::levels_no_env>(), g)});
+    } else {
+        run = w.app(run, {plan.maps, prods, levels_group()});
+    }
     run = w.app(run, {tree, caps, dyn});
     const Def* res;
     if (fn) {
@@ -1216,6 +1309,7 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto N                             = w.lit_nat(nis);
     auto pending                       = anchors_.size();
     auto members                       = fe::Restore(levels_members_, DefVec());
+    auto ctx_                          = fe::Restore<std::optional<ShareCtx>>(share_ctx_, std::nullopt);
     auto [xs, sis, prods, fuse, cheap] = generic_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps);
     // An elementwise map that stages no producer, drains into no consumer and reads its inputs at its loops leaves a
     // tree nothing to decide.

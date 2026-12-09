@@ -1,0 +1,40 @@
+// RUN: %mim -VV -p opt %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -O2 -fsanitize=address %S/pe_sibling_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: %mim -p opt -X tensor:pe-sibling=0 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim
+// RUN: clang++ -O2 -fsanitize=address %S/pe_sibling_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// A producer staged in a consumer reads in place the box of a sibling that a `Stage` of the same consumer around it holds:
+// the row maximum of a softmax, which the row sum also reads, and the row mean of a layer norm, which the variance reads twice.
+// CHECK-COUNT-6: share the staged box of the producer of slot 1 in its sibling of slot 2
+// CHECK-NOT: SchedTree:
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+lam add (x y: F32): F32 = math.arith.add 0 (x, y);
+lam mul (x y: F32): F32 = math.arith.mul 0 (x, y);
+
+extern fun softmax (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    return (tensor.softmax 0 1_2 x);
+
+extern fun softmax_big (x: tensor.Tensor 2 (256, 1000) F32): tensor.Tensor 2 (256, 1000) F32 =
+    return (tensor.softmax 0 1_2 x);
+
+// Mean and variance of each row, both read by the normalization.
+extern fun layer (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    let mean = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 53.0:F32)) (tensor.reduce (add, 0:F32) 1_2 x);
+    let d    = tensor.binary_ax (λ (u v: F32): F32 = math.arith.sub 0 (u, v)) 1_2 (x, mean);
+    let var  = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 53.0:F32)) (tensor.reduce (add, 0:F32) 1_2 (tensor.binary mul (d, d)));
+    let rstd = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (1.0:F32, math.rt.sq 0 (math.arith.add 0 (v, 0.00001:F32)))) var;
+    return (tensor.binary_ax mul 1_2 (tensor.binary_ax (λ (u v: F32): F32 = math.arith.sub 0 (u, v)) 1_2 (x, mean), rstd));
+
+extern fun layer_big (x: tensor.Tensor 2 (256, 1000) F32): tensor.Tensor 2 (256, 1000) F32 =
+    let mean = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 1000.0:F32)) (tensor.reduce (add, 0:F32) 1_2 x);
+    let d    = tensor.binary_ax (λ (u v: F32): F32 = math.arith.sub 0 (u, v)) 1_2 (x, mean);
+    let var  = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 1000.0:F32)) (tensor.reduce (add, 0:F32) 1_2 (tensor.binary mul (d, d)));
+    let rstd = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (1.0:F32, math.rt.sq 0 (math.arith.add 0 (v, 0.00001:F32)))) var;
+    return (tensor.binary_ax mul 1_2 (tensor.binary_ax (λ (u v: F32): F32 = math.arith.sub 0 (u, v)) 1_2 (x, mean), rstd));

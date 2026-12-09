@@ -27,6 +27,30 @@ private:
         bool contraction;
         u64 work;
         size_t member = 0; ///< Its member of group_.
+        /// Its member of levels_members_ if it is a map-reduce staged as data, and its element type.
+        std::optional<size_t> levels = {};
+        const Def* T                 = nullptr;
+        bool shared                  = false; ///< It reads the box of a staged sibling in place.
+    };
+    /// A map-reduce staged in the consumer whose slots are being decided, which a later producer of that consumer may
+    /// share: the old input, how it is staged, its slot, and the map the consumer reads it through.
+    struct Sibling {
+        const Def* input;
+        Staged staged;
+        u64 slot;
+        const Def* map;
+    };
+    /// What a producer of a consumer needs to share a staged sibling: the siblings staged in that consumer before it,
+    /// the consumer's loops `Rn` and its map to the producer's output, the producer's output rank and, for each of its
+    /// loops, the output dimension it indexes, the producer's slot, and where to record that it shares one.
+    struct ShareCtx {
+        std::vector<Sibling> siblings;
+        const Def* Rn;
+        const Def* map;
+        u64 ro;
+        std::vector<u64> inv;
+        u64 slot;
+        std::vector<std::pair<u64, u64>>* edges;
     };
 
     void start() override;
@@ -89,7 +113,8 @@ private:
                                     const Def* Sis,
                                     const Def* Tis,
                                     const Def* maps,
-                                    std::span<const std::optional<Staged>> staged);
+                                    std::span<const std::optional<Staged>> staged,
+                                    std::span<const std::pair<u64, u64>> edges = {});
     /// The levels of `-X tensor:cpu-levels=<sizes>/<sizes>/…` for a contraction over @p rn loops, or `nullptr`, and
     /// their number, since one level is no tuple of levels.
     std::pair<const Def*, u64> cpu_levels(u64 rn);
@@ -182,6 +207,17 @@ private:
     /// The map-reduces staged as data in the consumer being lowered, the members of its `tensor.LevelsGroup`: a slot
     /// filled by member `j` is `tensor.prod_by j`.
     DefVec levels_members_;
+    /// The siblings staged so far in the consumer whose slots are being decided, the slot being decided, the pairs
+    /// `(reader, sibling)` of its slots, and the context of the producer whose slots are being decided.
+    std::vector<Sibling> siblings_;
+    u64 cur_slot_                            = 0;
+    std::vector<std::pair<u64, u64>>* edges_ = nullptr;
+    std::optional<ShareCtx> share_ctx_;
+    /// The old inputs of the consumer whose slots are being decided by generic_slots().
+    DefVec cur_inputs_;
+    /// The producer that reads @p input through @p map in place from the box a `Stage` of the consumer around it holds,
+    /// if @p input is a sibling staged there and that box covers what the producer reads.
+    std::optional<Staged> share_sibling(const Def* input, const Def* map, const Def* Rn, const Def* r);
     /// The `tensor.LevelsGroup` of levels_members_.
     const Def* levels_group();
     /// The groups for `-X tensor:groups=<file>`, the one of the root operation being lowered, and its member whose

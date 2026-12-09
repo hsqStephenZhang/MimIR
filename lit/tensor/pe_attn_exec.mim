@@ -14,7 +14,10 @@
 // Attention through run_levels: Q·Kᵀ once, before its softmax is staged band by band into the product with V.
 // CHECK: tile the contraction over (40, 16, 40) with tensor.run_levels
 // CHECK-NEXT: tile the contraction over (40, 40, 16) with tensor.run_levels
-// CHECK-COUNT-4: fuse the map-reduce over ‹2; 40› into its consumer
+// The row sum reads the row maximum that the consumer stages around it instead of computing it again.
+// CHECK: fuse the map-reduce over ‹2; 40› into its consumer
+// CHECK-NEXT: share the staged box of the producer of slot 1 in its sibling of slot 2
+// CHECK-COUNT-2: fuse the map-reduce over ‹2; 40› into its consumer
 // With consumer fusion, the row maxima read the tiles of Q·Kᵀ.
 // DRAIN: drain the tiles of the map-reduce over (40, 40, 16) into the one over ‹2; 40›
 plugin tensor;

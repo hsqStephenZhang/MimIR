@@ -45,7 +45,7 @@
 // CHECK-NEXT:     co-live heap bytes <= 9504
 // CHECK-NEXT:   tiles of member 1: caps (1, 3, 11, 72), bounds of the box its consumer asks for
 // CHECK-NEXT:     no tree: the closure of its tile fills the box it is given
-// A softmax: the row maximum, which two operations read, is a member of the root and is also materialised by a group of its own for the row sum.
+// A softmax: the row maximum, which two operations read, is a member of the root, and the row sum reads the box that the root's Stage of it holds.
 // CHECK:      group 2
 // CHECK-NEXT:   member 0: op 5 tensor.map_reduce, family generic_tree, loops (37, 53 | ), work 1, uses 1
 // CHECK-NEXT:     input 0 reads slot 1 through row dim 0 row dim 1
@@ -61,7 +61,7 @@
 // CHECK-NEXT:     writes slot 4
 // CHECK-NEXT:   slot 0: external, the result, 4 bytes an element
 // CHECK-NEXT:   slot 1: external, parameter, 4 bytes an element
-// CHECK-NEXT:   slot 2: external, op 6 tensor.map_reduce materialised by group 3, uses 2, 4 bytes an element
+// CHECK-NEXT:   slot 2: internal by member 1, read in place from the box a Stage of its sibling holds, 4 bytes an element
 // CHECK-NEXT:   slot 3: internal by member 1, 4 bytes an element
 // CHECK-NEXT:   slot 4: internal by member 2, 4 bytes an element
 // CHECK-NEXT:   roots: slot 0
@@ -72,16 +72,9 @@
 // CHECK-NEXT:   tiles of member 1: caps (37, 53), bounds of the box its consumer asks for
 // CHECK-NEXT:     packs and co-live heap bytes: known once partial evaluation builds the tree
 // CHECK-NEXT:   tiles of member 2: caps (37, 53), bounds of the box its consumer asks for
+// CHECK-NEXT:     share slot 2: the box of member 1 that a Stage around it holds
 // CHECK-NEXT:     packs and co-live heap bytes: known once partial evaluation builds the tree
-// CHECK:      group 3
-// CHECK-NEXT:   member 0: op 6 tensor.map_reduce, family generic_tree, loops (37 | 53), work 53, uses 2
-// CHECK-NEXT:     input 0 reads slot 1 through row dim 0 row dim 1
-// CHECK-NEXT:     writes slot 0
-// CHECK-NEXT:   slot 0: external, the result, 4 bytes an element
-// CHECK-NEXT:   slot 1: external, parameter, 4 bytes an element
-// CHECK-NEXT:   roots: slot 0
-// CHECK-NEXT:   tiles of member 0: caps (37, 53)
-// CHECK-NEXT:     co-live heap bytes <= 0
+// CHECK-NOT:  group 3
 plugin tensor;
 plugin core;
 plugin math;

@@ -267,6 +267,11 @@ struct Printer {
                 auto& rd   = member.reads[i];
                 auto& slot = group.slots[rd.slot];
                 if (!slot.by) continue;
+                if (slot.what == "shared") {
+                    os << std::format("    share slot {}: the box of member {} that a Stage around it holds\n", rd.slot,
+                                      *slot.by);
+                    continue;
+                }
                 auto text  = std::string();
                 auto box   = aff_box(text, rd.map, rd.r, caps);
                 auto elems = volume(box);
@@ -337,7 +342,8 @@ void Groups::print(std::ostream& os) const {
             if (slot.root) roots.emplace_back(s);
             os << std::format("  slot {}: ", s);
             if (slot.by) {
-                os << std::format("internal by member {}", *slot.by);
+                os << std::format("internal by member {}{}", *slot.by,
+                                  slot.what == "shared" ? ", read in place from the box a Stage of its sibling holds" : "");
             } else if (slot.root) {
                 os << "external, the result";
             } else if (slot.op) {
