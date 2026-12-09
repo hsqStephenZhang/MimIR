@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -8,6 +9,8 @@
 #include <mim/def.h>
 #include <mim/lam.h>
 #include <mim/phase.h>
+
+#include "mim/plug/tensor/phase/group.h"
 
 namespace mim::plug::tensor::phase {
 
@@ -23,6 +26,7 @@ private:
         const Def* prod;
         bool contraction;
         u64 work;
+        size_t member = 0; ///< Its member of group_.
     };
 
     void start() override;
@@ -175,6 +179,16 @@ private:
     /// tile.
     DefVec anchors_;
     size_t fuse_depth_ = 0;
+    /// The groups for `-X tensor:groups=<file>`, the one of the root operation being lowered, and its member whose
+    /// slots are being decided.
+    std::unique_ptr<Groups> groups_;
+    Groups::Group* group_ = nullptr;
+    size_t member_        = 0;
+    /// A new member of group_ for the old operation @p old_def, or 0 without a group.
+    size_t
+    group_member(const Def* old_def, std::string_view family, const Def* loops, u64 ro, u64 rn, bool contraction);
+    /// Lets member @p member of group_ read the old tensor @p input, which a buffer holds, through @p map.
+    void group_read(size_t member, const Def* input, const Def* map, u64 r);
     /// A fresh memory after one read of each of the anchors_, so they are computed where the consumer is.
     const Def* anchored_mem();
     /// A fresh memory after one read of each computed buffer among the operands @p args (old @p old_args), so that an

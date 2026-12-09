@@ -194,8 +194,11 @@ void LowerToMem::start() {
     });
     for (auto& [_, consumers] : consumers_)
         std::ranges::sort(consumers, GIDLt<const Def*>());
+    auto path = arg_value(old_world().driver().args("tensor"), "groups");
+    if (path) groups_ = std::make_unique<Groups>();
     RWPhase::start();
     assert(pending_.empty());
+    if (groups_) groups_->print(*Out(std::string(*path)).os());
 }
 
 const Def* LowerToMem::buf_of(const Def* type) {
@@ -554,7 +557,52 @@ std::optional<Sym> axm_sym(World& w, const App* app) {
     return entry->sym;
 }
 
+/// What the group dump calls the old tensor @p def: the axiom that computes it, or what else it is.
+std::string op_name(World& w, const Def* def) {
+    if (Axm::isa<tensor::map_reduce_post>(def)) return "tensor.map_reduce";
+    while (auto ex = def->isa<Extract>())
+        def = ex->tuple();
+    if (def->isa<Var>()) return "parameter";
+    auto app = def->isa<App>();
+    auto sym = app ? axm_sym(w, app) : std::nullopt;
+    return sym ? std::string(sym->view()) : std::string("value");
+}
+
 } // namespace
+
+size_t LowerToMem::group_member(const Def* old_def,
+                                std::string_view family,
+                                const Def* loops,
+                                u64 ro,
+                                u64 rn,
+                                bool contraction) {
+    if (!group_) return 0;
+    u64 work = 1;
+    for (u64 d = ro; d != rn; ++d)
+        work *= Lit::isa(elem(loops, rn, d)).value_or(0);
+    group_->members.emplace_back(Groups::Member{.op          = groups_->op(old_def),
+                                                .name        = op_name(old_world(), old_def),
+                                                .family      = std::string(family),
+                                                .ro          = ro,
+                                                .rn          = rn,
+                                                .work        = work,
+                                                .uses        = uses_[old_def],
+                                                .contraction = contraction,
+                                                .loops       = loops});
+    return group_->members.size() - 1;
+}
+
+void LowerToMem::group_read(size_t member, const Def* input, const Def* map, u64 r) {
+    auto [i, fresh] = group_->external.emplace(input, group_->slots.size());
+    if (fresh) {
+        auto slot = Groups::Slot{.what  = op_name(old_world(), input),
+                                 .uses  = uses_[input],
+                                 .bytes = elem_bytes(TensorType::isa(input->type())->T)};
+        if (floats(input) && input->isa<App>()) slot.op = groups_->op(input);
+        group_->slots.emplace_back(slot);
+    }
+    group_->members[member].reads.emplace_back(i->second, map, r);
+}
 
 bool LowerToMem::tileable(const App* app) {
     auto axm = std::get<0>(Axm::get(app));
@@ -599,7 +647,15 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
                 if (Axm::isa<buffer::Buf>(x->type())) anchors_.emplace_back(x);
         auto [_, shape, __] = *TensorType::isa(input->type());
         log().i("fuse the {} of {} into its consumer", *axm_sym(old_world(), app), shape);
-        return Staged{prod, *c, *n};
+        auto rank   = *Lit::isa(r);
+        auto member = group_member(input, "tile", shape, rank, rank, *c);
+        if (group_) {
+            group_->members[member].work = *n;
+            for (const App* h = app; h; h = h->callee()->isa<App>())
+                for (auto x : h->arg()->projs())
+                    if (is_tensor_type(x->type())) group_read(member, x, nullptr, 0);
+        }
+        return Staged{prod, *c, *n, member};
     }
     auto papp = Axm::isa<tensor::map_reduce_post>(input);
     if (!papp || !shares(input, false, 1, false)) return {};
@@ -639,13 +695,23 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     auto contraction = pe_cpu_plan(c, &plan, true) == w.lit_tt();
     auto linear      = contraction && w.app(w.app(w.annex<tensor::aff_linear>(), {Rn, r}), map) == w.lit_tt();
     if (!shares(input, contraction, work, linear) || !wants(into, work, rows)) return {};
+    auto generic = !contraction && pe_generic_plan(c, &gen);
+    auto member  = contraction || generic
+                     ? group_member(input, contraction ? "cpu_tree" : "generic_tree", mr.Sr, ro, rn, contraction)
+                     : 0;
+    if (group_ && (contraction || generic)) {
+        group_->members[member].inv.resize(ro);
+        for (u64 e = 0; e != ro; ++e)
+            group_->members[member].inv[(*loops)[e]] = e;
+    }
+    auto m_ = fe::Restore(member_, member);
     if (contraction) {
         std::tie(xs, sis, prods, fuse, cheap) = pe_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, true);
         maps                                  = plan.maps;
         tree_of                               = w.app(
             w.app(w.annex<tensor::cpu_tree_at>(), {mr.Rn, mr.Ro}),
             {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, fuse, cheap});
-    } else if (pe_generic_plan(c, &gen)) {
+    } else if (generic) {
         std::tie(xs, sis, prods, fuse, cheap) = generic_slots(papp, mr.Rn, mr.Ris, mr.Sis, mr.Tis, gen.maps);
         maps                                  = gen.maps;
         tree_of
@@ -679,7 +745,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, {maps, prods});
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
-    return Staged{w.app(fill, xs), contraction, work};
+    return Staged{w.app(fill, xs), contraction, work, member};
 }
 
 const Def* LowerToMem::mem_after(const Def* old_args, const Def* args) {
@@ -902,12 +968,19 @@ std::array<const Def*, 5> LowerToMem::slots(const App* app,
             xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
             sis[i]     = shape;
             prods[i]   = p->prod;
+            if (group_) {
+                group_->members[p->member].writes = group_->slots.size();
+                group_->members[member_].reads.emplace_back(group_->slots.size(), maps->proj(nis, i), *Lit::isa(r));
+                group_->slots.emplace_back(
+                    Groups::Slot{.by = p->member, .uses = uses_[old_is->proj(nis, i)], .bytes = elem_bytes(T)});
+            }
         } else {
             // Lowering it must not take the anchors of the slots staged before.
             xs[i] = whole(old_is->proj(nis, i));
             if (floats(old_is->proj(nis, i))) anchors_.emplace_back(xs[i]);
             sis[i]   = Sis->proj(nis, i);
             prods[i] = w.app(w.annex<tensor::prod_plain>(), {r, T});
+            if (group_) group_read(member_, old_is->proj(nis, i), maps->proj(nis, i), Lit::isa(r).value_or(0));
         }
     }
     auto cheap = w.app(w.app(w.annex<tensor::stage_cheap>(), {w.lit_nat(nis), Rn, Ris, Tis}), {maps, w.tuple(work)});
@@ -923,6 +996,9 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
     auto mr   = map_red(c);
     auto plan = PeCpu{};
     if (pe_cpu_plan(c, &plan, true) != w.lit_tt()) return nullptr;
+    auto g_ = fe::Restore(group_, groups_ ? groups_->open() : nullptr);
+    auto m_ = fe::Restore(member_, group_member(app, "cpu_tree", mr.Sr, ranks->ro, ranks->nloops(), true));
+    if (group_) group_->slots.emplace_back(Groups::Slot{.bytes = elem_bytes(mr.Tp), .root = true});
     log().i("tile the contraction over {} with tensor.run_levels", mr.Sr);
     // A run-time extent has no static bound until a `Split` gives it one; the sentinel only loses every `min`.
     u64 rn      = ranks->nloops();
@@ -941,6 +1017,10 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
         tree   = w.app(w.app(w.annex<tensor::sched_levels>(), {w.lit_nat(2), mr.Rn, n}),
                        {levels, w.lit_nat(ranks->ro - 2)});
         log().i("tile the contraction over {} at the levels {}", mr.Sr, levels);
+    }
+    if (group_) {
+        auto& m = group_->members[member_];
+        m.tree = tree, m.caps = caps, m.dyn = dyn;
     }
 
     if (log().level() >= fe::Log::Level::Verbose) {
@@ -1117,6 +1197,9 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     // A lone leaf would bound a run-time extent's scratch tile by nothing.
     for (u64 d = 0; d != rn; ++d)
         if (!Lit::isa(mr.Sr->proj(rn, d))) return nullptr;
+    auto g_ = fe::Restore(group_, groups_ ? groups_->open() : nullptr);
+    auto m_ = fe::Restore(member_, group_member(app, "generic_tree", mr.Sr, ranks->ro, rn, false));
+    if (group_) group_->slots.emplace_back(Groups::Slot{.bytes = elem_bytes(mr.Tp), .root = true});
 
     auto nis                           = ranks->nis;
     auto [levels, nlevels]             = cpu_levels(rn);
@@ -1132,6 +1215,7 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
         direct = reads_loops(w, plan.maps->proj(nis, i), mr.Rn, mr.Ris->proj(nis, i));
     if (direct) {
         anchors_.resize(pending);
+        if (group_) group_->live = false;
         return nullptr;
     }
     bool inner = Check::test_alpha(mr.To, mr.Tp);
@@ -1143,6 +1227,10 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
                 {mr.Sr, dyn});
     if (levels)
         tree = w.app(w.app(w.app(w.annex<tensor::sched_with_levels>(), {N, mr.Rn, w.lit_nat(nlevels)}), levels), tree);
+    if (group_) {
+        auto& m = group_->members[member_];
+        m.tree = tree, m.caps = mr.Sr, m.dyn = dyn;
+    }
     log().i("tile the map-reduce over {} with tensor.run_levels{}", mr.Sr, levels ? " at the given levels" : "");
     if (log().level() >= fe::Log::Level::Verbose) {
         auto text = std::string();
