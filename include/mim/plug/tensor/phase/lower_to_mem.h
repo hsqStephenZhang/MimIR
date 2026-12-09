@@ -213,8 +213,12 @@ private:
     u64 cur_slot_                            = 0;
     std::vector<std::pair<u64, u64>>* edges_ = nullptr;
     std::optional<ShareCtx> share_ctx_;
-    /// The old inputs of the consumer whose slots are being decided by generic_slots().
+    /// The old inputs of the consumer whose slots are being decided by generic_slots(), its loops and its maps to them.
     DefVec cur_inputs_;
+    const Def* cur_Rn_   = nullptr;
+    const Def* cur_maps_ = nullptr;
+    /// Whether share_sibling() lets the producer of slot @p k read @p input, staged in slot @p slot, in place.
+    bool sibling_reads_in_place(const Def* input, u64 slot, u64 k);
     /// The producer that reads @p input through @p map in place from the box a `Stage` of the consumer around it holds,
     /// if @p input is a sibling staged there and that box covers what the producer reads.
     std::optional<Staged> share_sibling(const Def* input, const Def* map, const Def* Rn, const Def* r);
