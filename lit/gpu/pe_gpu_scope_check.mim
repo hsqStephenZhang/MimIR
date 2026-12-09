@@ -1,0 +1,80 @@
+// RUN: %mim %s -o - 2>&1 | %FileCheck %s
+// RUN: %mim -X refly:strict=1 %s -o %t.mim > %t.log 2>&1; test $? -ne 0
+// RUN: %FileCheck %s --check-prefix=STRICT --input-file=%t.log
+
+// GPU trees whose bindings, fills or loops break the scope chain are rejected while PE unfolds them.
+// STRICT: error: Tree: a GPU Split enters a scope above one a Split above it entered
+plugin gpu;
+plugin core;
+plugin math;
+plugin tensor;
+
+let F32 = math.F32;
+let T   = gpu.Tree (2, 3);
+let sp  = λ (d ts: Nat, mode: gpu.Bind, b: T): T = gpu.tree_split @(2, 3) (d, ts, mode, b);
+fun mac (m: gpu.GlobalM, acc: F32, (x y: F32))@tt: [gpu.GlobalM, F32] =
+    return (m, math.arith.add 0 (acc, math.arith.mul 0 (x, y)));
+fun add (m: gpu.GlobalM, a b: F32)@tt: [gpu.GlobalM, F32] = return (m, math.arith.add 0 (a, b));
+lam rd (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, F32] = (m, 0:F32);
+lam rd4 (m: gpu.GlobalM, _: «3; Nat»): [gpu.GlobalM, «4; F32»] = (m, ‹4; 0:F32›);
+lam wr (m: gpu.GlobalM, _: «2; Nat», _: F32): gpu.GlobalM = m;
+lam wr4 (m: gpu.GlobalM, _: «2; Nat», _: «4; F32»): gpu.GlobalM = m;
+let simt = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 512), 1, 1, ff, mac, 0:F32, gpu.simt_take @F32,
+    (rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
+// The reduction loop has 500 elements, so 52 of 64 work-items take one more under a guard.
+let simt_red = gpu.simt_run @(2, F32, 2, 3, (F32, F32)) ((512, 512, 500), 1, 1, ff, mac, 0:F32, add,
+    (rd, rd), (rd4, rd4), (ff, ff), ((tt, ff, tt), (ff, tt, tt)), (2, 1), wr, wr, wr4, ff, ff, 1);
+let leaf = T#Leaf gpu.Engine#Scalar;
+let st   = T#Stage (0₂, T#Stage (1₂, leaf));
+let al   = λ (b: T): T = T#Alloc (0₂, gpu.Space#Shared, T#Alloc (1₂, gpu.Space#Shared, b));
+
+// The errors come in the order PE meets them; a tree that keeps to the chain raises none.
+lam probe_simt_ok (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (sp (0, 64, gpu.Bind#Grid, sp (1, 64, gpu.Bind#Grid, al (sp (0, 8, gpu.Bind#Threads, sp (1, 8, gpu.Bind#Threads,
+        gpu.tree_pipeline @(2, 3) (2, 32, 2, gpu.Place#Coop, st))))))) (m1, m3, g, i);
+
+// CHECK-DAG: Tree: a GPU Split enters a scope above one a Split above it entered
+lam probe_simt_grid_below_threads (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (sp (0, 64, gpu.Bind#Grid, sp (0, 8, gpu.Bind#Threads, sp (1, 64, gpu.Bind#Grid, sp (1, 8, gpu.Bind#Threads, leaf))))) (m1, m3, g, i);
+
+// CHECK-DAG: Tree: a serial loop of a reduction lies above the binding whose registers carry its sum
+lam probe_simt_threads_below_pipeline (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (sp (0, 64, gpu.Bind#Grid, sp (1, 64, gpu.Bind#Grid, al (gpu.tree_pipeline @(2, 3) (2, 32, 2, gpu.Place#Coop,
+        sp (0, 8, gpu.Bind#Threads, sp (1, 8, gpu.Bind#Threads, st))))))) (m1, m3, g, i);
+
+// CHECK-DAG: Tree: a GPU Split enters a scope above one a Split above it entered
+lam probe_simt_warps_below_threads (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt (sp (0, 64, gpu.Bind#Grid, sp (1, 64, gpu.Bind#Grid, sp (0, 8, gpu.Bind#Threads, sp (1, 32, gpu.Bind#Warps, sp (1, 1, gpu.Bind#Threads, leaf)))))) (m1, m3, g, i);
+
+// CHECK-DAG: Tree: a GPU Stage fills a work-group's box where its work-items do not run together
+lam probe_simt_stage_below_tail (m1: gpu.GlobalM, m3: gpu.SharedM, g i: Nat): [gpu.GlobalM, gpu.SharedM] =
+    simt_red (sp (0, 1, gpu.Bind#Grid, sp (1, 1, gpu.Bind#Grid, al (gpu.tree_reduce @(2, 3) (2, 64, st))))) (m1, m3, g, i);
+
+let none = gpu.aam_inputs @(2, 3) (ff, ff);
+let aam  = λ (t: T): Bool = gpu.aam_scope_check @(2, 3) 2 none t;
+let copy = T#StageAsync (0₂, gpu.Copy#Tma, T#StageAsync (1₂, gpu.Copy#Tma, T#Leaf gpu.Engine#Wgmma));
+let pipe = λ (b: T): T = T#Pipeline (2₃, 32, 3, gpu.Place#Coop, b);
+let tsp  = λ (d: Idx 3, ts: Nat, mode: gpu.Bind, b: T): T = T#Split (d, ts, mode, b);
+
+
+// CHECK-DAG: Tree: a GPU Split enters a scope above one a Split above it entered
+lam probe_aam_grid_below_threads (_: []): Bool =
+    aam (tsp (0₃, 64, gpu.Bind#Grid, al (tsp (0₃, 64, gpu.Bind#Threads, tsp (1₃, 128, gpu.Bind#Grid, pipe copy)))));
+
+// CHECK-DAG: Tree: a serial loop of a reduction lies above the binding whose registers carry its sum
+lam probe_aam_threads_below_pipeline (_: []): Bool =
+    aam (tsp (0₃, 64, gpu.Bind#Grid, tsp (1₃, 128, gpu.Bind#Grid, al (pipe (tsp (0₃, 64, gpu.Bind#Threads, copy))))));
+
+// CHECK-DAG: Tree: a Leaf lies below a scope finer than its engine's
+lam probe_aam_leaf_below_items (_: []): Bool =
+    aam (tsp (0₃, 64, gpu.Bind#Grid, tsp (1₃, 128, gpu.Bind#Grid, al (tsp (0₃, 64, gpu.Bind#Threads, pipe (T#StageAsync (0₂, gpu.Copy#Tma,
+        T#StageAsync (1₂, gpu.Copy#Tma, tsp (1₃, 4, gpu.Bind#Chunked, T#Leaf gpu.Engine#Wgmma)))))))));
+
+// CHECK-DAG: Tree: an aam_run fill writes a space its readers do not see
+lam probe_aam_copy_into_regs (_: []): Bool =
+    aam (tsp (0₃, 64, gpu.Bind#Grid, tsp (1₃, 128, gpu.Bind#Grid, T#Alloc (0₂, gpu.Space#Regs, T#Alloc (1₂, gpu.Space#Shared,
+        tsp (0₃, 64, gpu.Bind#Threads, pipe copy))))));
+
+// CHECK: extern lam probe_aam_ok
+// CHECK-NEXT: ‹2; tt›
+extern lam probe_aam_ok (_: []): «2; Bool» = (aam (gpu.aam_wgmma_tree (128, 128, 64, 4)), aam (gpu.aam_wgmma_ws_tree (128, 128, 64, 4)));

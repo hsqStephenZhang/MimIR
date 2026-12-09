@@ -2546,6 +2546,28 @@ lam levels_need {N Rn: Nat} (want: Idx N, box: «Rn; Nat» → Nat, fills: Bool)
         | Alloc n  => own (n#slot, go (caps, n#body), 0)
         | Switch n => tile_max (go (at (n#d, tile_min (caps#(n#d), core.nat.sub (n#c, 1))), n#small), go (caps, n#big));
 
+/// ### Scope chain
+/// A target ranks the scopes it runs a tree in from the outermost, 0, to the innermost, `n - 1`: a `Split` binds nothing or enters one scope, and a fill runs at one scope, its work shared among the instance of that scope it runs in.
+/// `sync` is the outermost scope whose instances can wait for each other within one run.
+anx let Chain = [n sync: Nat];
+/// A storage space: written at scope `writable` or below it, read within one instance of scope `visible`, which holds `budget` bytes of it.
+anx let ScopeSpace = [writable visible budget: Nat];
+/// The CPU's chain: the one unit that runs the tree, and its memory.
+anx lam chain_cpu (_: []): Chain = (1, 0);
+anx lam space_cpu (_: []): ScopeSpace = (0, 0, levels_unbounded);
+/// r-order: a `Split` that enters scope `s` where the `Split`s above entered `at`: never back up the chain, though several may enter one scope.
+anx lam scope_order (at s: Nat): Bool = at <= s;
+/// r-conv: a fill at scope `fill` where the instances of scope `conv` and of every scope below it still run together.
+anx lam scope_conv (conv fill: Nat): Bool = conv <= fill;
+/// r-vis: a fill at scope `fill` into the space `sp` can write it, and everything below the fill that reads it sees it.
+anx lam scope_vis (sp: ScopeSpace, fill: Nat): Bool = let (writable, visible, _) = sp; core.select (writable <= fill, visible <= fill, ff);
+/// r-stage: a binding of a producer's tree, entering scope `s`, lies strictly below the scope `fill` its `Stage` fills at.
+anx lam scope_stage (fill s: Nat): Bool = fill < s;
+/// r-leaf: a leaf whose engine runs at scope `entry`, where the `Split`s above entered `at`.
+anx lam scope_leaf (at entry: Nat): Bool = at <= entry;
+/// r-budget: `used` bytes live at once in an instance of `sp`'s scope.
+anx lam scope_budget (sp: ScopeSpace, used: Nat): Bool = let (_, _, budget) = sp; used <= budget;
+
 /// A slot as `sched_check` sees it: what the check clauses read of a `LevelsView`, which leaves out its data and its producer.
 /// `ready` says that the slot holds its data, as `levels_ready` does of the view's producer.
 nom SchedSlot (Rn: Nat) = [
@@ -2699,7 +2721,12 @@ anx lam sched_check {N Rn: Nat} (Ro: Nat) (Sr origin: «Rn; Nat», lanes: Nat) (
             let c_held = refly.check (core.select (v#ready, tt, core.select (0 < v#sn, core.select (v#sn < held, ff, tt), tt)), tt, "SchedTree: a Stage needs more than its Alloc holds");
             let v2     = (v#r, bcap, ‹Rn; 1›, v#aff, v#reads, tt, 0, ff) inj SchedSlot Rn;
             both (c_held, k (g#views ← (vs#slot ← v2)));
-        ((fill, plain)#(v#ready)) k;
+        // A CPU binds no scope, so a fill runs at its one scope, where its memory is.
+        let (n, sync) = chain_cpu ();
+        let unit  = core.nat.sub (n, 1);
+        let c_scope = refly.check (core.select (scope_conv (sync, unit), scope_vis (space_cpu (), unit), ff), tt,
+            "SchedTree: a Stage fills where its instances do not run together or cannot see its storage");
+        both (c_scope, ((fill, plain)#(v#ready)) k);
 
     let check_alloc = λ (slot: Idx N, t: SchedTree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
         let axes = g#loops;

@@ -1078,6 +1078,23 @@ anx let Device = [smem_max items regs_sm regs_part: Nat];
 /// The device the kernels are built for: sm_90 with its opt-in maximum of shared memory.
 anx lam device (_: []): Device = (232448, 1024, 65536, 16384);
 
+/// The scopes of a GPU kernel from the outermost: device 0, work-group 1, warpgroup 2, warp 3, work-item 4, of which work-groups wait for each other only across kernels.
+/// `unit` is the scope a `Threads` `Split` enters, whose instances hold the registers of the leaves below it: the work-item in `simt_run`, the `Leaf` engine's warpgroup or warp in `aam_run`.
+anx let Chain = [scopes: tensor.Chain, unit: Nat];
+/// The scope at which an engine's `Leaf` runs.
+lam engine_scope (e: Engine): Nat = match e with | Scalar _ => 4 | Mma _ => 3 | Wgmma _ => 2;
+anx lam chain_simt (_: []): Chain = ((5, 1), 4);
+anx lam chain_aam (e: Engine): Chain = ((5, 1), engine_scope e);
+/// The scope a `Split` of `mode` enters, or the chain's length where it binds none; a `Reduce` enters the work-item's.
+lam bind_scope (c: Chain) (mode: Bind): Nat =
+    let ((n, _), unit) = c;
+    match mode with
+        | Serial _ => n | Grid _ => 1 | Threads _ => unit | Strided _ => 4 | Chunked _ => 4 | Warps _ => 3;
+/// Shared memory is written and read within a work-group, registers within a unit; registers are not counted here.
+lam chain_space (c: Chain) (s: Space): tensor.ScopeSpace =
+    let (_, unit) = c;
+    match s with | Shared _ => (1, 1, (device ())#smem_max) | Regs _ => (unit, unit, tensor.levels_unbounded);
+
 /// `ff` once `x` is known, so that a check of it fails only where the interpreter meets it, not in a match arm built for any node.
 lam simt_never {X: *} (x: X)@(core.pe.is_closed x): Bool = ff;
 
@@ -1316,7 +1333,7 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
 /// Whether `simt_run` can run `sched` over loops of the extents `Sr`, with its `pad`, `vw`, `deps`, `inner`, `accum_ok` and `order`; `esz` are the bytes of an element of each slot.
 /// `check_<node>` is the check clause of a node: it holds on the state the nodes above leave, of which the clauses keep what none of them needs a memory or a work-item's id for, and hands the states of the tiles below it to the clauses of its body.
 /// A clause that fails reports itself by `refly.check` and leaves the result stuck.
-anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «N; «Rn; Bool»», inner esz: «N; Nat», accum_ok: Bool, order: Nat)
+anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw osz: Nat, deps: «N; «Rn; Bool»», inner esz: «N; Nat», accum_ok: Bool, order: Nat)
     (sched: Tree (N, Rn)): Bool =
     let c_vw  = refly.check (core.select (vw == 1, tt, vw == 4), tt, "gpu.simt_run: the vector width must be 1 or 4");
     let pad   = core.select (vw == 1, pad, core.nat.mul (tensor.tile_up (pad, vw), vw));
@@ -1324,8 +1341,11 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
     let Axis  = [ext: Nat, exact bnd: Bool, epoch run: Nat];
     let Axes  = «Rn; Axis»;
     let View  = [dep: «Rn; Bool», inn sn: Nat, staged: Bool, bepoch: «Rn; Nat»];
+    // `at` is the innermost scope the bindings above entered, `conv` the outermost whose instances still run together.
     // The clauses read and update the state by field, so that it may grow.
-    let Ghost = [cut box: Axes, views: «N; View», pass shared: Nat];
+    let Ghost = [cut box: Axes, views: «N; View», pass shared at conv: Nat];
+    let chain = chain_simt ();
+    let ((_, sync), _) = chain;
     let Check = Ghost → Bool;
     let both  = λ (a b: Bool): Bool = core.bit2.and 2 (a, b);
     // A clause takes the clauses below it as `k` wherever it may skip them, so that only the tiles it picks are checked.
@@ -1348,6 +1368,12 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
         both (c_cut, k g);
 
     let check_split = λ (d: Idx Rn, ts: Nat, mode: Bind, pipe: Bool, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
+        let (binds, _) = simt_binding mode;
+        let s_in  = bind_scope chain mode;
+        let c_ord = refly.check (core.select (binds, tensor.scope_order (g#at, s_in), tt), tt, "Tree: a GPU Split enters a scope above one a Split above it entered");
+        let c_car = refly.check (core.select (core.select (binds, ff, Ro < core.idx2nat d + 1), core.select (simt_binds @(N, Rn) sub, ff, tt), tt), tt,
+            "Tree: a serial loop of a reduction lies above the binding whose registers carry its sum");
+        let g     = (g, g#at ← s_in)#(binds);
         let ax    = g#cut;
         let blk   = g#box;
         let phase = g#pass;
@@ -1398,7 +1424,7 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
                   lazy (core.ncmp.ne (tail, 0), λ (k: Check): Bool = tile (k, tail, phase), k));
         let run   = match mode with
             | Serial _ => serial | Grid _ => grid | Threads _ => bound | Strided _ => cyclic | Chunked _ => cyclic | Warps _ => warps;
-        both (c_ts, both (c_ext, both (c_run, both (c_cyc, both (c_red, ((run, piped)#(pipe)) k)))));
+        both (c_ord, both (c_car, both (c_ts, both (c_ext, both (c_run, both (c_cyc, both (c_red, ((run, piped)#(pipe)) k)))))));
 
     let check_reduce = λ (d: Idx Rn, w: Nat, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
         let ax     = g#cut;
@@ -1407,11 +1433,21 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
         let c_only = refly.check (core.select (core.select (1 < w, w == NT, ff), core.select (simt_binds @(N, Rn) sub, ff, tt), ff), tt,
             "Tree: a GPU Reduce must be the only binding of the work-items, below every other");
         let c_ord  = refly.check (core.select (1 < w, 0 < order, tt), tt, "Tree: a GPU Reduce merges work-items only by a combiner that may reassociate");
+        let item   = bind_scope chain Bind#Threads;
+        let c_up   = refly.check (core.select (1 < w, tensor.scope_order (g#at, item), tt), tt, "Tree: a GPU Reduce enters a scope above one a Split above it entered");
+        // The work-items merge across their work-group, through shared memory that no Alloc holds: a word of each warp per register.
+        let c_conv = refly.check (core.select (1 < w, tensor.scope_conv (g#conv, sync), tt), tt, "Tree: a GPU Reduce merges work-items that do not run together");
+        let warps  = core.nat.div (w, 32);
+        let merged = core.nat.add (g#shared, core.select (1 < warps, core.nat.mul (R, core.nat.mul (warps, osz)), 0));
+        let c_smem = refly.check (core.select (1 < w, tensor.scope_budget (chain_space chain Space#Shared, merged), tt), tt,
+            "Tree: a GPU Reduce merges in more shared memory than a work-group has left");
         let a      = ax#d;
-        let part   = λ (k: Check, ext: Nat): Bool = k (g#cut ← (ax#d ← (ext, a#exact, tt, a#epoch, 1)));
-        let full   = lazy (core.ncmp.ne (core.nat.div (a#ext, w), 0), λ (k: Check): Bool = part (k, core.nat.div (a#ext, w)), k);
-        let tail   = lazy (core.ncmp.ne (core.nat.rem (a#ext, w), 0), λ (k: Check): Bool = part (k, 1), k);
-        both (c_red, both (c_only, both (c_ord, both (full, tail))));
+        let g      = (g, g#at ← item)#(1 < w);
+        let part   = λ (k: Check, ext apart: Nat): Bool = k ((g#cut ← (ax#d ← (ext, a#exact, tt, a#epoch, 1)))#conv ← apart);
+        let full   = lazy (core.ncmp.ne (core.nat.div (a#ext, w), 0), λ (k: Check): Bool = part (k, core.nat.div (a#ext, w), g#conv), k);
+        // Only the first work-items take an element of the tail, so below it the work-items run apart.
+        let tail   = lazy (core.ncmp.ne (core.nat.rem (a#ext, w), 0), λ (k: Check): Bool = part (k, 1, item), k);
+        both (c_red, both (c_only, both (c_ord, both (c_up, both (c_conv, both (c_smem, both (full, tail)))))));
 
     let check_alloc = λ (slot: Idx N, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
         let ax     = g#cut;
@@ -1435,14 +1471,19 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
         let bext   = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#ext, 1)›;
         let (_, total) = simt_box @Rn (v#dep, bext, pad, fast);
         let c_held = refly.check (core.nat.mul (total, (1, 2)#(phase == 2)) <= v#sn, tt, "Tree: a GPU Stage needs more than its Alloc holds");
-        both (c_once, both (c_held, k (g#views ← (vs#slot ← (v#dep, v#inn, v#sn, tt, ‹e: Rn; (blk#e)#epoch›)))));
+        // The work-items of a work-group fill its box together.
+        let fill   = sync;
+        let c_conv = refly.check (tensor.scope_conv (g#conv, fill), tt, "Tree: a GPU Stage fills a work-group's box where its work-items do not run together");
+        let c_vis  = refly.check (tensor.scope_vis (chain_space chain Space#Shared, fill), tt, "Tree: a GPU Stage fills a space its readers do not see");
+        both (c_once, both (c_held, both (c_conv, both (c_vis, k (g#views ← (vs#slot ← (v#dep, v#inn, v#sn, tt, ‹e: Rn; (blk#e)#epoch›)))))));
 
     let check_switch = λ (d: Idx Rn, c: Nat, small big: Check): Check = λ (g: Ghost): Bool = ((big, small)#((g#cut#d)#ext < c)) g;
 
     lam go (node: Tree (N, Rn))@(core.pe.is_closed node): Check =
         match node with
             | Leaf e   => λ (g: Ghost): Bool =
-                both (refly.check (tree_engine e == 0, tt, "Tree: a Leaf of gpu.simt_run computes by the Scalar engine"), check_leaf g)
+                both (refly.check (tree_engine e == 0, tt, "Tree: a Leaf of gpu.simt_run computes by the Scalar engine"),
+                      both (refly.check (tensor.scope_leaf (g#at, engine_scope e), tt, "Tree: a Leaf lies below a scope finer than its engine's"), check_leaf g))
             | Split n  => check_split (n#d, n#ts, n#mode, ff, n#body, go (n#body))
             | Reduce n => check_reduce (n#d, n#w, n#body, go (n#body))
             | Stage n  => check_stage (n#slot, go (n#body))
@@ -1459,7 +1500,7 @@ anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «
                       check_split (n#d, n#ts, Bind#Serial tensor.SplitMode#Fixed, tt, n#body, go (n#body)) g);
 
     let whole = ‹e: Rn; (Sr#e, tt, ff, 0, 1)›;
-    both (c_vw, scope (sched, go sched, (whole, whole, ‹i: N; (deps#i, inner#i, 0, ff, ‹Rn; 0›)›, 0, 0)));
+    both (c_vw, scope (sched, go sched, (whole, whole, ‹i: N; (deps#i, inner#i, 0, ff, ‹Rn; 0›)›, 0, 0, 0, sync)));
 
 /// Runs `sched` over the loops of extents `Sr` as the work-item `item` of the work-group `group` of a SIMT kernel.
 /// `reads#i` loads slot `i` at loop coordinates, `reads4#i` the 4 elements from there along `inner#i`, as one access if `v4#i`;
@@ -1477,7 +1518,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     (sched: Tree (N, Rn))
     (m1: GlobalM, m3: SharedM, group item: Nat)
     : [GlobalM, SharedM] =
-    let sched = refly.check (simt_check @(N, Rn) Ro (Sr, pad, vw, deps, inner, ‹i: N; core.trait.size (Ts#i)›, accum_ok, order) sched, sched, "Tree: the tree fails gpu.simt_check");
+    let sched = refly.check (simt_check @(N, Rn) Ro (Sr, pad, vw, core.trait.size To, deps, inner, ‹i: N; core.trait.size (Ts#i)›, accum_ok, order) sched, sched, "Tree: the tree fails gpu.simt_check");
     // Runs of 4 keep their 16-byte alignment in shared memory only if every row does.
     let pad = core.select (vw == 1, pad, core.nat.mul (tensor.tile_up (pad, vw), vw));
     let (G, NT, R) = simt_shape @(N, Rn) Ro (Sr, sched);
@@ -2626,6 +2667,64 @@ anx lam aam_check {N Rn: Nat} (Ro: Nat) (c: AamCert (N, Rn)): Nat =
     let r12   = core.select (ws, core.select (wg, aam_all @N ‹i: N; engine#i <= 1›, ff), tt);
     aam_sum @12 (bit (r1, 1), bit (r2, 2), bit (r3, 4), bit (r4, 8), bit (r5, 16), bit (r6, 32), bit (r7, 64), bit (r8, 128), bit (r9, 256), bit (r10, 512), bit (r11, 1024), bit (r12, 2048));
 
+/// The outermost scope a binding of `t` enters on the chain `c`, or the chain's length if none does.
+lam tree_outer_bind {N Rn: Nat} (c: Chain, t: Tree (N, Rn))@(core.pe.is_closed t): Nat =
+    let go = λ (b: Tree (N, Rn)): Nat = tree_outer_bind @(N, Rn) (c, b);
+    match t with
+        | Leaf _       => let ((n, _), _) = c; n
+        | Split n      => tensor.tile_min (bind_scope c (n#mode), go (n#body))
+        | Reduce n     => tensor.tile_min (bind_scope c Bind#Threads, go (n#body))
+        | StageAsync n => go (n#body)
+        | PackAsync n  => go (n#body)
+        | Pipeline n   => go (n#body)
+        | Stage n      => go (n#body)
+        | Alloc n      => go (n#body)
+        | Switch n     => tensor.tile_min (go (n#small), go (n#big));
+
+/// Whether `t` keeps to the scope chain of its leaves' engine (`chain_aam`) when `aam_run` runs it with the slots `slots` over loops whose first `Ro` are the output's.
+/// Its bindings go down the chain (r-order); a loop of the reduction runs inside the unit whose registers carry the sum; an asynchronous copy fills the work-group's box, and a `Stage` the unit's if its slot is in registers, else the work-group's,
+/// where the instances of that scope run together (r-conv) and into a space they write and every reader below sees (r-vis); a produced slot's tree binds only scopes below its fill (r-stage);
+/// and a `Leaf` lies no deeper than its engine's scope (r-leaf).
+/// A clause that fails reports itself by `refly.check` and leaves the result stuck.
+anx lam aam_scope_check {N Rn: Nat} (Ro: Nat) (slots: AamSlots (N, Rn)) (t: Tree (N, Rn)): Bool =
+    let (_, made, prods, _, _) = slots;
+    let (_, _, _, _, eng) = tree_facts @(N, Rn) (ff, t);
+    let chain = chain_aam ((Engine#Mma, Engine#Wgmma)#(eng#2₃));
+    let ((none, group), unit) = chain;
+    // `at` is the innermost scope the bindings above entered, `conv` the outermost whose instances still run together, and `space#i` slot `i`'s space: 0 none, 1 shared, 2 registers.
+    let Ghost = [at conv: Nat, space: «N; Nat»];
+    let Check = Ghost → Bool;
+    let both  = λ (a b: Bool): Bool = core.bit2.and 2 (a, b);
+    let space_of = λ (c: Nat): tensor.ScopeSpace = (chain_space chain Space#Shared, chain_space chain Space#Regs)#(c == 2);
+    let carry = λ (serial: Bool, d: Idx Rn, g: Ghost): Bool =
+        refly.check (core.select (core.select (serial, Ro < core.idx2nat d + 1, ff), unit <= g#at, tt), tt,
+            "Tree: a serial loop of a reduction lies above the binding whose registers carry its sum");
+    let fill  = λ (slot: Idx N, at: Nat, k: Check): Check = λ (g: Ghost): Bool =
+        let sp = (g#space)#slot;
+        let c_conv = refly.check (tensor.scope_conv (g#conv, at), tt, "Tree: an aam_run fill runs where the units of its scope do not run together");
+        let c_vis  = refly.check (core.select (sp == 0, tt, tensor.scope_vis (space_of sp, at)), tt, "Tree: an aam_run fill writes a space its readers do not see");
+        let c_prod = refly.check (core.select (made#slot, tensor.scope_stage (at, tree_outer_bind @(N, Rn) (chain, prods#slot)), tt), tt,
+            "Tree: a produced slot's tree binds a scope no deeper than its Stage fills at");
+        both (c_conv, both (c_vis, both (c_prod, k g)));
+    lam go (node: Tree (N, Rn))@(core.pe.is_closed node): Check =
+        match node with
+            | Leaf e       => λ (g: Ghost): Bool = refly.check (tensor.scope_leaf (g#at, engine_scope e), tt, "Tree: a Leaf lies below a scope finer than its engine's")
+            | Split n      => λ (g: Ghost): Bool =
+                let s_in  = bind_scope chain (n#mode);
+                let binds = s_in < none;
+                let c_ord = refly.check (core.select (binds, tensor.scope_order (g#at, s_in), tt), tt, "Tree: a GPU Split enters a scope above one a Split above it entered");
+                both (c_ord, both (carry (core.select (binds, ff, tt), n#d, g), go (n#body) ((g, g#at ← s_in)#(binds))))
+            | Reduce n     => go (n#body)
+            | StageAsync n => fill (n#slot, group, go (n#body))
+            | PackAsync n  => fill (n#slot, group, go (n#body))
+            | Pipeline n   => λ (g: Ghost): Bool = both (carry (tt, n#d, g), go (n#body) g)
+            | Stage n      => λ (g: Ghost): Bool = fill (n#slot, (group, unit)#((g#space)#(n#slot) == 2), go (n#body)) g
+            | Alloc n      => λ (g: Ghost): Bool =
+                let code = match n#space with | Shared _ => 1 | Regs _ => 2;
+                go (n#body) (g#space ← ((g#space)#(n#slot) ← code))
+            | Switch n     => λ (g: Ghost): Bool = both (go (n#small) g, go (n#big) g);
+    go t (0, group, ‹N; 0›);
+
 /// A loop of a work-group's or unit's tile: the elements `lo .. lo + ext`.
 let AamAxis = [lo ext: Nat];
 
@@ -2662,6 +2761,7 @@ anx lam aam_run {N: Nat, T: *, Ro Rn: Nat}
     (m1: GlobalM, m3: SharedM, group item: Nat)
     : [GlobalM, SharedM] =
     let esz    = core.trait.size T;
+    let sched  = refly.check (aam_scope_check @(N, Rn) Ro slots sched, sched, "gpu.aam_run: the tree fails gpu.aam_scope_check");
     let cert   = aam_cert @(N, Rn) (Sr, outer, inner, esz, merge, order, groups) slots sched;
     let (_, made, _, (lhs, rhs), ops) = slots;
     let (stateful, stat0, _, _, _, fin) = red;
