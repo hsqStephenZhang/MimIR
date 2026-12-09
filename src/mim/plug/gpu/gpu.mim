@@ -1313,6 +1313,154 @@ lam simt_need {N Rn: Nat} (Ro: Nat, want: Idx N, dep: «Rn; Bool», inner pad vw
         | Alloc n  => own (n#slot, go (caps, bound, runs, n#body), 0)
         | Switch n => (go (caps, bound, runs, n#big), go (caps, bound, runs, n#small))#(cap (n#d) < n#c);
 
+/// Whether `simt_run` can run `sched` over loops of the extents `Sr`, with its `pad`, `vw`, `deps`, `inner`, `accum_ok` and `order`; `esz` are the bytes of an element of each slot.
+/// `check_<node>` is the check clause of a node: it holds on the state the nodes above leave, of which the clauses keep what none of them needs a memory or a work-item's id for, and hands the states of the tiles below it to the clauses of its body.
+/// A clause that fails reports itself by `refly.check` and leaves the result stuck.
+anx lam simt_check {N Rn: Nat} (Ro: Nat) (Sr: «Rn; Nat», pad vw: Nat, deps: «N; «Rn; Bool»», inner esz: «N; Nat», accum_ok: Bool, order: Nat)
+    (sched: Tree (N, Rn)): Bool =
+    let c_vw  = refly.check (core.select (vw == 1, tt, vw == 4), tt, "gpu.simt_run: the vector width must be 1 or 4");
+    let pad   = core.select (vw == 1, pad, core.nat.mul (tensor.tile_up (pad, vw), vw));
+    let (_, NT, R) = simt_shape @(N, Rn) Ro (Sr, sched);
+    let Axis  = [ext: Nat, exact bnd: Bool, epoch run: Nat];
+    let Axes  = «Rn; Axis»;
+    let View  = [dep: «Rn; Bool», inn sn: Nat, staged: Bool, bepoch: «Rn; Nat»];
+    // The clauses read and update the state by field, so that it may grow.
+    let Ghost = [cut box: Axes, views: «N; View», pass shared: Nat];
+    let Check = Ghost → Bool;
+    let both  = λ (a b: Bool): Bool = core.bit2.and 2 (a, b);
+    // A clause takes the clauses below it as `k` wherever it may skip them, so that only the tiles it picks are checked.
+    let lazy  = λ (c: Bool, f: Check → Bool, k: Check): Bool = ((λ (_: Check): Bool = tt, f)#(c)) k;
+    let out_d = ‹e: Rn; core.idx2nat e < Ro›;
+    let exts  = λ (ax: Axes): «Rn; Nat» = ‹e: Rn; (ax#e)#ext›;
+    let runs  = λ (ax: Axes): «Rn; Bool» = ‹e: Rn; 1 < (ax#e)#run›;
+
+    let check_leaf = λ (g: Ghost): Bool =
+        let ax = g#cut;
+        let vs = g#views;
+        let moved = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc))
+            (‹i: N; vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
+                core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, ff)›, ff);
+        refly.check (core.select (moved, ff, tt), tt, "Tree: a Split between a GPU Stage and its Leaf moves the work-group box it staged");
+
+    let scope = λ (sub: Tree (N, Rn), k: Check, g: Ghost): Bool =
+        let c_cut = refly.check (core.select (simt_binds @(N, Rn) sub, tt, tensor.tile_prod @Rn (exts (g#cut), out_d) == R), tt,
+            "Tree: a GPU tile is cut along an output loop below the work-item's binding");
+        both (c_cut, k g);
+
+    let check_split = λ (d: Idx Rn, ts: Nat, mode: Bind, pipe: Bool, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
+        let ax    = g#cut;
+        let blk   = g#box;
+        let phase = g#pass;
+        let c_ts  = refly.check (0 < ts, tt, "Tree: a Split needs a positive tile size");
+        let c_ext = refly.check (simt_static mode, tt, "Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
+        let a     = ax#d;
+        let c     = a#ext;
+        let (bind, items) = simt_binding mode;
+        let cyc   = match mode with
+            | Strided _ => tt | Chunked _ => tt | Serial _ => ff | Grid _ => ff | Threads _ => ff | Warps _ => ff;
+        let chunk = match mode with
+            | Chunked _ => vw | Strided _ => 1 | Serial _ => 1 | Grid _ => 1 | Threads _ => 1 | Warps _ => 1;
+        let blocky = core.select (bind, core.select (cyc, ff, tt), ff);
+        let caps  = ‹e: Rn; core.select (core.icmp.e (e, d), (tensor.tile_min (c, ts), ts)#(blocky), (ax#e)#ext)›;
+        let (_, i_in, _) = simt_shape @(N, Rn) Ro (caps, sub);
+        let even  = core.select (a#exact, core.nat.rem (c, ts) == 0, ff);
+        let c_run = refly.check (a#run == 1, tt, "Tree: a GPU Split cuts a loop a work-item already takes in runs");
+        let c_cyc = refly.check (core.select (cyc, core.select (core.nat.rem (c, ts) == 0, core.nat.rem (ts, chunk) == 0, ff), tt), tt,
+            "Tree: a Strided or Chunked Split must cut its loop evenly, into whole runs");
+        let red   = Ro < core.idx2nat d + 1;
+        let grid_red = core.select (bind, core.select (items, ff, red), ff);
+        let c_red = refly.check (core.select (grid_red, core.select (core.select (accum_ok, order == 2, ff), core.nat.rem (c, ts) == 0, ff), tt), tt,
+            "Tree: a GPU Split binds a reduction loop to work-groups only in whole tiles of a sum accum can add in arrival order");
+        let at    = λ (axes: Axes, a2: Axis): Axes = axes#d ← a2;
+        let grid  = λ (k: Check): Bool =
+            let a2 = (ts, even, ff, core.nat.add (a#epoch, 1), 1);
+            scope (sub, k, (g#cut ← at (ax, a2))#box ← at (blk, a2));
+        let bound = λ (k: Check): Bool = scope (sub, k, g#cut ← at (ax, (ts, even, tt, a#epoch, 1)));
+        // Every arm is built for any mode, so the checks hold vacuously unless the mode is `Warps`.
+        let warps = λ (k: Check): Bool =
+            let wm     = match mode with
+                | Warps _ => tt | Serial _ => ff | Grid _ => ff | Threads _ => ff | Strided _ => ff | Chunked _ => ff;
+            let c_out  = refly.check (core.select (wm, core.select (red, ff, tt), tt), tt, "Tree: a Warps Split binds tiles of an output loop");
+            let c_warp = refly.check (core.select (wm, i_in == core.nat.mul (32, simt_warp_tiles @(N, Rn) (caps, sub)), tt), tt,
+                "Tree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items");
+            both (c_out, both (c_warp, bound k));
+        let cyclic = λ (k: Check): Bool = scope (sub, k, g#cut ← at (ax, (ts, a#exact, tt, a#epoch, chunk)));
+        let full  = core.nat.div (c, ts);
+        let tail  = core.nat.rem (c, ts);
+        let tile  = λ (k: Check, ext ph: Nat): Bool =
+            let a2 = (ext, a#exact, a#bnd, (core.nat.add (a#epoch, 1), a#epoch)#(a#bnd), 1);
+            k (((g#cut ← at (ax, a2))#box ← (at (blk, a2), blk)#(a#bnd))#pass ← ph);
+        let serial = λ (k: Check): Bool =
+            both (lazy (core.ncmp.ne (full, 0), λ (k: Check): Bool = tile (k, ts, phase), k), lazy (core.ncmp.ne (tail, 0), λ (k: Check): Bool = tile (k, tail, phase), k));
+        // The first tile only stages, every step runs its tile from a buffer, and the tail runs as a serial tile does.
+        let piped = λ (k: Check): Bool =
+            both (lazy (core.ncmp.ne (full, 0), λ (k: Check): Bool = both (tile (k, ts, 1), tile (k, ts, 2)), k),
+                  lazy (core.ncmp.ne (tail, 0), λ (k: Check): Bool = tile (k, tail, phase), k));
+        let run   = match mode with
+            | Serial _ => serial | Grid _ => grid | Threads _ => bound | Strided _ => cyclic | Chunked _ => cyclic | Warps _ => warps;
+        both (c_ts, both (c_ext, both (c_run, both (c_cyc, both (c_red, ((run, piped)#(pipe)) k)))));
+
+    let check_reduce = λ (d: Idx Rn, w: Nat, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
+        let ax     = g#cut;
+        // Asked of `w` too, since a clause of the run's parameters alone would fold before any tree is given.
+        let c_red  = refly.check (core.select (1 < w, Ro < core.idx2nat d + 1, tt), tt, "Tree: a Reduce needs a reduction loop");
+        let c_only = refly.check (core.select (core.select (1 < w, w == NT, ff), core.select (simt_binds @(N, Rn) sub, ff, tt), ff), tt,
+            "Tree: a GPU Reduce must be the only binding of the work-items, below every other");
+        let c_ord  = refly.check (core.select (1 < w, 0 < order, tt), tt, "Tree: a GPU Reduce merges work-items only by a combiner that may reassociate");
+        let a      = ax#d;
+        let part   = λ (k: Check, ext: Nat): Bool = k (g#cut ← (ax#d ← (ext, a#exact, tt, a#epoch, 1)));
+        let full   = lazy (core.ncmp.ne (core.nat.div (a#ext, w), 0), λ (k: Check): Bool = part (k, core.nat.div (a#ext, w)), k);
+        let tail   = lazy (core.ncmp.ne (core.nat.rem (a#ext, w), 0), λ (k: Check): Bool = part (k, 1), k);
+        both (c_red, both (c_only, both (c_ord, both (full, tail))));
+
+    let check_alloc = λ (slot: Idx N, sub: Tree (N, Rn), k: Check): Check = λ (g: Ghost): Bool =
+        let ax     = g#cut;
+        let blk    = g#box;
+        let vs     = g#views;
+        let smem   = g#shared;
+        let v      = vs#slot;
+        let n      = simt_need @(N, Rn) (Ro, slot, v#dep, v#inn, pad, vw) (exts blk, ‹e: Rn; (ax#e)#bnd›, runs ax, 1, sub);
+        let used   = core.nat.add (smem, core.nat.mul (tensor.tile_up (core.nat.mul (n, esz#slot), 16), 16));
+        let c_smem = refly.check (used <= (device ())#smem_max, tt, "Tree: a GPU tree takes more shared memory than a work-group has");
+        both (c_smem, k (((g#views ← (vs#slot ← (v#dep, v#inn, n, ff, v#bepoch)))#shared ← used, g)#(n == 0)));
+
+    let check_stage = λ (slot: Idx N, k: Check): Check = λ (g: Ghost): Bool =
+        let ax     = g#cut;
+        let blk    = g#box;
+        let vs     = g#views;
+        let phase  = g#pass;
+        let v      = vs#slot;
+        let c_once = refly.check (core.select (0 < v#sn, core.select (v#staged, ff, tt), ff), tt, "Tree: a GPU Stage needs an Alloc above it and stages its slot once");
+        let fast   = simt_fast @Rn (Ro, v#dep, runs ax, v#inn);
+        let bext   = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#ext, 1)›;
+        let (_, total) = simt_box @Rn (v#dep, bext, pad, fast);
+        let c_held = refly.check (core.nat.mul (total, (1, 2)#(phase == 2)) <= v#sn, tt, "Tree: a GPU Stage needs more than its Alloc holds");
+        both (c_once, both (c_held, k (g#views ← (vs#slot ← (v#dep, v#inn, v#sn, tt, ‹e: Rn; (blk#e)#epoch›)))));
+
+    let check_switch = λ (d: Idx Rn, c: Nat, small big: Check): Check = λ (g: Ghost): Bool = ((big, small)#((g#cut#d)#ext < c)) g;
+
+    lam go (node: Tree (N, Rn))@(core.pe.is_closed node): Check =
+        match node with
+            | Leaf e   => λ (g: Ghost): Bool =
+                both (refly.check (tree_engine e == 0, tt, "Tree: a Leaf of gpu.simt_run computes by the Scalar engine"), check_leaf g)
+            | Split n  => check_split (n#d, n#ts, n#mode, ff, n#body, go (n#body))
+            | Reduce n => check_reduce (n#d, n#w, n#body, go (n#body))
+            | Stage n  => check_stage (n#slot, go (n#body))
+            | Alloc n  => λ (g: Ghost): Bool =
+                both (refly.check (tree_shared (n#space), tt, "Tree: an Alloc of gpu.simt_run takes shared memory"), check_alloc (n#slot, n#body, go (n#body)) g)
+            | Switch n => check_switch (n#d, n#c, go (n#small), go (n#big))
+            | StageAsync n  => λ (g: Ghost): Bool =
+                both (refly.check (simt_never n, tt, "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync"), go (n#body) g)
+            | PackAsync n   => λ (g: Ghost): Bool =
+                both (refly.check (simt_never n, tt, "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync"), go (n#body) g)
+            | Pipeline n    => λ (g: Ghost): Bool =
+                both (refly.check (core.select (n#depth == 2, simt_coop (n#place), ff), tt,
+                          "Tree: gpu.simt_run double-buffers by the work-items that compute, so its Pipeline has depth 2 and place Coop"),
+                      check_split (n#d, n#ts, Bind#Serial tensor.SplitMode#Fixed, tt, n#body, go (n#body)) g);
+
+    let whole = ‹e: Rn; (Sr#e, tt, ff, 0, 1)›;
+    both (c_vw, scope (sched, go sched, (whole, whole, ‹i: N; (deps#i, inner#i, 0, ff, ‹Rn; 0›)›, 0, 0)));
+
 /// Runs `sched` over the loops of extents `Sr` as the work-item `item` of the work-group `group` of a SIMT kernel.
 /// `reads#i` loads slot `i` at loop coordinates, `reads4#i` the 4 elements from there along `inner#i`, as one access if `v4#i`;
 /// `deps#i` are the loops slot `i` reads, and `inner#i` the one it is contiguous along.
@@ -1329,7 +1477,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
     (sched: Tree (N, Rn))
     (m1: GlobalM, m3: SharedM, group item: Nat)
     : [GlobalM, SharedM] =
-    let vw = refly.check (core.select (vw == 1, tt, vw == 4), vw, "gpu.simt_run: the vector width must be 1 or 4");
+    let sched = refly.check (simt_check @(N, Rn) Ro (Sr, pad, vw, deps, inner, ‹i: N; core.trait.size (Ts#i)›, accum_ok, order) sched, sched, "Tree: the tree fails gpu.simt_check");
     // Runs of 4 keep their 16-byte alignment in shared memory only if every row does.
     let pad = core.select (vw == 1, pad, core.nat.mul (tensor.tile_up (pad, vw), vw));
     let (G, NT, R) = simt_shape @(N, Rn) Ro (Sr, sched);
@@ -1383,10 +1531,6 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
 
     let exec_leaf = λ (st: State): Out =
         let (ax, _, vs, m1, m3, acc, dirty, _, _, _, _, _, _, _, _, _, _) = st;
-        let moved = vec.fold.r @(Bool, Bool) @N (λ (b acc: Bool): Bool = core.select (b, tt, acc))
-            (‹i: N; vec.fold.r @(Bool, Idx Rn) @Rn (λ (e: Idx Rn, acc: Bool): Bool =
-                core.select (core.select ((vs#i)#staged, (deps#i)#e, ff), core.select ((ax#e)#epoch == ((vs#i)#bepoch)#e, acc, tt), acc)) (‹e: Rn; e›, ff)›, ff);
-        let vs = refly.check (core.select (moved, ff, tt), vs, "Tree: a Split between a GPU Stage and its Leaf moves the work-group box it staged");
         let (m1, m3) = ((m1, m3), sync_work_items (m1, m3))#(dirty);
         let ex   = exts ax;
         // The first tile of a `Pipeline` only stages.
@@ -1474,19 +1618,15 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
         (((plain, piped)#(pipe), λ (_: []): Out = (m1, m3, acc))#(skip)) ();
 
     let set = λ (ax: Axes, d: Idx Rn, a: SimtAxis): Axes = ax#d ← a;
-    // The innermost binding holds the work-item's registers.
-    let scope = λ (sub: Tree (N, Rn), k: Body, st: State): Out =
+    // The innermost binding holds the work-item's registers; a tile waits for its subtree, whose bindings pick the arm.
+    let scope = λ (sub: Tree (N, Rn), k: Body, st: State)@(core.pe.is_closed sub): Out =
         let inner = simt_binds @(N, Rn) sub;
-        let st    = refly.check (core.select (inner, tt, tensor.tile_prod @Rn (exts (st#ax), out_d) == R), st,
-            "Tree: a GPU tile is cut along an output loop below the work-item's binding");
         let held = λ (k: Body): Out =
             let (m1, m3, acc) = k (st#acc ← ‹R; init›);
             (flush (st#ax, st#part, m1, acc), m3, acc);
         ((held, λ (k: Body): Out = k st)#(inner)) k;
 
     let exec_split = λ (d: Idx Rn, ts: Nat, mode: Bind, pipe: Bool, sub: Tree (N, Rn), k: Body): Body =
-        let ts = refly.check (0 < ts, ts, "Tree: a Split needs a positive tile size");
-        let ts = refly.check (simt_static mode, ts, "Tree: a GPU loop has a static extent, so no Split of it is a Loop or Peel");
         λ (st: State): Out =
             let a    = st#ax#d;
             let c    = a#ext;
@@ -1499,13 +1639,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             let caps = ‹e: Rn; core.select (core.icmp.e (e, d), (tensor.tile_min (c, ts), ts)#(blocky), (st#ax#e)#ext)›;
             let (g_in, i_in, _) = simt_shape @(N, Rn) Ro (caps, sub);
             let even = core.select (a#exact, core.nat.rem (c, ts) == 0, ff);
-            let st   = refly.check (a#run == 1, st, "Tree: a GPU Split cuts a loop a work-item already takes in runs");
-            let st   = refly.check (core.select (cyc, core.select (core.nat.rem (c, ts) == 0, core.nat.rem (ts, chunk) == 0, ff), tt), st,
-                "Tree: a Strided or Chunked Split must cut its loop evenly, into whole runs");
             let red  = Ro < core.idx2nat d + 1;
-            let grid_red = core.select (bind, core.select (items, ff, red), ff);
-            let st   = refly.check (core.select (grid_red, core.select (core.select (accum_ok, order == 2, ff), core.nat.rem (c, ts) == 0, ff), tt), st,
-                "Tree: a GPU Split binds a reduction loop to work-groups only in whole tiles of a sum accum can add in arrival order");
             let grid = λ (_: []): Out =
                 let t  = core.nat.rem (core.nat.div (group, g_in), tensor.tile_up (c, ts));
                 let a2 = (coord (a, core.nat.mul (t, ts)), a#step, ts, even, ff, 0, core.nat.add (a#epoch, 1), 1, 1);
@@ -1515,14 +1649,7 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                 let o  = core.nat.mul (core.nat.mul (t, ts), a#step);
                 scope (sub, k, st#ax ← set (st#ax, d, (core.nat.add (a#lo, o), a#step, ts, even, tt, core.nat.add (a#rel, o), a#epoch, 1, 1)));
             let threads = λ (_: []): Out = bound st;
-            // Every arm is built for any mode, so the checks hold vacuously unless the mode is `Warps`.
-            let warps = λ (_: []): Out =
-                let wm = match mode with
-                    | Warps _ => tt | Serial _ => ff | Grid _ => ff | Threads _ => ff | Strided _ => ff | Chunked _ => ff;
-                let st = refly.check (core.select (wm, core.select (red, ff, tt), tt), st, "Tree: a Warps Split binds tiles of an output loop");
-                let st = refly.check (core.select (wm, i_in == core.nat.mul (32, simt_warp_tiles @(N, Rn) (caps, sub)), tt), st,
-                    "Tree: a Warps tile is one warp, so each innermost Warps tile holds 32 work-items");
-                bound st;
+            let warps = λ (_: []): Out = bound st;
             // Work-item `t` of `n` takes the runs `t, t + n, …` of `chunk` elements.
             let cyclic = λ (_: []): Out =
                 let n  = core.nat.div (c, ts);
@@ -1586,10 +1713,6 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             ((run, piped)#(pipe)) ();
 
     let exec_reduce = λ (d: Idx Rn, w: Nat, sub: Tree (N, Rn), k: Body): Body =
-        let d = refly.check (Ro < core.idx2nat d + 1, d, "Tree: a Reduce needs a reduction loop");
-        let w = refly.check (core.select (core.select (1 < w, w == NT, ff), core.select (simt_binds @(N, Rn) sub, ff, tt), ff), w,
-            "Tree: a GPU Reduce must be the only binding of the work-items, below every other");
-        let w = refly.check (0 < order, w, "Tree: a GPU Reduce merges work-items only by a combiner that may reassociate");
         λ (st: State): Out =
             let a    = st#ax#d;
             let t    = core.nat.rem (item, w);
@@ -1616,7 +1739,6 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
                     (exts (st#blk), ‹e: Rn; (st#ax#e)#bound›, ‹e: Rn; 1 < (st#ax#e)#run›, 1, sub);
                 let T = Ts#slot;
                 let used = core.nat.add (st#smem, core.nat.mul (tensor.tile_up (core.nat.mul (n, core.trait.size T), 16), 16));
-                let used = refly.check (used <= (device ())#smem_max, used, "Tree: a GPU tree takes more shared memory than a work-group has");
                 let held = λ (k: Body): Out =
                     fun body (m1: GlobalM, m3: SharedM, acc: Regs)@tt: Out =
                         ret (m3, sp) = mem.slot («n; T», addr_space_shared) $ m3;
@@ -1631,15 +1753,13 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
             simt_slot @N @Out (slot, ‹slot: N; λ (_: []): Out =
                 let v    = st#views#slot;
                 let T    = Ts#slot;
-                let blk  = refly.check (core.select (0 < v#sn, core.select (v#staged, ff, tt), ff), st#blk,
-                    "Tree: a GPU Stage needs an Alloc above it and stages its slot once");
+                let blk  = st#blk;
                 let fast = simt_fast @Rn (Ro, v#dep, ‹e: Rn; 1 < (st#ax#e)#run›, v#inner);
                 let inn  = core.idx 0 Rn (v#inner);
                 let bext = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#ext, 1)›;
                 let bstp = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#step, 1)›;
                 let lo   = λ (blk: Axes): «Rn; Nat» = ‹e: Rn; core.select ((v#dep)#e, (blk#e)#lo, 0)›;
                 let (str, total) = simt_box @Rn (v#dep, bext, pad, fast);
-                let str  = refly.check (core.nat.mul (total, (1, 2)#(st#phase == 2)) <= v#sn, str, "Tree: a GPU Stage needs more than its Alloc holds");
                 // Runs of 4 along the loop the slot is contiguous along are one global load, and one shared store if that loop is also contiguous in the box.
                 // A run that may cross the extent loads its elements one by one, those past it as copies of its last one, which no cell reads.
                 let w    = core.select (core.select (vw == 4, (v#dep)#inn, ff), core.nat.rem (bext#inn, 4) == 0, ff);
@@ -1735,16 +1855,15 @@ anx lam simt_run {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *»}
 
     lam eval (node: Tree (N, Rn))@(core.pe.is_closed node): Body =
         match node with
-            | Leaf e   => refly.check (tree_engine e == 0, exec_leaf, "Tree: a Leaf of gpu.simt_run computes by the Scalar engine")
+            | Leaf _   => exec_leaf
             | Split n  => exec_split (n#d, n#ts, n#mode, ff, n#body, eval (n#body))
             | Reduce n => exec_reduce (n#d, n#w, n#body, eval (n#body))
             | Stage n  => exec_stage (n#slot, n#body, eval (n#body))
-            | Alloc n  => refly.check (tree_shared (n#space), exec_alloc (n#slot, n#body, eval (n#body)), "Tree: an Alloc of gpu.simt_run takes shared memory")
+            | Alloc n  => exec_alloc (n#slot, n#body, eval (n#body))
             | Switch n => exec_switch (n#d, n#c, eval (n#small), eval (n#big))
-            | StageAsync n  => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | PackAsync n   => refly.check (simt_never n, eval (n#body), "Tree: gpu.simt_run stages synchronously, so its tree has no StageAsync or PackAsync")
-            | Pipeline n    => refly.check (core.select (n#depth == 2, simt_coop (n#place), ff), exec_split (n#d, n#ts, Bind#Serial tensor.SplitMode#Fixed, tt, n#body, eval (n#body)),
-                "Tree: gpu.simt_run double-buffers by the work-items that compute, so its Pipeline has depth 2 and place Coop");
+            | StageAsync n  => eval (n#body)
+            | PackAsync n   => eval (n#body)
+            | Pipeline n    => exec_split (n#d, n#ts, Bind#Serial tensor.SplitMode#Fixed, tt, n#body, eval (n#body));
 
     let whole = ‹e: Rn; (0, 1, Sr#e, tt, ff, 0, 0, 1, 1)›;
     let none  = ‹i: N; (deps#i, inner#i, 0, ⊥:(SharedPtr «0; Ts#i»), ff, ‹Rn; 0›, ‹Rn; 1›, ‹Rn; 1›, ‹Rn; 0›, inner#i, 0) inj SimtView (Rn, Ts#i)›;
