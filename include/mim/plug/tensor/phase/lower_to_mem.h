@@ -179,6 +179,11 @@ private:
     /// tile.
     DefVec anchors_;
     size_t fuse_depth_ = 0;
+    /// The map-reduces staged as data in the consumer being lowered, the members of its `tensor.LevelsGroup`: a slot
+    /// filled by member `j` is `tensor.prod_by j`.
+    DefVec levels_members_;
+    /// The `tensor.LevelsGroup` of levels_members_.
+    const Def* levels_group();
     /// The groups for `-X tensor:groups=<file>`, the one of the root operation being lowered, and its member whose
     /// slots are being decided.
     std::unique_ptr<Groups> groups_;

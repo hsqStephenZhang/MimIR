@@ -2119,10 +2119,13 @@ lam aff_box {n m: Nat} (f: Aff (n, m)) (lo ext cap: «n; Nat»): [«m; Nat», «
 
 /// How a slot gets its data: the buffer itself, or a producer that computes any box `(lo, ext)` of it on demand into a buffer it is given.
 /// `cap` bounds `ext` and `dyn` marks its run-time extents, from which the producer picks its own tiling.
+/// `By j` is the member `j` of the interpreter's group, which `run_levels_at` runs as data rather than as a closure.
 anx nom Prod (r: Nat, T: *) =
     | Plain: []
-    | Fill:  [lo ext cap: «r; Nat», dyn: «r; Bool»] → [mem.M 0, buffer.Buf (r, ext, T)] → [mem.M 0, buffer.Buf (r, ext, T)];
+    | Fill:  [lo ext cap: «r; Nat», dyn: «r; Bool»] → [mem.M 0, buffer.Buf (r, ext, T)] → [mem.M 0, buffer.Buf (r, ext, T)]
+    | By:    Nat;
 anx lam prod_plain (r: Nat, T: *): Prod (r, T) = (Prod (r, T))#Plain;
+anx lam prod_by (r: Nat, T: *) (j: Nat): Prod (r, T) = (Prod (r, T))#By j;
 
 /// What `LowerToMem` stages a producer by: whether it can be staged, how it fills a box, whether it is a contraction, and its `work`, the operations per element of its result: 0 when it only moves data, 1 when elementwise, else the extent of its reduction.
 /// The tile of an axiom `p.X` is the annex `p.X_tile`, which takes the axiom's arguments with its tensors as buffers.
@@ -2174,7 +2177,8 @@ anx lam gather_tile {T: *, r: Nat} (s_src s_idx: «r; Nat») (dim: Idx r)
 anx lam prod_fill {r: Nat, T: *} (s: «r; Nat») (p: Prod (r, T)) (m: mem.M 0, dst: buffer.Buf (r, s, T)): [mem.M 0, buffer.Buf (r, s, T)] =
     match p with
         | Plain _   => (m, dst)
-        | Fill make => make (‹r; 0›, s, s, ‹r; ff›) (m, dst);
+        | Fill make => make (‹r; 0›, s, s, ‹r; ff›) (m, dst)
+        | By _      => (m, dst);
 
 /// `tensor.pad` as a producer, if it pads with a constant.
 anx lam pad_tile {T: *, r: Nat} (s_in: «r; Nat») (mode: Nat, lo _: «r; Nat») (input: buffer.Buf (r, s_in, T), value: T): Tile (r, T) =
@@ -2232,7 +2236,8 @@ nom LevelsView (Rn: Nat, T: *) = [
 lam levels_ready {r: Nat, T: *} (p: Prod (r, T)): Bool =
     match p with
         | Plain _ => tt
-        | Fill _  => ff;
+        | Fill _  => ff
+        | By _    => ff;
 
 lam levels_plain {Rn: Nat} (r: Nat, f: Aff (Rn, r))@(core.pe.is_closed r)
     : [«Rn; affine.Index», «Rn; affine.Index»] → «r; affine.Index» =
@@ -2761,16 +2766,47 @@ anx lam sched_check {N Rn: Nat} (Ro: Nat) (Sr origin: «Rn; Nat», lanes: Nat) (
             | Switch n  => check_switch (n#d, n#c, go (n#small), go (n#big));
     go sched (‹d: Rn; (Sr#d, cap0#d, dyn0#d, ff, 0)›, slots);
 
+/// ### Groups
+///
+/// A group holds the map-reduces a consumer stages as data, which `run_levels_at` interprets: a slot whose producer is `By j` is filled by the member `j`.
+/// A member's own slots refer to members of the same group, so a group is first-order: no member is a closure over the interpreter.
+/// A member computes a box `(lo, ext)` of its output over loops starting at `lo`, the output loops first, tiled by the tree `tree_of` gives for the static bounds of the box and its run-time extents.
+/// `map_out` may permute the output loops, and `inv` gives the loop that indexes each output dimension; with `finish`, `post` maps every cell at the end of its reduction.
+anx nom LevelsMember = [
+    N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»,
+    Sr: «Rn; Nat», inv: «Ro; Nat»,
+    f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To,
+    post: Fn [mem.M 0, To, []] → [mem.M 0, To], finish: Bool,
+    map_out: «Rn; affine.Index» → «Ro; affine.Index»,
+    maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»,
+    tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn),
+    xs: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»,
+];
+anx nom LevelsGroup = [K: Nat, members: «K; LevelsMember»];
+anx lam levels_member {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
+    (Sr: «Rn; Nat», inv: «Ro; Nat»)
+    (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To)
+    (post: Fn [mem.M 0, To, []] → [mem.M 0, To], finish: Bool)
+    (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
+    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»)
+    (tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn))
+    (xs: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
+    : LevelsMember =
+    (N, To, Ro, Rn, Ts, Rs, Ss, Sr, inv, f, init, post, finish, map_out, maps, prods, tree_of, xs) inj LevelsMember;
+anx lam levels_group (K: Nat) (members: «K; LevelsMember»): LevelsGroup = (K, members) inj LevelsGroup;
+anx lam levels_no_group (_: []): LevelsGroup = levels_group 0 ();
+
 /// `run_levels` whose slots may be producers: a `Stage slot` node computes only the box of the producer that the loops below it read.
 /// `run_levels_with` over the loops starting at `origin`; the output is indexed from zero, so a producer computes a box of its result.
-anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
+anx mutual
+lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
     (So: «Ro; Nat», Sr origin: «Rn; Nat»)
     (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To, post: Fn [mem.M 0, To, []] → [mem.M 0, To])
     (merge: Fn [mem.M 0, To, To] → [mem.M 0, To], lanes: Nat, finish: Bool)
     (epi: [mem.M 0, buffer.Buf (Ro, So, To), «Ro; affine.Index» → «Ro; affine.Index», «Ro; Nat»] → [mem.M 0, buffer.Buf (Ro, So, To)], eager: Bool,
      drain: LevelsDrain (To, Ro, So), drains: Bool)
     (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
-    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»)
+    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)», g: LevelsGroup)
     (sched: SchedTree (N, Rn), cap0: «Rn; Nat», dyn0: «Rn; Bool»)
     (m: mem.M 0, dst0: buffer.Buf (Ro, So, To), xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     : [mem.M 0, buffer.Buf (Ro, So, To)] =
@@ -2991,6 +3027,30 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                 let (axes, vs, m, dst) = st;
                 let (lo, size, cap, dyn_ax) = cols axes;
                 let v = vs#slot;
+                let Make = [lo ext cap: «v#r; Nat», dyn: «v#r; Bool»] → [mem.M 0, buffer.Buf (v#r, ext, Ts#slot)] → [mem.M 0, buffer.Buf (v#r, ext, Ts#slot)];
+                let fill = λ (make: Make) (k: Body): [mem.M 0, D] =
+                    let at   = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
+                    let fa   = v#aff;
+                    let rows = fa#rows;
+                    let (blo, bext, bcap) = aff_box fa (at, size, cap);
+                    let linear = ‹i: v#r; (aff_span (rows#i, fa#vals, at, size))#0₃›;
+                    // A row that divides or takes a modulus spans a box whose extent depends on where the tile starts.
+                    let bdyn = ‹i: v#r; vec.fold.r @(Bool, Idx Rn) @Rn
+                        (λ (d: Idx Rn, acc: Bool): Bool = core.select (dyn_ax#d, core.select (aff_mentions (rows#i, d), tt, acc), acc)) (‹d: Rn; d›, core.select (linear#i, ff, tt))›;
+                    let stored = 0 < v#sn;
+                    let (m, t) = ((λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = buffer.alloc (v#r, bext, Ts#slot) m,
+                                   λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = (m, buffer.view (v#r, bext, Ts#slot) (v#sn, v#store)))#(stored)) ();
+                    let (m, t) = make (blo, bext, bcap, bdyn) (m, t);
+                    // An affine row reads the box at its linear part; any other row at its value less the box's start.
+                    let rel = lm (q o: IxN): «v#r; affine.Index» =
+                        let x = ‹e: Rn; affine.op.add (q#e, o#e)›;
+                        let y = ‹e: Rn; affine.op.add (affine.lit (at#e), x#e)›;
+                        ‹i: v#r; let (h, t) = aff_rel (rows#i, fa#vals, x);
+                            (affine.op.sub (aff_eval (rows#i, fa#vals, y), affine.lit (blo#i)), (affine.lit 0, t)#(h))#(linear#i)›;
+                    let v2 = (v#r, bext, ‹Rn; 1›, zero, rel,
+                              t, v#aff, (Prod (v#r, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
+                    let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
+                    ((buffer.free (v#r, bext, Ts#slot) (m, t), m)#(stored), dst);
                 // Both arms are built, so each takes `k` and PE unfolds the body only in the chosen one.
                 let arm = match v#prod with
                     | Plain _ =>
@@ -3003,30 +3063,8 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
                             let v2    = (r2, s2, ‹Rn; 1›, v#q, levels_plain @Rn (r2, to), buffer.alias (r2, s2, Ts#slot) (v#r, v#s, v#data), to,
                                          (Prod (r2, Ts#slot))#Plain, aff_reads @(Rn, r2) to, aff_linear @(Rn, r2) to, v#sn, v#store, tt) inj LevelsView (Rn, Ts#slot);
                             ((λ (_: []): [mem.M 0, D] = k st, λ (_: []): [mem.M 0, D] = k (st#views#slot ← v2))#(ok)) ()
-                    | Fill make =>
-                        λ (k: Body): [mem.M 0, D] =
-                            let at   = ‹d: Rn; core.nat.add (origin#d, lo#d)›;
-                            let fa   = v#aff;
-                            let rows = fa#rows;
-                            let (blo, bext, bcap) = aff_box fa (at, size, cap);
-                            let linear = ‹i: v#r; (aff_span (rows#i, fa#vals, at, size))#0₃›;
-                            // A row that divides or takes a modulus spans a box whose extent depends on where the tile starts.
-                            let bdyn = ‹i: v#r; vec.fold.r @(Bool, Idx Rn) @Rn
-                                (λ (d: Idx Rn, acc: Bool): Bool = core.select (dyn_ax#d, core.select (aff_mentions (rows#i, d), tt, acc), acc)) (‹d: Rn; d›, core.select (linear#i, ff, tt))›;
-                            let stored = 0 < v#sn;
-                            let (m, t) = ((λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = buffer.alloc (v#r, bext, Ts#slot) m,
-                                           λ (_: []): [mem.M 0, buffer.Buf (v#r, bext, Ts#slot)] = (m, buffer.view (v#r, bext, Ts#slot) (v#sn, v#store)))#(stored)) ();
-                            let (m, t) = make (blo, bext, bcap, bdyn) (m, t);
-                            // An affine row reads the box at its linear part; any other row at its value less the box's start.
-                            let rel = lm (q o: IxN): «v#r; affine.Index» =
-                                let x = ‹e: Rn; affine.op.add (q#e, o#e)›;
-                                let y = ‹e: Rn; affine.op.add (affine.lit (at#e), x#e)›;
-                                ‹i: v#r; let (h, t) = aff_rel (rows#i, fa#vals, x);
-                                    (affine.op.sub (aff_eval (rows#i, fa#vals, y), affine.lit (blo#i)), (affine.lit 0, t)#(h))#(linear#i)›;
-                            let v2 = (v#r, bext, ‹Rn; 1›, zero, rel,
-                                      t, v#aff, (Prod (v#r, Ts#slot))#Plain, v#reads, ff, 0, ⊥:(buffer.Buf (1, 0, Ts#slot)), ff) inj LevelsView (Rn, Ts#slot);
-                            let (m, dst) = k ((st#views#slot ← v2)#tok ← m);
-                            ((buffer.free (v#r, bext, Ts#slot) (m, t), m)#(stored), dst);
+                    | Fill make => fill make
+                    | By j      => fill (levels_make_by (g, j, v#r, Ts#slot));
                 arm k›, λ (_: []): [mem.M 0, D] = k st);
 
     let exec_alloc = λ (slot: Idx N, t: SchedTree (N, Rn), k: Body): Body =
@@ -3096,6 +3134,38 @@ anx lam run_levels_at {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
         (some, none)#(empty) m;
     ((λ (_: []): [mem.M 0, D] = run m, λ (_: []): [mem.M 0, D] = cps.cps2ds pick (m, dst0))#(red_dyn)) ();
 
+/// The member `j` of `g` computes the box `(lo, ext)` of its output into `dst`, a slot of rank `r` and element type `T` in its reader.
+/// The member's own output has that rank and type, which the casts state; they vanish once `j` names the member.
+lam levels_fill_by (g: LevelsGroup, j r: Nat, T: *, lo ext cap: «r; Nat», dyn: «r; Bool», m: mem.M 0, dst: buffer.Buf (r, ext, T))@(core.pe.is_closed j)
+    : [mem.M 0, buffer.Buf (r, ext, T)] =
+    let mb    = (g#members)#(core.idx 0 (g#K) j);
+    let Ro    = mb#Ro;
+    let Rn    = mb#Rn;
+    let To    = mb#To;
+    let lo2   = core.bitcast @«r; Nat» «Ro; Nat» lo;
+    let ext2  = core.bitcast @«r; Nat» «Ro; Nat» ext;
+    let cap2  = core.bitcast @«r; Nat» «Ro; Nat» cap;
+    let dyn2  = core.bitcast @«r; Bool» «Ro; Bool» dyn;
+    let out_d  = λ (d: Idx Rn): Bool = core.idx2nat d < Ro;
+    let o      = λ (d: Idx Rn): Idx Ro = core.idx 0 Ro ((mb#inv)#(core.idx 0 Ro (core.idx2nat d)));
+    let size   = ‹d: Rn; core.select (out_d d, ext2#(o d), (mb#Sr)#d)›;
+    let bound  = ‹d: Rn; core.select (out_d d, cap2#(o d), (mb#Sr)#d)›;
+    let fresh  = ‹d: Rn; core.select (out_d d, dyn2#(o d), ff)›;
+    let origin = ‹d: Rn; core.select (out_d d, lo2#(o d), 0)›;
+    let epi    = (levels_no_epilogue @(To, Ro, ext2), levels_epilogue @(To, Ro, ext2) @(0, (), (), ()) (mb#post, (), ()))#(mb#finish);
+    let dst2   = core.bitcast @(buffer.Buf (r, ext, T)) (buffer.Buf (Ro, ext2, To)) dst;
+    let (m, out) = run_levels_at @(mb#N, To, Ro, Rn, mb#Ts, mb#Rs, mb#Ss) (ext2, size, origin) (mb#f, mb#init, mb#post) (levels_take_mem @To, 0, mb#finish)
+        (epi, tt, levels_no_drain @(To, Ro, ext2), ff) (mb#map_out) (mb#maps, mb#prods, g)
+        ((mb#tree_of) (bound, fresh), bound, fresh) (m, dst2, mb#xs);
+    (m, core.bitcast @(buffer.Buf (Ro, ext2, To)) (buffer.Buf (r, ext, T)) out);
+
+/// The member `j` of `g` as the producer of a slot of rank `r` and element type `T`.
+lam levels_make_by (g: LevelsGroup, j r: Nat, T: *)@(core.pe.is_closed j)
+    : [lo ext cap: «r; Nat», dyn: «r; Bool»] → [mem.M 0, buffer.Buf (r, ext, T)] → [mem.M 0, buffer.Buf (r, ext, T)] =
+    λ (lo ext cap: «r; Nat», dyn: «r; Bool») (m: mem.M 0, dst: buffer.Buf (r, ext, T)): [mem.M 0, buffer.Buf (r, ext, T)] =
+        levels_fill_by (g, j, r, T, lo, ext, cap, dyn, m, dst);
+end
+
 /// A map-reduce over `Sr` that reads the result of another one through `f_aff` as a consumer of its finished tiles, by `run_levels` with the tree `tree_of` gives.
 /// Its loop `d` with `tied#d` reads coordinate `scale#d · i + offset#d` of the result and runs over the `i` that the tile along the producer's output loop `ploop#d` holds, any other loop over its whole extent.
 /// `dim_loop` is the producer's output loop of each dimension of its result.
@@ -3137,7 +3207,7 @@ anx lam levels_sink {To: *, Ro: Nat, So: «Ro; Nat»} {N: Nat, Tc: *, Rc Rn: Nat
     let shift = lm (o: «Rn; affine.Index»): «Rc; affine.Index» = map_out ‹d: Rn; affine.op.add (affine.lit (origin#d), o#d)›;
     let run   = λ (m: mem.M 0): mem.M 0 =
         (run_levels_at @(N, Tc, Rc, Rn, Ts, Rs, Ss) (Sc, size, origin) (f, init, btensor.id @Tc) (merge, lanes, ff)
-            (levels_no_epilogue @(Tc, Rc, Sc), tt, levels_no_drain @(Tc, Rc, Sc), ff) shift (maps, ‹i: N; prod_plain (Rs#i, Ts#i)›)
+            (levels_no_epilogue @(Tc, Rc, Sc), tt, levels_no_drain @(Tc, Rc, Sc), ff) shift (maps, ‹i: N; prod_plain (Rs#i, Ts#i)›, levels_no_group ())
             (tree_of (bound, fresh), bound, fresh) (m, out, xs dst))#0₂;
     // A tile that no `i` of a scaled or offset loop lands in is skipped, since an empty reduction would reset the cells to `init`.
     let empty = vec.fold.r @(Bool, Idx Rn) @Rn
@@ -3158,9 +3228,24 @@ anx lam run_levels_into {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat»
     (m: mem.M 0, dst: buffer.Buf (Ro, So, To), xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     : [mem.M 0, buffer.Buf (Ro, So, To)] =
     run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr, ‹Rn; 0›) (f, init, btensor.id @To) (levels_take_mem @To, 0, ff)
-        (levels_no_epilogue @(To, Ro, So), tt, levels_no_drain @(To, Ro, So), ff) map_out (maps, prods)
+        (levels_no_epilogue @(To, Ro, So), tt, levels_no_drain @(To, Ro, So), ff) map_out (maps, prods, levels_no_group ())
         (sched, cap0, dyn0) (m, dst, xs0);
 
+/// `run_levels_with` whose producers `By j` are members of `g`.
+anx lam run_levels_with_group {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
+    (So: «Ro; Nat», Sr: «Rn; Nat»)
+    (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To)
+    (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
+    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)», g: LevelsGroup)
+    (sched: SchedTree (N, Rn), cap0: «Rn; Nat», dyn0: «Rn; Bool»)
+    (m: mem.M 0, xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
+    : [mem.M 0, buffer.Buf (Ro, So, To)] =
+    let (m, dst) = buffer.alloc (Ro, So, To) m;
+    run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr, ‹Rn; 0›) (f, init, btensor.id @To) (levels_take_mem @To, 0, ff)
+        (levels_no_epilogue @(To, Ro, So), tt, levels_no_drain @(To, Ro, So), ff) map_out (maps, prods, g)
+        (sched, cap0, dyn0) (m, dst, xs0);
+
+/// `run_levels_with_group` without members.
 anx lam run_levels_with {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
     (So: «Ro; Nat», Sr: «Rn; Nat»)
     (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To)
@@ -3169,12 +3254,27 @@ anx lam run_levels_with {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat»
     (sched: SchedTree (N, Rn), cap0: «Rn; Nat», dyn0: «Rn; Bool»)
     (m: mem.M 0, xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     : [mem.M 0, buffer.Buf (Ro, So, To)] =
-    let (m, dst) = buffer.alloc (Ro, So, To) m;
-    run_levels_into @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr) (f, init) map_out (maps, prods) (sched, cap0, dyn0) (m, dst, xs0);
+    run_levels_with_group @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr) (f, init) map_out (maps, prods, levels_no_group ()) (sched, cap0, dyn0) (m, xs0);
 
 /// `run_levels_with` that maps each output cell by `epi`, within the leaf that ends its reduction if `finish`, and by `post` within the leaf itself where it spans the reduction and `eager`.
 /// If `drains`, that leaf then hands its cells to `drain`.
 /// A `Reduce` combines its partial accumulators by `merge`, for which `init` must be a unit; `lanes` is 0 for a combiner without one.
+/// A producer `By j` is the member `j` of `g`.
+anx lam run_levels_post_group {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
+    (So: «Ro; Nat», Sr: «Rn; Nat»)
+    (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To, post: Fn [mem.M 0, To, []] → [mem.M 0, To])
+    (merge: Fn [mem.M 0, To, To] → [mem.M 0, To], lanes: Nat, finish: Bool)
+    (epi: [mem.M 0, buffer.Buf (Ro, So, To), «Ro; affine.Index» → «Ro; affine.Index», «Ro; Nat»] → [mem.M 0, buffer.Buf (Ro, So, To)], eager: Bool,
+     drain: LevelsDrain (To, Ro, So), drains: Bool)
+    (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
+    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)», g: LevelsGroup)
+    (sched: SchedTree (N, Rn), cap0: «Rn; Nat», dyn0: «Rn; Bool»)
+    (m: mem.M 0, xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
+    : [mem.M 0, buffer.Buf (Ro, So, To)] =
+    let (m, dst) = buffer.alloc (Ro, So, To) m;
+    run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr, ‹Rn; 0›) (f, init, post) (merge, lanes, finish) (epi, eager, drain, drains) map_out (maps, prods, g) (sched, cap0, dyn0) (m, dst, xs0);
+
+/// `run_levels_post_group` without members.
 anx lam run_levels_post {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
     (So: «Ro; Nat», Sr: «Rn; Nat»)
     (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To, post: Fn [mem.M 0, To, []] → [mem.M 0, To])
@@ -3186,8 +3286,7 @@ anx lam run_levels_post {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat»
     (sched: SchedTree (N, Rn), cap0: «Rn; Nat», dyn0: «Rn; Bool»)
     (m: mem.M 0, xs0: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     : [mem.M 0, buffer.Buf (Ro, So, To)] =
-    let (m, dst) = buffer.alloc (Ro, So, To) m;
-    run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr, ‹Rn; 0›) (f, init, post) (merge, lanes, finish) (epi, eager, drain, drains) map_out (maps, prods) (sched, cap0, dyn0) (m, dst, xs0);
+    run_levels_post_group @(N, To, Ro, Rn, Ts, Rs, Ss) (So, Sr) (f, init, post) (merge, lanes, finish) (epi, eager, drain, drains) map_out (maps, prods, levels_no_group ()) (sched, cap0, dyn0) (m, xs0);
 
 anx lam run_levels {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
     (So: «Ro; Nat», Sr: «Rn; Nat»)
@@ -3468,27 +3567,3 @@ anx lam generic_tree (N Rn Ro: Nat) (red_unit out_unit: Bool, wdim rdim lanes by
 anx lam cpu_tree_at (Rn Ro: Nat) (bytes: Nat, a: Idx 2, dep: «2; «Rn; Bool»», unit_b: Bool, step_b: Nat, per_b: Nat, lay_a: StageLay Rn, fuse: «2; Nat», cheap: [«Rn; Nat», Nat, Nat] → «2; Bool») (sizes: «Rn; Nat», dyn: «Rn; Bool»): SchedTree (2, Rn) =
     cpu_tree (Rn, Ro) (bytes, a, dep, unit_b, step_b, per_b, lay_a, sizes, dyn, fuse, cheap);
 
-/// A map-reduce whose output loops come first as the producer of a slot: it computes the box `(lo, ext)`
-/// of its output with `run_levels` over the loops starting at `lo`, tiled by `tree_of` the static bounds of the box and its run-time extents.
-/// `map_out` may permute the output loops, and `inv` gives the output dimension that each of them indexes.
-/// With `finish`, `post` maps every cell at the end of its reduction.
-anx lam fill_of {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss: «i: N; «Rs#i; Nat»»}
-    (Sr: «Rn; Nat», inv: «Ro; Nat»)
-    (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To)
-    (post: Fn [mem.M 0, To, []] → [mem.M 0, To], finish: Bool)
-    (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
-    (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»)
-    (tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn))
-    (xs: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
-    : Prod (Ro, To) =
-    let make = λ (lo ext cap: «Ro; Nat», dyn: «Ro; Bool») (m: mem.M 0, dst: buffer.Buf (Ro, ext, To)): [mem.M 0, buffer.Buf (Ro, ext, To)] =
-        let out_d  = λ (d: Idx Rn): Bool = core.idx2nat d < Ro;
-        let o      = λ (d: Idx Rn): Idx Ro = core.idx 0 Ro (inv#(core.idx 0 Ro (core.idx2nat d)));
-        let size   = ‹d: Rn; core.select (out_d d, ext#(o d), Sr#d)›;
-        let bound  = ‹d: Rn; core.select (out_d d, cap#(o d), Sr#d)›;
-        let fresh  = ‹d: Rn; core.select (out_d d, dyn#(o d), ff)›;
-        let origin = ‹d: Rn; core.select (out_d d, lo#(o d), 0)›;
-        let epi    = (levels_no_epilogue @(To, Ro, ext), levels_epilogue @(To, Ro, ext) @(0, (), (), ()) (post, (), ()))#(finish);
-        run_levels_at @(N, To, Ro, Rn, Ts, Rs, Ss) (ext, size, origin) (f, init, post) (levels_take_mem @To, 0, finish) (epi, tt, levels_no_drain @(To, Ro, ext), ff) map_out (maps, prods)
-            (tree_of (bound, fresh), bound, fresh) (m, dst, xs);
-    (Prod (Ro, To))#Fill make;

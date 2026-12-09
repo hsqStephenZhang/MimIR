@@ -731,7 +731,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     }
     auto [cTo, ins_ty] = mr.comb->type()->as<Pi>()->dom()->proj(2, 0)->projs<2>();
     auto memcomb       = w.app(w.app(w.annex<btensor::lift_mem>(), {cTo, ins_ty, cTo}), mr.comb);
-    const Def* fill    = w.annex<tensor::fill_of>();
+    const Def* fill    = w.annex<tensor::levels_member>();
     fill               = w.app(fill, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
     auto post          = w.app(w.annex<btensor::id>(), mr.To);
     if (!plain) {
@@ -745,7 +745,16 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, {maps, prods});
     fill = w.app(fill, tree_of);
     log().i("fuse the map-reduce over {} into its consumer", mr.Sr);
-    return Staged{w.app(fill, xs), contraction, work, member};
+    levels_members_.emplace_back(w.app(fill, xs));
+    auto by = w.app(w.app(w.annex<tensor::prod_by>(), {mr.Ro, mr.To}), w.lit_nat(levels_members_.size() - 1));
+    return Staged{by, contraction, work, member};
+}
+
+const Def* LowerToMem::levels_group() {
+    auto& w = new_world();
+    if (levels_members_.empty()) return w.app(w.annex<tensor::levels_no_group>(), w.tuple());
+    auto K = w.lit_nat(levels_members_.size());
+    return w.app(w.app(w.annex<tensor::levels_group>(), K), w.tuple(levels_members_));
 }
 
 const Def* LowerToMem::mem_after(const Def* old_args, const Def* args) {
@@ -1008,6 +1017,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
         DefVec(rn, [&](size_t d) { return extent(d) ? w.lit_nat(*extent(d)) : w.annex<tensor::levels_unbounded>(); }));
     auto dyn                           = w.tuple(DefVec(rn, [&](size_t d) { return w.lit_bool(!extent(d)); }));
     auto [levels, nlevels]             = cpu_levels(rn);
+    auto members                       = fe::Restore(levels_members_, DefVec());
     auto [xs, sis, prods, fuse, cheap] = pe_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps, plan.a, !levels);
     auto tree = w.app(w.app(w.annex<tensor::cpu_tree>(), {mr.Rn, mr.Ro}),
                       {w.lit_nat(plan.bytes), plan.a, plan.dep, plan.unit_b, plan.step_b, plan.per_b, plan.lay_a, sizes,
@@ -1060,7 +1070,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
         xs       = fn->var(4, 2);
         post_is  = fn->var(4, 3);
     }
-    const Def* run = inner || drain ? w.annex<tensor::run_levels_post>() : w.annex<tensor::run_levels_with>();
+    const Def* run = inner || drain ? w.annex<tensor::run_levels_post_group>() : w.annex<tensor::run_levels_with_group>();
     if (fn) run = inner ? w.annex<tensor::run_levels_at>() : w.annex<tensor::run_levels_into>();
     run = w.app(run, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
     if (fn && inner)
@@ -1078,7 +1088,7 @@ const Def* LowerToMem::lower_pe_cpu(const App* app) {
         run = w.app(run, {memcomb, mr.init});
     }
     run = w.app(run, mr.map_out);
-    run = w.app(run, {plan.maps, prods});
+    run = fn && !inner ? w.app(run, {plan.maps, prods}) : w.app(run, {plan.maps, prods, levels_group()});
     run = w.app(run, {tree, caps, dyn});
     const Def* res;
     if (fn) {
@@ -1205,6 +1215,7 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
     auto [levels, nlevels]             = cpu_levels(rn);
     auto N                             = w.lit_nat(nis);
     auto pending                       = anchors_.size();
+    auto members                       = fe::Restore(levels_members_, DefVec());
     auto [xs, sis, prods, fuse, cheap] = generic_slots(app, mr.Rn, mr.Ris, mr.Sis, mr.Tis, plan.maps);
     // An elementwise map that stages no producer, drains into no consumer and reads its inputs at its loops leaves a
     // tree nothing to decide.
@@ -1251,7 +1262,8 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
                                : w.app(w.app(w.annex<btensor::lift_mem>(), {mr.To, mr.To, mr.To}),
                                        w.app(w.annex<tensor::take>(), mr.To));
     auto [drain, sunk] = sinks_of(app);
-    const Def* run     = inner || drain ? w.annex<tensor::run_levels_post>() : w.annex<tensor::run_levels_with>();
+    const Def* run     = inner || drain ? w.annex<tensor::run_levels_post_group>()
+                                        : w.annex<tensor::run_levels_with_group>();
     run                = w.app(run, {mr.nis, mr.To, mr.Ro, mr.Rn, mr.Tis, mr.Ris, sis});
     run                = w.app(run, {mr.So, mr.Sr});
     if (inner || drain) {
@@ -1263,7 +1275,7 @@ const Def* LowerToMem::lower_pe_generic(const App* app) {
         run = w.app(run, {memcomb, mr.init});
     }
     run           = w.app(run, mr.map_out);
-    run           = w.app(run, {plan.maps, prods});
+    run           = w.app(run, {plan.maps, prods, levels_group()});
     run           = w.app(run, {tree, mr.Sr, dyn});
     auto [m, out] = w.app(run, {anchored_mem(), xs})->projs<2>();
     fill(sunk, m);
