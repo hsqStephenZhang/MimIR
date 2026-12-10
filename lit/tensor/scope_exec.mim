@@ -22,6 +22,8 @@
 // RUN: %FileCheck %s --check-prefix=MUT4 --input-file=%t6.log
 // RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 -X tensor:scope-mutate=2 %s -o %t9.mim > %t9.log 2>&1
 // RUN: %FileCheck %s --check-prefix=MUT2C --input-file=%t9.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-mutate=6 %s -o %t10.mim > %t10.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT6 --input-file=%t10.log
 // RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-cols=8 -X tensor:scope-mutate=5 %s -o %t8.mim > %t8.log 2>&1
 // RUN: %FileCheck %s --check-prefix=MUT5 --input-file=%t8.log
 // RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-mutate=1 %s -o %t3.mim > %t3.log 2>&1
@@ -68,9 +70,11 @@
 // Lean's `flashEarly`: the reader runs in the pass that gathers what it reads.
 // MUT5: scope_check: node {{[0-9]}} reads node {{[0-9]}} before it gathers over the inner tiles
 // A result tied on the inner axis alone writes its rows in every tile of the outer one, which Lean's Sched.Scope refuses too.
-// MUT2C: scope_check: node {{[0-9]}} writes coordinate 0 of its result in every tile of the axis
+// MUT2C: scope_check: node {{[0-9]}} writes its result in every tile of the axis
+// A reduction loop tied to the axis next to the output loop along it runs the diagonal of their product only.
+// MUT6: scope_check: node {{[0-9]}} ties two loops to the outer axis
 // MUT1: scope_check: node {{[0-9]}} reads node {{[0-9]}} before it runs
-// MUT2: scope_check: node {{[0-9]}} {{ties loop [0-9], which does not run along an axis|writes coordinate [0-9] of its result in every tile of the axis}}
+// MUT2: scope_check: node {{[0-9]}} {{ties loop [0-9], which does not run along an axis|writes .* in every tile of the axis|reads a chain of temporaries through loop [0-9], which does not run along an axis}}
 
 plugin tensor;
 plugin core;

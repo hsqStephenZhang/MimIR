@@ -114,10 +114,16 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
     auto n = plan.nodes.size();
     for (size_t k = 0; k != n; ++k) {
         const auto& v = plan.nodes[k];
+        for (auto col : {false, true}) {
+            auto ties = 0;
+            for (u64 d = 0; d != v.rn; ++d)
+                ties += v.tie[d] && v.col[d] == col;
+            if (ties > 1) return std::format("node {} ties two loops to the {} axis", k, col ? "inner" : "outer");
+        }
         auto tied     = std::ranges::count_if(v.tie, [](bool t) { return t; });
         auto gathered = false;
         for (u64 d = v.ro; d != v.rn; ++d)
-            gathered |= v.tie[d] && v.axial[d];
+            gathered |= v.tie[d] && !v.col[d];
         if (gathered && !v.readers.empty())
             return std::format("node {} is read in a tile before it gathers over the others", k);
         for (auto [j, i] : v.readers)
@@ -141,12 +147,35 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
         } else if (tied == 0) {
             return std::format("node {} writes a result in every tile", k);
         } else {
+            // An untied output loop along an axis is fine only while a reduction loop tied to that axis splits what
+            // each tile adds.
+            auto splits = [&](bool col) {
+                for (u64 d = v.ro; d != v.rn; ++d)
+                    if (v.tie[d] && v.col[d] == col) return true;
+                return false;
+            };
+            if (std::ranges::none_of(std::views::iota(u64(0), v.rn), [&](u64 d) { return v.tie[d] && !v.col[d]; }))
+                return std::format("node {} writes its result in every tile of the axis", k);
             for (u64 e = 0; e != v.ro; ++e)
-                if (auto d = v.loops[e]; (v.axial[d] || v.col[d]) && !v.tie[d])
+                if (auto d = v.loops[e]; (v.axial[d] || v.col[d]) && !v.tie[d] && !splits(v.col[d]))
                     return std::format("node {} writes coordinate {} of its result in every tile of the axis", k, e);
         }
+        // A box that moves with the tiles along a loop off the axes is derived for one temporary, not through a chain
+        // of them.
+        for (u64 d = v.ro; d != v.rn; ++d) {
+            if (!v.tie[d] || v.axial[d] || v.col[d]) continue;
+            for (u64 i = 0; i != v.nis; ++i)
+                if (auto j = v.in[i];
+                    j && plan.nodes[*j].temp
+                    && std::ranges::any_of(plan.nodes[*j].in, [](auto x) { return x.has_value(); })
+                    && std::ranges::any_of(v.rows[i], [&](const Row& row) { return lead(row, v.ext) == d; }))
+                    return std::format(
+                        "node {} reads a chain of temporaries through loop {}, which does not run along an axis", k, d);
+        }
+        // Lean's model ties any loop; the prototype ties a loop off the axes only as a reduction loop, which then runs
+        // within the axis's tiles.
         for (u64 d = 0; d != v.rn; ++d)
-            if (v.tie[d] && !v.axial[d] && !v.col[d])
+            if (v.tie[d] && !v.axial[d] && !v.col[d] && (d < v.ro || v.ext[d] > plan.extent))
                 return std::format("node {} ties loop {}, which does not run along an axis", k, d);
         for (u64 d = v.ro + 1; d < v.rn; ++d)
             if (v.tie[d] && !v.reassoc) return std::format("node {} cuts reduction loop {} without a merge", k, d);
@@ -160,7 +189,7 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
             for (u64 e = 0; e != v.ro; ++e) {
                 if (v.inner && v.col[v.loops[e]]) {
                     auto l = lead(r.rows[i][e], r.ext);
-                    if (!l || !r.col[*l] || !unit_row(r.rows[i][e], *l))
+                    if (!l || !r.col[*l] || !(r.tie[*l] || (r.temp && r.inner)) || !unit_row(r.rows[i][e], *l))
                         return std::format("node {} reads coordinate {} of node {} outside its inner tile", j, e, k);
                 }
                 if (!v.axial[v.loops[e]]) continue;
@@ -168,20 +197,37 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
                 if (!l || !r.axial[*l])
                     return std::format("node {} reads coordinate {} of node {} away from the axis", j, e, k);
                 if (!v.temp && (!r.tie[*l] || !unit_row(r.rows[i][e], *l)))
-                    return std::format("node {} reads coordinate {} of the result of node {} outside its tile", j, e, k);
+                    return std::format("node {} reads coordinate {} of the result of node {} outside its tile", j, e,
+                                       k);
             }
         }
     }
     return {};
 }
 
+static bool reaches_def(const Def* def, const Def* target, DefMap<bool>& memo) {
+    if (def == target) return true;
+    if (def->isa_mut()) return false;
+    if (auto i = memo.find(def); i != memo.end()) return i->second;
+    memo[def] = false;
+    auto res  = std::ranges::any_of(def->ops(), [&](const Def* op) { return op && reaches_def(op, target, memo); });
+    return memo[def] = res;
+}
+
+// A node runs within a loop over the inner axis if it holds a tile of it or is tied to it.
+static bool in_pass(const LowerToMem::ScopePlan::Node& v) {
+    if (v.inner) return true;
+    for (size_t d = 0; d != v.tie.size(); ++d)
+        if (v.tie[d] && v.col[d]) return true;
+    return false;
+}
 
 // `-X tensor:scope-lean=1` logs each plan as a term of Lean's `Sched.Scope`, for the differential check against it.
 static std::optional<std::string> lean_term(const LowerToMem::ScopePlan& plan, u64 ts) {
     auto n     = plan.nodes.size();
     auto cols  = plan.extent1 != 0;
     auto glob  = DefMap<size_t>();
-    auto temp  = std::vector<std::optional<size_t>>(n);
+    auto temp  = fe::Vector<std::optional<size_t>>(n);
     auto temps = std::string();
     for (size_t k = 0, b = 0; k != n; ++k) {
         auto& v = plan.nodes[k];
@@ -194,19 +240,21 @@ static std::optional<std::string> lean_term(const LowerToMem::ScopePlan& plan, u
     }
     auto port = [&](const Def* x, std::optional<size_t> j) {
         if (j && temp[*j]) return std::format(".temp {}", *temp[*j]);
-        auto key = j ? static_cast<const Def*>(plan.nodes[*j].app) : x;
+        auto key     = j ? static_cast<const Def*>(plan.nodes[*j].app) : x;
         auto [it, _] = glob.emplace(key, glob.size());
         return std::format(".global {}", it->second);
     };
     auto nodes = std::string();
     for (size_t k = 0; k != n; ++k) {
-        auto& v   = plan.nodes[k];
-        auto xs   = v.app->arg()->proj(2, 0)->projs(v.nis);
-        auto ext  = std::string(), tie = std::string(), reads = std::string(), wperm = std::string();
+        auto& v  = plan.nodes[k];
+        auto xs  = v.app->arg()->proj(2, 0)->projs(v.nis);
+        auto ext = std::string(), tie = std::string(), reads = std::string(), wperm = std::string();
         auto perm = false;
         for (u64 d = 0; d != v.rn; ++d) {
             ext += std::format("{}{}", d ? ", " : "", v.ext[d]);
-            auto t = !v.tie[d] ? std::string("none") : v.col[d] ? std::string("some (1, 1, 0)") : std::string("some (0, 1, 0)");
+            auto t = !v.tie[d] ? std::string("none")
+                   : v.col[d]  ? std::string("some (1, 1, 0)")
+                               : std::string("some (0, 1, 0)");
             tie += std::format("{}{}", d ? ", " : "", t);
         }
         for (u64 e = 0; e != v.ro; ++e) {
@@ -220,14 +268,17 @@ static std::optional<std::string> lean_term(const LowerToMem::ScopePlan& plan, u
                 if (!row.linear) return {};
                 auto a = std::format(".lit {}", row.lit);
                 for (auto [l, c] : row.terms)
-                    a = std::format(".add ({}) ({})", c == 1 ? std::format(".dim {}", l) : std::format(".mul (.dim {}) {}", l, c), a);
+                    a = std::format(".add ({}) ({})",
+                                    c == 1 ? std::format(".dim {}", l) : std::format(".mul (.dim {}) {}", l, c), a);
                 rows += std::format("{}{}", r ? ", " : "", a);
             }
             reads += std::format("{}⟨{}, [{}]⟩", i ? ", " : "", port(xs[i], v.in[i]), rows);
         }
         auto out = port(v.app, k);
-        nodes += std::format("{}{{ name := \"n{}\", ext := [{}], ro := {}, tie := [{}], reads := [{}], out := {}, wperm := [{}], reassoc := {} }}",
-                             k ? ", " : "", k, ext, v.ro, tie, reads, out, perm ? wperm : std::string(), v.reassoc ? "true" : "false");
+        nodes += std::format("{}{{ name := \"n{}\", ext := [{}], ro := {}, tie := [{}], reads := [{}], out := {}, "
+                             "wperm := [{}], reassoc := {} }}",
+                             k ? ", " : "", k, ext, v.ro, tie, reads, out, perm ? wperm : std::string(),
+                             v.reassoc ? "true" : "false");
     }
     auto seq = fe::Vector<size_t>(n);
     for (size_t k = 0; k != n; ++k)
@@ -248,15 +299,15 @@ static std::optional<std::string> lean_term(const LowerToMem::ScopePlan& plan, u
         for (u64 s = 0; s <= last; ++s) {
             auto pass = fe::Vector<size_t>(), after = fe::Vector<size_t>();
             for (auto k : seq)
-                if (plan.nodes[k].slot == s)
-                    (std::ranges::any_of(plan.nodes[k].col, [](bool c) { return c; }) ? pass : after).emplace_back(k);
+                if (plan.nodes[k].slot == s) (in_pass(plan.nodes[k]) ? pass : after).emplace_back(k);
             if (!pass.empty()) body += std::format("{}.loop 1 [{}]", body.empty() ? "" : ", ", ops(pass));
             if (!after.empty()) body += std::format("{}{}", body.empty() ? "" : ", ", ops(after));
         }
     }
     auto axes = std::format("({}, {})", plan.extent, ts);
     if (cols) axes += std::format(", ({}, {})", plan.extent1, plan.ts1);
-    return std::format("{{ axes := [{}], temps := [{}], nodes := [{}], body := [.loop 0 [{}]] }}", axes, temps, nodes, body);
+    return std::format("{{ axes := [{}], temps := [{}], nodes := [{}], body := [.loop 0 [{}]] }}", axes, temps, nodes,
+                       body);
 }
 
 std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const App* app, bool siblings, DefSet skip) {
@@ -278,7 +329,8 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         if (!ext || !so) return {};
         auto loops = out_loops(btensor::MapRedPost::of(c).map_out, mr.Rn, mr.Ro);
         if (!loops) return {};
-        auto node = ScopePlan::Node{.app = a, .nis = ranks->nis, .ro = ranks->ro, .rn = rn, .ext = *ext, .loops = *loops};
+        auto node
+            = ScopePlan::Node{.app = a, .nis = ranks->nis, .ro = ranks->ro, .rn = rn, .ext = *ext, .loops = *loops};
         node.plain = is_identity_post(old_mr.post);
         if (pe_cpu_plan(c, &node.cpu, true) == w.lit_tt())
             node.contraction = true;
@@ -294,15 +346,22 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         return node;
     };
 
+    // A reader of a shared tensor in another Lam has variables that are not in scope here.
+    auto local = [&](const App* a) {
+        auto lam = curr_mut();
+        for (auto var : a->free_vars())
+            if (auto b = var->binder(); lam && b != lam && !b->nests(lam)) return false;
+        return true;
+    };
+
     // The map-reduces around `app`: its producers, and the other consumers of a producer, which then need not hold it.
     auto plan  = ScopePlan{};
     auto index = DefMap<size_t>();
     auto todo  = fe::Vector<const App*>{app};
     auto limit = drv.arg_nat("tensor", "scope-nodes").value_or(6);
-    while (!todo.empty() && plan.nodes.size() < limit) {
-        auto a = todo.front();
-        todo.erase(todo.begin());
-        if (index.contains(a) || skip.contains(a)) continue;
+    for (size_t q = 0; q != todo.size() && plan.nodes.size() < limit; ++q) {
+        auto a = todo[q];
+        if (index.contains(a) || skip.contains(a) || !local(a)) continue;
         auto node = facts(a);
         if (!node) {
             if (a == app) return std::unexpected("not a node");
@@ -323,10 +382,24 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
     auto n = plan.nodes.size();
     if (n < 2) return std::unexpected("no other node");
 
+    // A node of the scope must not reach another through a def outside it, which would run before the scope.
+    {
+        auto memo = DefMap<bool>();
+        for (auto& v : plan.nodes)
+            for (auto x : v.app->arg()->proj(2, 0)->projs(v.nis)) {
+                if (index.contains(x)) continue;
+                for (auto& u : plan.nodes) {
+                    memo.clear();
+                    if (reaches_def(x, u.app, memo))
+                        return std::unexpected("a path between two of its nodes leaves the scope");
+                }
+            }
+    }
+
     // Topological order: a node after the nodes it reads.
     {
         auto order = fe::Vector<size_t>();
-        auto done  = std::vector<bool>(n, false);
+        auto done  = fe::Vector<bool>(n, false);
         while (order.size() != n) {
             auto before = order.size();
             for (size_t k = 0; k != n; ++k) {
@@ -402,14 +475,14 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
             break;
         }
     if (anchor == n) return std::unexpected("no result");
-    auto& av = plan.nodes[anchor];
+    auto& av              = plan.nodes[anchor];
     std::optional<u64> al = drv.arg_nat("tensor", "scope-axis");
     if (al && (*al >= av.rn || av.ext[*al] < 2)) al.reset();
     for (u64 d = 0; d != av.ro && !al; ++d)
         if (av.ext[d] > 1) al = d;
     if (!al) return std::unexpected("no axis");
-    auto cls     = uf.find(base[anchor] + *al);
-    plan.extent  = av.ext[*al];
+    auto cls    = uf.find(base[anchor] + *al);
+    plan.extent = av.ext[*al];
     for (size_t k = 0; k != n; ++k) {
         auto& v = plan.nodes[k];
         v.axial.assign(v.rn, false);
@@ -430,7 +503,8 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
 
     // `-X tensor:scope-cols=<tile>` runs each node in a loop of its own over the tiles of a second loop of the result.
     if (auto ts1 = drv.arg_nat("tensor", "scope-cols")) {
-        // `-X tensor:scope-inner-node=<k> -X tensor:scope-inner-loop=<d>` picks the loop of another node, after the topological order.
+        // `-X tensor:scope-inner-node=<k> -X tensor:scope-inner-loop=<d>` picks the loop of another node, after the
+        // topological order.
         auto in_k = drv.arg_nat("tensor", "scope-inner-node").value_or(anchor);
         auto in_d = drv.arg_nat("tensor", "scope-inner-loop");
         if (in_k >= n) return std::unexpected("no such node for the inner axis");
@@ -440,9 +514,9 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         for (u64 d = 0; d != iv.rn && !bl && !in_d; ++d)
             if (d != *al && iv.ext[d] > 1 && uf.find(base[in_k] + d) != cls) bl = d;
         if (!bl) return std::unexpected("no inner axis");
-        auto cls1     = uf.find(base[in_k] + *bl);
-        plan.extent1  = iv.ext[*bl];
-        plan.ts1      = std::clamp<u64>(*ts1, 1, plan.extent1);
+        auto cls1    = uf.find(base[in_k] + *bl);
+        plan.extent1 = iv.ext[*bl];
+        plan.ts1     = std::clamp<u64>(*ts1, 1, plan.extent1);
         for (size_t k = 0; k != n; ++k) {
             auto& v = plan.nodes[k];
             for (u64 d = 0; d != v.rn; ++d) {
@@ -452,14 +526,15 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         }
     }
 
-    // A pass over the inner axis runs a node after the passes that complete its inputs, and with the writer of a tile it reads.
+    // A pass over the inner axis runs a node after the passes that complete its inputs, and with the writer of a tile
+    // it reads.
     for (size_t k = 0; k != n; ++k) {
-        auto& v   = plan.nodes[k];
-        auto cols = std::ranges::any_of(v.col, [](bool c) { return c; });
+        auto& v = plan.nodes[k];
         for (u64 e = 0; e != v.ro; ++e)
             v.inner |= v.temp && v.col[v.loops[e]];
+        auto pass = in_pass(v);
         for (auto j : v.in)
-            if (j) v.slot = std::max(v.slot, plan.nodes[*j].slot + (cols && plan.nodes[*j].inner ? 0 : 1));
+            if (j) v.slot = std::max(v.slot, plan.nodes[*j].slot + (pass && plan.nodes[*j].inner ? 0 : 1));
     }
 
     plan.pos.resize(n);
@@ -479,7 +554,7 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
             v.axial.assign(v.rn, false);
             std::ranges::fill(v.tie, false);
             v.axial[v.ro + 1] = v.tie[v.ro + 1] = mutated = true;
-            v.reassoc = false;
+            v.reassoc                                     = false;
         }
     }
     for (auto& v : plan.nodes)
@@ -493,8 +568,13 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         for (auto [j, i] : v.readers)
             if (mutate == 5 && !mutated && !v.inner && std::ranges::any_of(v.col, [](bool c) { return c; }))
                 plan.nodes[j].slot = v.slot, mutated = true;
+    for (auto& v : plan.nodes)
+        for (u64 d = v.ro; d != v.rn && mutate == 6 && !mutated && !v.temp; ++d)
+            if (!v.tie[d] && v.ext[d] <= plan.extent && std::ranges::any_of(v.axial, [](bool x) { return x; }))
+                v.tie[d] = mutated = true;
     if (mutate == 1) std::ranges::reverse(plan.pos), mutated = true;
-    if (mutate && !mutated) log().i("mutation {} does not apply to the scope around {}", mutate, map_red(app->callee()->as<App>()).Sr);
+    if (mutate && !mutated)
+        log().i("mutation {} does not apply to the scope around {}", mutate, map_red(app->callee()->as<App>()).Sr);
     auto why = scope_check(plan);
     if (drv.arg_nat("tensor", "scope-lean").value_or(0)) {
         auto ts = std::clamp<u64>(drv.arg_nat("tensor", "scope-ts").value_or(plan.extent), 1, plan.extent);
@@ -508,7 +588,6 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         return std::unexpected(*why);
     }
     return plan;
-
 }
 
 const Def* LowerToMem::lower_scope(const App* app) {
@@ -547,7 +626,10 @@ LowerToMem::ScopePlan LowerToMem::tile_scope(const App* app, ScopePlan plan) {
             if (!v.contraction) continue;
             auto mr = map_red(rewrite(v.app->callee())->as<App>());
             for (u64 i = 0; i != v.nis; ++i) {
-                if (std::ranges::any_of(v.rows[i], [&](const Row& row) { auto l = lead(row, v.ext); return !l || v.axial[*l]; }))
+                if (std::ranges::any_of(v.rows[i], [&](const Row& row) {
+                        auto l = lead(row, v.ext);
+                        return !l || v.axial[*l];
+                    }))
                     continue;
                 auto r     = Lit::isa(mr.Ris->proj(v.nis, i)).value_or(0);
                 auto shape = lit_projs(mr.Sis->proj(v.nis, i), r);
@@ -561,9 +643,13 @@ LowerToMem::ScopePlan LowerToMem::tile_scope(const App* app, ScopePlan plan) {
         auto budget = drv.arg_nat("tensor", "scope-budget").value_or(32768);
         auto least  = (repack + 4095) / 4096;
         plan.ts     = std::clamp<u64>(std::max(budget / std::max<u64>(per, 1), least), 1, plan.extent);
-        // A tail tile runs every node once more in another shape.
-        while (plan.extent % plan.ts != 0)
-            ++plan.ts;
+        // A tail tile runs every node once more in another shape, which a slightly larger tile that divides the extent
+        // avoids.
+        for (auto t = plan.ts; t <= plan.ts + plan.ts / 2 && t <= plan.extent; ++t)
+            if (plan.extent % t == 0) {
+                plan.ts = t;
+                break;
+            }
     }
     log().i("scope of {} map-reduces around the one over {}, along an axis of {} in tiles of {}, inner {} in {}", n,
             map_red(app->callee()->as<App>()).Sr, plan.extent, plan.ts, plan.extent1, plan.ts1);
@@ -571,19 +657,21 @@ LowerToMem::ScopePlan LowerToMem::tile_scope(const App* app, ScopePlan plan) {
         auto& v = plan.nodes[k];
         claimed_.emplace(v.app);
         log().i("  node {}: over {}, {}, ties {}{}", k, map_red(v.app->callee()->as<App>()).Sr,
-                v.inner ? "a temporary of the inner tile" : v.temp ? "a temporary" : "a result", fe::Join(v.tie, ", "),
-                plan.extent1 ? std::format(", pass {}", v.slot) : std::string());
+                v.inner  ? "a temporary of the inner tile"
+                : v.temp ? "a temporary"
+                         : "a result",
+                fe::Join(v.tie, ", "), plan.extent1 ? std::format(", pass {}", v.slot) : std::string());
     }
     return plan;
 }
 
 const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
-    auto& w     = new_world();
-    auto n      = plan.nodes.size();
-    auto pending = anchors_.size();
-    auto bufs   = DefVec(n, nullptr);
-    auto shapes = DefVec(n, nullptr);
-    auto types  = DefVec(n, nullptr);
+    auto& w            = new_world();
+    auto n             = plan.nodes.size();
+    auto anchors_scope = fe::Restore(anchors_, {});
+    auto bufs          = DefVec(n, nullptr);
+    auto shapes        = DefVec(n, nullptr);
+    auto types         = DefVec(n, nullptr);
     for (size_t k = 0; k != n; ++k) {
         auto mr   = map_red(rewrite(plan.nodes[k].app->callee())->as<App>());
         shapes[k] = mr.So;
@@ -604,7 +692,7 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
             if (v.in[i] && plan.nodes[*v.in[i]].temp) {
                 // The slot's buffer is never read: the box the `Temp` of its producer holds is.
                 auto shape = w.tuple(DefVec(*Lit::isa(r), [&](size_t) { return w.lit_nat(2); }));
-                xs[i]      = buffer::op_alloc(r, shape, T, fresh_mem())->proj(2, 1);
+                xs[i]      = w.bot(w.app(w.annex<buffer::Buf>(), {r, shape, T}));
                 sis[i]     = shape;
                 prods[i]   = w.app(w.app(w.annex<tensor::prod_env>(), {r, T}), w.lit_nat(*v.in[i]));
             } else if (v.in[i]) {
@@ -628,7 +716,7 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
         } else {
             auto& g = v.gen;
             tree_of = w.app(w.app(w.annex<tensor::generic_tree>(), {mr.nis, mr.Rn, mr.Ro}),
-                            {g.red_unit, g.out_unit, g.wdim, g.rdim, w.lit_nat_0(), g.bytes, g.outer, fuse, cheap});
+                            {g.red_unit, g.out_unit, g.wdim, g.rdim, g.lanes, g.bytes, g.outer, fuse, cheap});
         }
         auto [cTo, ins_ty] = mr.comb->type()->as<Pi>()->dom()->proj(2, 0)->projs<2>();
         auto memcomb       = w.app(w.app(w.annex<btensor::lift_mem>(), {cTo, ins_ty, cTo}), mr.comb);
@@ -646,24 +734,33 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
         m            = w.app(m, {mr.Sr, w.tuple(inv)});
         m            = w.app(m, {memcomb, mr.init});
         m            = w.app(m, {post, w.lit_bool(!v.plain)});
-        m            = w.app(m, mr.map_out);
-        m            = w.app(m, {maps, w.tuple(prods)});
-        m            = w.app(m, tree_of);
-        members[k]   = w.app(m, w.tuple(xs));
+        auto take
+            = w.app(w.app(w.annex<btensor::lift_mem>(), {mr.To, mr.To, mr.To}), w.app(w.annex<tensor::take>(), mr.To));
+        auto merge
+            = !v.contraction && v.gen.merge ? w.app(w.app(w.annex<tensor::levels_merge>(), mr.To), v.gen.merge) : take;
+        m          = w.app(m, {merge, v.contraction ? w.lit_nat_0() : v.gen.lanes});
+        m          = w.app(m, mr.map_out);
+        m          = w.app(m, {maps, w.tuple(prods)});
+        m          = w.app(m, tree_of);
+        members[k] = w.app(m, w.tuple(xs));
 
-        auto rn      = w.lit_nat(v.rn);
-        auto tied    = DefVec(v.rn, [&](size_t d) { return w.lit_bool(v.tie[d]); });
-        auto zeros   = DefVec(v.rn, [&](size_t) { return w.lit_nat_0(); });
-        auto axis    = DefVec(v.rn, [&](size_t d) { return w.lit_nat(v.col[d] ? 1 : 0); });
-        auto ones    = DefVec(v.rn, [&](size_t) { return w.lit_nat_1(); });
-        auto readers = DefVec(v.readers.size(), [&](size_t q) {
+        auto rn       = w.lit_nat(v.rn);
+        auto tied     = DefVec(v.rn, [&](size_t d) { return w.lit_bool(v.tie[d]); });
+        auto zeros    = DefVec(v.rn, [&](size_t) { return w.lit_nat_0(); });
+        auto axis     = DefVec(v.rn, [&](size_t d) { return w.lit_nat(v.col[d] ? 1 : 0); });
+        auto ones     = DefVec(v.rn, [&](size_t) { return w.lit_nat_1(); });
+        auto readers  = DefVec(v.readers.size(), [&](size_t q) {
             return w.tuple({w.lit_nat(v.readers[q].first), w.lit_nat(v.readers[q].second)});
         });
         const Def* op = w.app(w.annex<tensor::scope_op>(), rn);
         auto along    = DefVec(v.rn, [&](size_t d) { return w.lit_bool(v.axial[d] || v.col[d]); });
-        op            = w.app(op, {w.tuple(tied), w.tuple(along), w.tuple(axis), w.tuple(ones), w.tuple(zeros), w.lit_bool(v.temp)});
-        op            = w.app(op, w.lit_nat(readers.size()));
-        ops[k]        = w.app(op, w.tuple(readers));
+        auto clamp    = DefVec(v.rn, [&](size_t d) {
+            return w.lit_bool(v.tie[d] && !v.axial[d] && !v.col[d] && v.ext[d] != plan.extent);
+        });
+        op     = w.app(op, {w.tuple(tied), w.tuple(along), w.tuple(clamp), w.tuple(axis), w.tuple(ones), w.tuple(zeros),
+                            w.lit_bool(v.temp)});
+        op     = w.app(op, w.lit_nat(readers.size()));
+        ops[k] = w.app(op, w.tuple(readers));
         if (v.temp) {
             env[k] = w.app(w.annex<tensor::scope_none>(), w.tuple());
             bx[k]  = w.app(w.annex<tensor::scope_box>(), {w.lit_nat_0(), w.tuple(), w.tuple()});
@@ -679,7 +776,7 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
     for (size_t k = 0; k != n; ++k)
         seq[plan.pos[k]] = k;
     auto cols   = plan.extent1 != 0;
-    auto in_col = [&](size_t k) { return std::ranges::any_of(plan.nodes[k].col, [](bool c) { return c; }); };
+    auto in_col = [&](size_t k) { return in_pass(plan.nodes[k]); };
     auto chain  = [&](std::span<const size_t> ks) {
         const Def* t = nullptr;
         for (auto k : ks | std::views::reverse) {
@@ -711,29 +808,26 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
     const Def* tree = nullptr;
     for (auto item : items | std::views::reverse)
         tree = tree ? w.app(w.annex<tensor::scope_seq>(), {item, tree}) : item;
-    auto hold = !cols && w.driver().arg_nat("tensor", "scope-hold").value_or(1) != 0;
+    auto hold = w.driver().arg_nat("tensor", "scope-hold").value_or(1) != 0;
     for (size_t k = 0; k != n; ++k)
         if (plan.nodes[k].temp && !plan.nodes[k].inner)
             tree = w.app(hold ? w.annex<tensor::scope_held>() : w.annex<tensor::scope_temp>(), {w.lit_nat(k), tree});
     tree = w.app(w.annex<tensor::scope_loop>(), {w.lit_nat_0(), tree});
     for (size_t k = 0; k != n && hold; ++k)
-        if (plan.nodes[k].temp) tree = w.app(w.annex<tensor::scope_hold_at>(), {w.lit_nat(k), tree});
+        if (plan.nodes[k].temp && !plan.nodes[k].inner)
+            tree = w.app(w.annex<tensor::scope_hold_at>(), {w.lit_nat(k), tree});
 
-    auto K     = w.lit_nat(n);
-    auto g     = w.app(w.app(w.annex<tensor::levels_group>(), K), w.tuple(members));
-    auto axes  = DefVec{w.tuple({w.lit_nat(plan.extent), w.lit_nat(plan.ts)})};
+    auto K    = w.lit_nat(n);
+    auto g    = w.app(w.app(w.annex<tensor::levels_group>(), K), w.tuple(members));
+    auto axes = DefVec{w.tuple({w.lit_nat(plan.extent), w.lit_nat(plan.ts)})};
     if (cols) axes.emplace_back(w.tuple({w.lit_nat(plan.extent1), w.lit_nat(plan.ts1)}));
-    auto inner = fe::Vector<const Def*>(anchors_.begin() + pending, anchors_.end());
-    anchors_.resize(pending);
-    for (auto x : inner)
-        anchors_.emplace_back(x);
-    auto m = w.app(w.annex<tensor::run_scope>(),
-                   {g, w.tuple(ops), w.lit_nat(axes.size()), w.tuple(axes), tree, w.tuple(env), w.tuple(bx), anchored_mem()});
+    auto m = w.app(w.annex<tensor::run_scope>(), {g, w.tuple(ops), w.lit_nat(axes.size()), w.tuple(axes), tree,
+                                                  w.tuple(env), w.tuple(bx), anchored_mem()});
     for (size_t k = 0; k != n; ++k) {
         if (plan.nodes[k].temp) continue;
-        auto mr   = map_red(rewrite(plan.nodes[k].app->callee())->as<App>());
-        auto sync = w.app(w.app(w.annex<buffer::sync>(), {mr.Ro, mr.So, mr.To}), {m, bufs[k]});
-        auto a    = plan.nodes[k].app;
+        auto mr    = map_red(rewrite(plan.nodes[k].app->callee())->as<App>());
+        auto sync  = w.app(w.app(w.annex<buffer::sync>(), {mr.Ro, mr.So, mr.To}), {m, bufs[k]});
+        auto a     = plan.nodes[k].app;
         scoped_[a] = sync->proj(2, 1);
     }
     return fe::lookup(scoped_, app) ? scoped_[app] : nullptr;

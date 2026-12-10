@@ -301,6 +301,10 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
     auto __      = fe::Restore(fresh_memo_, element ? fresh_memo_ : DefMap<const Def*>());
     auto d_      = fe::Restore(drained_, {});
     auto s_      = fe::Restore(shared_, {});
+    // A scope lowered in one Lam holds buffers made from its fresh memory, which another Lam must not reuse.
+    auto sc_ = fe::Restore(scoped_, element ? scoped_ : DefMap<const Def*>());
+    auto cl_ = fe::Restore(claimed_, element ? claimed_ : DefSet());
+    auto st_ = fe::Restore(scope_tried_, {});
     if (shape_poly_.contains(lam)) return uncurry(lam);
     auto new_lam = new_world().mut_lam(rewrite(lam->type())->as<Pi>());
     map(lam, new_lam);
@@ -765,6 +769,9 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     fill = w.app(fill, {mr.Sr, w.tuple(inv)});
     fill = w.app(fill, {memcomb, mr.init});
     fill = w.app(fill, {post, w.lit_bool(!plain)});
+    fill = w.app(
+        fill, {w.app(w.app(w.annex<btensor::lift_mem>(), {mr.To, mr.To, mr.To}), w.app(w.annex<tensor::take>(), mr.To)),
+               w.lit_nat_0()});
     fill = w.app(fill, mr.map_out);
     fill = w.app(fill, {maps, prods});
     fill = w.app(fill, tree_of);

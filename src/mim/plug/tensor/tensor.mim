@@ -2788,6 +2788,7 @@ anx nom LevelsMember = [
     Sr: «Rn; Nat», inv: «Ro; Nat»,
     f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To,
     post: Fn [mem.M 0, To, []] → [mem.M 0, To], finish: Bool,
+    merge: Fn [mem.M 0, To, To] → [mem.M 0, To], lanes: Nat,
     map_out: «Rn; affine.Index» → «Ro; affine.Index»,
     maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»,
     tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn),
@@ -2798,12 +2799,13 @@ anx lam levels_member {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», 
     (Sr: «Rn; Nat», inv: «Ro; Nat»)
     (f: Fn [mem.M 0, To, «i: N; Ts#i»] → [mem.M 0, To], init: To)
     (post: Fn [mem.M 0, To, []] → [mem.M 0, To], finish: Bool)
+    (merge: Fn [mem.M 0, To, To] → [mem.M 0, To], lanes: Nat)
     (map_out: «Rn; affine.Index» → «Ro; affine.Index»)
     (maps: «i: N; Aff (Rn, Rs#i)», prods: «i: N; Prod (Rs#i, Ts#i)»)
     (tree_of: [«Rn; Nat», «Rn; Bool»] → SchedTree (N, Rn))
     (xs: «i: N; buffer.Buf (Rs#i, Ss#i, Ts#i)»)
     : LevelsMember =
-    (N, To, Ro, Rn, Ts, Rs, Ss, Sr, inv, f, init, post, finish, map_out, maps, prods, tree_of, xs) inj LevelsMember;
+    (N, To, Ro, Rn, Ts, Rs, Ss, Sr, inv, f, init, post, finish, merge, lanes, map_out, maps, prods, tree_of, xs) inj LevelsMember;
 anx lam levels_group (K: Nat) (members: «K; LevelsMember»): LevelsGroup = (K, members) inj LevelsGroup;
 anx lam levels_no_group (_: []): LevelsGroup = levels_group 0 ();
 /// The box `(lo, s)` of a member's output, of rank `r` and element type `elem`, that a `Stage` holds in `data`, if `on`.
@@ -3344,9 +3346,9 @@ anx lam run_levels {N: Nat, To: *, Ro Rn: Nat, Ts: «N; *», Rs: «N; Nat», Ss:
 /// Loop `d` with `tied#d` runs over the `i` whose `scale#d · i + offset#d` lies in the tile of the scope's axis `axis#d` once a `Loop` over that axis encloses the node, and over its whole extent outside one.
 /// An output loop of a node that writes a temporary (`temp`) and is not tied runs over the box the `Temp` of that temporary holds; any other loop over its whole extent.
 /// That box covers what the `readers` of the temporary ask for, each an input `i` of a node `j` as `(j, i)`.
-anx nom ScopeOp = [Rn: Nat, tied along: «Rn; Bool», axis scale offset: «Rn; Nat», temp: Bool, nr: Nat, readers: «nr; [Nat, Nat]»];
-anx lam scope_op (Rn: Nat) (tied along: «Rn; Bool», axis scale offset: «Rn; Nat», temp: Bool) (nr: Nat) (readers: «nr; [Nat, Nat]»): ScopeOp =
-    (Rn, tied, along, axis, scale, offset, temp, nr, readers) inj ScopeOp;
+anx nom ScopeOp = [Rn: Nat, tied along clamp: «Rn; Bool», axis scale offset: «Rn; Nat», temp: Bool, nr: Nat, readers: «nr; [Nat, Nat]»];
+anx lam scope_op (Rn: Nat) (tied along clamp: «Rn; Bool», axis scale offset: «Rn; Nat», temp: Bool) (nr: Nat) (readers: «nr; [Nat, Nat]»): ScopeOp =
+    (Rn, tied, along, clamp, axis, scale, offset, temp, nr, readers) inj ScopeOp;
 
 /// The order in which a scope runs its nodes: a `Loop` runs its body once per tile of an axis, a `Temp` allocates the box of a node's temporary around its body, and a `Seq` runs one part after the other.
 anx nom ScopeTree =
@@ -3402,7 +3404,9 @@ lam scope_loops (g: LevelsGroup, ops: «g#K; ScopeOp», A: Nat, tiles: «A; Scop
     let o     = λ (d: Idx n): Idx Ro = core.idx 0 Ro ((mb#inv)#(core.idx 0 Ro (core.idx2nat d)));
     let t     = λ (d: Idx n): ScopeTile = tiles#(core.idx 0 A (axis#d));
     let on    = λ (d: Idx n): Bool = core.select (core.select (tied#d, tt, free d), (t d)#on, ff);
-    let plain = λ (d: Idx n): Bool = core.select (scale#d == 1, off#d == 0, ff);
+    let clamp = core.bitcast @«op#Rn; Bool» «n; Bool» (op#clamp);
+    // A loop shorter than the axis it is tied to runs over the part of each tile within its extent.
+    let plain = λ (d: Idx n): Bool = core.select (clamp#d, ff, core.select (scale#d == 1, off#d == 0, ff));
     let first = λ (d: Idx n) (c: Nat): Nat = core.nat.div (core.nat.add (core.nat.sub (c, off#d), core.nat.sub (scale#d, 1)), scale#d);
     let slo   = λ (d: Idx n): Nat = first d ((t d)#lo);
     let shi   = λ (d: Idx n): Nat = let h = first d (core.nat.add ((t d)#lo, (t d)#size)); core.select (h < Sr#d, h, Sr#d);
@@ -3475,11 +3479,12 @@ lam scope_run (g: LevelsGroup, ops: «g#K; ScopeOp», A: Nat, tiles: «A; ScopeT
         ‹e: Ro; affine.op.sub (y#e, affine.lit (blo#e))›;
     let run = λ (fin: Bool) (m: mem.M 0): mem.M 0 =
         let epi = (levels_no_epilogue @(To, Ro, So), levels_epilogue @(To, Ro, So) @(0, (), (), ()) (mb#post, (), ()))#fin;
-        (run_levels_at @(mb#N, To, Ro, Rn, mb#Ts, mb#Rs, mb#Ss) (So, size, origin) (mb#f, mb#init, (btensor.id @To, mb#post)#fin) (levels_take_mem @To, 0, fin)
+        (run_levels_at @(mb#N, To, Ro, Rn, mb#Ts, mb#Rs, mb#Ss) (So, size, origin) (mb#f, mb#init, (btensor.id @To, mb#post)#fin) (mb#merge, mb#lanes, fin)
             (epi, tt, levels_no_drain @(To, Ro, So), ff) shift (mb#maps, mb#prods, g, env)
             ((mb#tree_of) (bound, fresh), bound, fresh) (m, dst, mb#xs))#0₂;
     // A tile that no `i` of a scaled or offset loop lands in is skipped, since an empty reduction would reset the cells to `init`.
-    let empty = vec.fold.r @(Bool, Idx Rn) @Rn (λ (d: Idx Rn, acc: Bool): Bool = core.select (size#d == 0, tt, acc)) (‹d: Rn; d›, ff);
+    let empty = vec.fold.r @(Bool, Idx Rn) @Rn
+        (λ (d: Idx Rn, acc: Bool): Bool = core.select (core.select (size#d == 0, core.select ((mb#Sr)#d == 0, ff, tt), ff), tt, acc)) (‹d: Rn; d›, ff);
     // A result gathered over the tiles of a reduction loop takes its epilogue in the tile that ends each of them.
     let tied    = core.bitcast @«op#Rn; Bool» «Rn; Bool» (op#tied);
     let Sr      = mb#Sr;
