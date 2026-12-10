@@ -1,0 +1,60 @@
+// Lean's softmaxOnline and flash with the monoid of a running maximum and a sum relative to it, a pair packed into an I64.
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim > %t0.log 2>&1
+// RUN: %FileCheck %s --check-prefix=ONLINE --input-file=%t0.log
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 -X tensor:scope-inner-node=1 -X tensor:scope-inner-loop=1 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim > %t1.log 2>&1
+// RUN: %FileCheck %s --check-prefix=FLASH --input-file=%t1.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 -X tensor:scope-inner-node=1 -X tensor:scope-inner-loop=1 -X tensor:scope-mutate=5 %s -o %t2.mim > %t2.log 2>&1
+// RUN: %FileCheck %s --check-prefix=EARLY --input-file=%t2.log
+// RUN: clang++ -O2 -fsanitize=address %S/scope_online_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: clang++ -O2 -fsanitize=address %S/scope_online_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+
+// One statistic gathered over the tiles of columns, then a second pass over them.
+// ONLINE: scope of 2 map-reduces around the one over (37, 53), along an axis of 37 in tiles of 8, inner 53 in 16
+// ONLINE-NEXT: node 0: over (37, 53), a temporary, ties false, true, pass 0
+// ONLINE-NEXT: node 1: over (37, 53), a result, ties true, true, pass 1
+
+// The scores per tile of keys, the state gathered over them, and the division after the loop over them.
+// FLASH: scope of 4 map-reduces around the one over (37, 20), along an axis of 37 in tiles of 8, inner 53 in 16
+// FLASH-NEXT: node 0: over (37, 24), a temporary, ties false, false, pass 0
+// FLASH-NEXT: node 1: over (37, 53, 24), a temporary of the inner tile, ties false, false, false, pass 1
+// FLASH-NEXT: node 2: over (37, 21, 53), a {{result|temporary}}, ties true, false, true, pass 1
+// FLASH-NEXT: node 3: over (37, 20), a result, ties true, false, pass 2
+
+// Lean's flashEarly: the division in the pass that gathers the state.
+// EARLY: scope_check: node 3 reads node 2 before it gathers over the inner tiles
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+lam pk (a b: F32): I64 = core.bit2.or 0 (core.wrap.shl 0 (core.conv.u i64 (core.bitcast I32 a), 32I64), core.conv.u i64 (core.bitcast I32 b));
+lam hi (p: I64): F32 = core.bitcast F32 (core.conv.u i32 (core.shr.l (p, 32I64)));
+lam lo (p: I64): F32 = core.bitcast F32 (core.conv.u i32 p);
+// e^(a-m), which is 1 at a = m even for a = m = -inf.
+lam sc (a m: F32): F32 = core.select (math.cmp.e math.mode.none (a, m), 1.0:F32, math.exp.exp 0 (math.arith.sub 0 (a, m)));
+// The monoid of a running maximum and a sum relative to it.
+lam merge (a b: I64): I64 =
+    let m = math.extrema.fmax 0 (hi a, hi b);
+    pk (m, math.arith.add 0 (math.arith.mul 0 (lo a, sc (hi a, m)), math.arith.mul 0 (lo b, sc (hi b, m))));
+let ML0 = pk (math.neg_inf (23, 8), 0.0:F32);
+let RML: tensor.Ring = (I64, ML0, merge, λ (s v: I64): I64 = pk (hi s, lo v));
+lam one (x: F32): I64 = pk (x, 1.0:F32);
+// Scores in the high word, which the product with `RML` reads.
+let RS: tensor.Ring = (I64, pk (0.0:F32, 0.0:F32), λ (a b: I64): I64 = pk (math.arith.add 0 (hi a, hi b), 0.0:F32), λ (a b: I64): I64 = pk (math.arith.mul 0 (hi a, hi b), 0.0:F32));
+lam hw (x: F32): I64 = pk (x, 0.0:F32);
+
+extern fun sm_online (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    let ml = tensor.reduce (merge, ML0) 1_2 (tensor.unary one x);
+    return (tensor.binary_ax (λ (v: F32, s: I64): F32 = math.arith.div 0 (sc (v, hi s), lo s)) 1_2 (x, ml));
+
+extern fun fl_online (q: tensor.Tensor 2 (37, 24) F32, k: tensor.Tensor 2 (24, 53) F32, v: tensor.Tensor 2 (53, 20) F32): tensor.Tensor 2 (37, 20) F32 =
+    let s   = tensor.product_2d RS (tensor.unary hw q, tensor.unary hw k);
+    let one = tensor.unary (λ (x: F32): I64 = pk (0.0:F32, 1.0:F32)) (tensor.slice (53, 20) ((0, 0), (1, 1), (53, 1)) v);
+    let vl  = tensor.concat 1_2 (tensor.unary (λ (x: F32): I64 = pk (0.0:F32, x)) v, one);
+    let mlo = tensor.product_2d RML (s, vl);
+    let o   = tensor.slice (37, 21) ((0, 0), (1, 1), (37, 20)) mlo;
+    let l   = tensor.slice (37, 21) ((0, 20), (1, 1), (37, 1)) mlo;
+    return (tensor.binary (λ (a b: I64): F32 = math.arith.div 0 (lo a, lo b)) (o, tensor.broadcast ((37, 1), (37, 20), l)));

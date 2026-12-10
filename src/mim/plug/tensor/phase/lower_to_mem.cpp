@@ -194,6 +194,15 @@ void LowerToMem::start() {
     });
     for (auto& [_, consumers] : consumers_)
         std::ranges::sort(consumers, GIDLt<const Def*>());
+    if (old_world().driver().arg_nat("tensor", "scope").value_or(0))
+        visit_consumers(
+            old_world(), [](const Def* d) { return !d->isa<Tuple>() && !d->isa<Pack>(); },
+            [&](const Def* consumer, const Def* d) {
+                auto app = Axm::isa<tensor::map_reduce_post>(consumer);
+                if (app && std::ranges::contains(app->arg()->proj(2, 0)->projs(), d)) readers_[d].emplace_back(app);
+            });
+    for (auto& [_, readers] : readers_)
+        std::ranges::sort(readers, GIDLt<const Def*>());
     auto path = arg_value(old_world().driver().args("tensor"), "groups");
     if (path) groups_ = std::make_unique<Groups>();
     RWPhase::start();
@@ -1467,6 +1476,9 @@ const Def* LowerToMem::lower_view(const App* app) {
 }
 
 const Def* LowerToMem::lower_map_reduce(const App* app) {
+    if (auto out = fe::lookup(scoped_, app)) return out;
+    if (auto out = lower_scope(app)) return out;
+    claimed_.emplace(app);
     if (auto out = drained(app)) return out;
     if (auto out = lower_view(app)) return out;
     if (auto pe = lower_pe_cpu(app)) return pe;

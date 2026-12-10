@@ -1,0 +1,112 @@
+// RUN: %mim -VV -p opt -X tensor:scope=1 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
+// RUN: clang++ -O2 -fsanitize=address %S/scope_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: %t0.exec
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim > %t1.log 2>&1
+// RUN: %FileCheck %s --check-prefix=COLS --input-file=%t1.log
+// RUN: %FileCheck %s --check-prefix=PSTAT --input-file=%t1.log
+// RUN: %FileCheck %s --check-prefix=ONLINE --input-file=%t1.log
+// RUN: clang++ -O2 -fsanitize=address %S/scope_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: %t1.exec
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-axis=2 -X tensor:scope-ts=8 %s -p ll -X ll:asan=1 -X ll:o=%t2.ll -o %t2.mim 2>&1 | %FileCheck %s --check-prefix=CARRY
+// RUN: clang++ -O2 -fsanitize=address %S/scope_aux.cpp %t2.ll -o %t2.exec -Wno-override-module
+// RUN: %t2.exec
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-cols=16 -X tensor:scope-inner-node=0 -X tensor:scope-inner-loop=2 %s -p ll -X ll:asan=1 -X ll:o=%t5.ll -o %t5.mim 2>&1 | %FileCheck %s --check-prefix=BLIS
+// RUN: clang++ -O2 -fsanitize=address %S/scope_aux.cpp %t5.ll -o %t5.exec -Wno-override-module
+// RUN: %t5.exec
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-cols=8 -X tensor:scope-inner-node=1 -X tensor:scope-inner-loop=2 %s -p ll -X ll:asan=1 -X ll:o=%t7.ll -o %t7.mim > %t7.log 2>&1
+// RUN: %FileCheck %s --check-prefix=FLASH --input-file=%t7.log
+// RUN: %FileCheck %s --check-prefix=FLASH3 --input-file=%t7.log
+// RUN: clang++ -O2 -fsanitize=address %S/scope_aux.cpp %t7.ll -o %t7.exec -Wno-override-module
+// RUN: %t7.exec
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-mutate=4 %s -o %t6.mim > %t6.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT4 --input-file=%t6.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-ts=8 -X tensor:scope-cols=16 -X tensor:scope-mutate=2 %s -o %t9.mim > %t9.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT2C --input-file=%t9.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-cols=8 -X tensor:scope-mutate=5 %s -o %t8.mim > %t8.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT5 --input-file=%t8.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-mutate=1 %s -o %t3.mim > %t3.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT1 --input-file=%t3.log
+// RUN: ! %mim -p opt -X tensor:scope=1 -X tensor:scope-mutate=2 %s -o %t4.mim > %t4.log 2>&1
+// RUN: %FileCheck %s --check-prefix=MUT2 --input-file=%t4.log
+
+// Softmax runs its maximum and sum as temporaries of each band of rows; two matrix products keep the first one's band.
+// CHECK-DAG: scope of 3 map-reduces around the one over (37, 53), along an axis of 37
+// CHECK-DAG: scope of 2 map-reduces around the one over (37, 20, 16), along an axis of 37
+// CHECK-DAG: scope of 2 map-reduces around the one over (37, 53), along an axis of 37
+// Over tiles of columns too, the maximum and the sum gather over the tiles of a band.
+// COLS: scope of 3 map-reduces around the one over (37, 53), along an axis of 37 in tiles of 8, inner 53 in 16
+// COLS-NEXT: node 0: over (37, 53), a temporary, ties false, true
+// COLS-NEXT: node 1: over (37, 53), a temporary, ties false, true
+// COLS-NEXT: node 2: over (37, 53), a result, ties true, true
+// Along the shared loop of the products, the second gathers its sum over the tiles of the first's columns.
+// CARRY: scope of 2 map-reduces around the one over (37, 20, 16), along an axis of 16 in tiles of 8
+// CARRY: node 1: over (37, 20, 16), a result, ties false, false, true
+// Layer norm's mean and variance gather over the tiles of columns and take their epilogue in the last one.
+// COLS: scope of 3 map-reduces around the one over (37, 53), along an axis of 37 in tiles of 8, inner 53 in 16
+// The row panel of the first product gathers over tiles of its inner dimension, and the second product reads it once complete.
+// BLIS: scope of 2 map-reduces around the one over (37, 20, 16), along an axis of 37 in tiles of {{[0-9]+}}, inner 24 in 16
+// BLIS-NEXT: node 0: over (37, 16, 24), a temporary, ties false, false, true
+// BLIS-NEXT: node 1: over (37, 20, 16), a result, ties true, false, false
+// MUT4: scope_check: node {{[0-9]}} is read in a tile before it gathers over the others
+// A tile of the first product per tile of its columns, which the second gathers over at once, as flash attention does its scores.
+// FLASH: scope of 2 map-reduces around the one over (37, 20, 16), along an axis of 37 in tiles of {{[0-9]+}}, inner 16 in 8
+// FLASH-NEXT: node 0: over (37, 16, 24), a temporary of the inner tile, ties false, false, false, pass 0
+// FLASH-NEXT: node 1: over (37, 20, 16), a result, ties true, false, true, pass 0
+// Both statistics of a product read its tile of columns in the pass that computes it.
+// PSTAT: node 0: over (37, 53, 24), a temporary of the inner tile, ties false, false, false, pass 0
+// PSTAT-NEXT: node 1: over (37, 53), a result, ties true, true, pass 0
+// PSTAT-NEXT: node 2: over (37, 53), a result, ties true, true, pass 0
+// Lean's `flashOk`: the scores per tile of keys, the statistic gathered over them, and its reader once after the loop over them.
+// FLASH3: scope of 3 map-reduces around the one over (37, 20), along an axis of 37
+// FLASH3-NEXT: node 0: over (37, 53, 24), a temporary of the inner tile, ties false, false, false, pass 0
+// FLASH3-NEXT: node 1: over (37, 20, 53), a temporary, ties false, false, true, pass 0
+// FLASH3-NEXT: node 2: over (37, 20), a result, ties true, false, pass 1
+// Lean's `softmaxOnline`: one statistic gathered over the tiles of columns, read by a second pass over them.
+// ONLINE: scope of 2 map-reduces around the one over (37, 53), along an axis of 37 in tiles of 8, inner 53 in 16
+// ONLINE-NEXT: node 0: over (37, 53), a temporary, ties false, true, pass 0
+// ONLINE-NEXT: node 1: over (37, 53), a result, ties true, true, pass 1
+// Lean's `flashEarly`: the reader runs in the pass that gathers what it reads.
+// MUT5: scope_check: node {{[0-9]}} reads node {{[0-9]}} before it gathers over the inner tiles
+// A result tied on the inner axis alone writes its rows in every tile of the outer one, which Lean's Sched.Scope refuses too.
+// MUT2C: scope_check: node {{[0-9]}} writes coordinate 0 of its result in every tile of the axis
+// MUT1: scope_check: node {{[0-9]}} reads node {{[0-9]}} before it runs
+// MUT2: scope_check: node {{[0-9]}} {{ties loop [0-9], which does not run along an axis|writes coordinate [0-9] of its result in every tile of the axis}}
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+lam add (x y: F32): F32 = math.arith.add 0 (x, y);
+lam sub (x y: F32): F32 = math.arith.sub 0 (x, y);
+lam mul (x y: F32): F32 = math.arith.mul 0 (x, y);
+lam fmax (x y: F32): F32 = math.extrema.fmax 0 (x, y);
+lam ex (x: F32): F32 = math.exp.exp 0 x;
+
+extern fun softmax (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    return (tensor.softmax 0 1_2 x);
+
+extern fun mm_mm (a: tensor.Tensor 2 (37, 24) F32, b: tensor.Tensor 2 (24, 16) F32, d: tensor.Tensor 2 (16, 20) F32): tensor.Tensor 2 (37, 20) F32 =
+    return (tensor.product_2d R (tensor.product_2d R (a, b), d));
+
+extern fun two_stats (x: tensor.Tensor 2 (37, 53) F32): [tensor.Tensor 1 37 F32, tensor.Tensor 1 37 F32] =
+    let e = tensor.unary ex x;
+    return (tensor.reduce (add, 0:F32) 1_2 e, tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 e);
+
+extern fun layer_norm (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    let mean = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 53.0:F32)) (tensor.reduce (add, 0:F32) 1_2 x);
+    let d    = tensor.binary_ax sub 1_2 (x, mean);
+    let var  = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (v, 53.0:F32)) (tensor.reduce (add, 0:F32) 1_2 (tensor.binary mul (d, d)));
+    let rstd = tensor.unary (λ (v: F32): F32 = math.arith.div 0 (1.0:F32, math.rt.sq 0 (math.arith.add 0 (v, 0.00001:F32)))) var;
+    return (tensor.binary_ax mul 1_2 (tensor.binary_ax sub 1_2 (x, mean), rstd));
+
+extern fun prod_stats (a: tensor.Tensor 2 (37, 24) F32, b: tensor.Tensor 2 (24, 53) F32): [tensor.Tensor 1 37 F32, tensor.Tensor 1 37 F32] =
+    let s = tensor.product_2d R (a, b);
+    return (tensor.reduce (add, 0:F32) 1_2 s, tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 s);
+
+extern fun flash_shape (q: tensor.Tensor 2 (37, 24) F32, k: tensor.Tensor 2 (24, 53) F32, v: tensor.Tensor 2 (53, 20) F32): tensor.Tensor 1 37 F32 =
+    return (tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 (tensor.product_2d R (tensor.product_2d R (q, k), v)));
+
+extern fun online_shape (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 =
+    return (tensor.binary_ax sub 1_2 (x, tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 x));

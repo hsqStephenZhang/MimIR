@@ -3,6 +3,8 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <expected>
+#include <string>
 #include <span>
 #include <utility>
 
@@ -11,6 +13,7 @@
 #include <mim/phase.h>
 
 #include "mim/plug/tensor/phase/group.h"
+#include "mim/plug/tensor/tensor.h"
 
 namespace mim::plug::tensor::phase {
 
@@ -19,6 +22,39 @@ namespace mim::plug::tensor::phase {
 class LowerToMem : public RWPhase {
 public:
     using RWPhase::RWPhase;
+
+    /// A scope of map-reduces that `tensor.run_scope` runs along one axis in tiles: what LowerToMem decided, before it
+    /// becomes data.
+    struct ScopePlan {
+        /// A row of an access map as a sum of loops with literal coefficients, if it is one.
+        struct Row {
+            bool linear = true;
+            fe::Vector<std::pair<u64, u64>> terms; ///< `(loop, coefficient)`.
+            u64 lit = 0;
+        };
+        struct Node {
+            const App* app;
+            u64 nis, ro, rn;
+            fe::Vector<u64> ext;   ///< The extents of its loops.
+            fe::Vector<u64> loops; ///< The loop that writes each coordinate of its output.
+            bool plain = true, contraction = false, reassoc = false, temp = false;
+            PeCpu cpu         = {};
+            PeGeneric gen     = {};
+            fe::Vector<fe::Vector<Row>> rows;               ///< The rows of each input's map.
+            fe::Vector<std::optional<size_t>> in;           ///< The node that each input reads, if any.
+            fe::Vector<std::pair<size_t, u64>> readers;     ///< The inputs `(node, input)` that read it.
+            std::vector<bool> axial;                        ///< Whether each loop runs along the axis.
+            std::vector<bool> tie;                          ///< Whether each loop is tied to the axis's tiles.
+            std::vector<bool> col;                          ///< Whether each loop runs along the inner axis.
+            bool inner = false; ///< A temporary that holds a tile of the inner axis, written and read in one pass over it.
+            u64 slot   = 0;     ///< The pass over the inner axis it runs in.
+        };
+        fe::Vector<Node> nodes; ///< In topological order.
+        fe::Vector<size_t> pos; ///< Where each node runs in a tile.
+        u64 extent = 0, ts = 0;
+        u64 extent1 = 0, ts1 = 0; ///< The inner axis, which every node runs along in a loop of its own, if any.
+    };
+
 
 private:
     /// A producer staged in a consumer, with the facts of its `tensor.Tile`.
@@ -78,6 +114,14 @@ private:
     /// A row-major reshape reads a whole buffer in its own order, so it re-views it instead of copying it.
     const Def* lower_view(const App*);
     const Def* lower_map_reduce(const App*);
+    /// The map-reduce @p app run with the map-reduces around it as one `tensor.run_scope`, under `-X tensor:scope=1`.
+    const Def* lower_scope(const App* app);
+    /// Why @p plan is no valid scope, if it is not.
+    std::optional<std::string> scope_check(const ScopePlan& plan);
+    /// The scope around @p app, with the map-reduces that read an input of a node too if @p siblings, or why there is none.
+    std::expected<ScopePlan, std::string> plan_scope(const App* app, bool siblings, DefSet skip = {});
+    ScopePlan tile_scope(const App* app, ScopePlan plan);
+    const Def* emit_scope(const App* app, const ScopePlan& plan);
     const Def* lower_pe_cpu(const App*);
     const Def* lower_pe_generic(const App*);
     /// The memory and the output @p dst once the shared function that got @p m wrote it.
@@ -180,6 +224,11 @@ private:
     const Def* wrap_fresh_mem(const Def* body);
 
     flags_t tensor_key_ = 0;
+    /// The results of the map-reduces a scope computed, the map-reduces lowered so far, and those no scope runs.
+    DefMap<const Def*> scoped_;
+    DefSet claimed_;
+    DefSet scope_tried_;
+    DefMap<std::vector<const App*>> readers_; ///< The map-reduces that read each tensor.
     LamSet shape_poly_;
     bool tensors_seen_ = false;
     /// The fresh-memory continuations minted while the current lam's body is being rewritten.

@@ -6,6 +6,7 @@ add_mim_plugin(tensor
         phase/constraints.cpp
         phase/lower_map_reduce.cpp
         phase/lower_to_mem.cpp
+        phase/lower_scope.cpp
         phase/fuse.cpp
         phase/group.cpp
         phase/reassoc.cpp
