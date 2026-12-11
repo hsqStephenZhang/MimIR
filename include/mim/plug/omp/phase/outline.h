@@ -17,6 +17,7 @@ public:
 
 private:
     std::optional<DefVec> captures(Lam* body);
+    bool typed_capture(Lam* body, const DefVec& captured);
 };
 
 } // namespace mim::plug::omp::phase

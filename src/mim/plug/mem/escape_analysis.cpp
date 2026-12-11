@@ -4,6 +4,7 @@
 
 #include <fe/worklist.h>
 
+#include <mim/driver.h>
 #include <mim/tuple.h>
 
 #include <mim/plug/gpu/gpu.h>
@@ -97,7 +98,7 @@ void EscapeAnalysis::leave() {
         if (auto store = Axm::isa<mem::store>(op)) {
             escape(store->arg(3, 2));
         } else if (!Axm::isa<mem::load>(op) && !freed_alloc(op) && !Axm::isa<gpu::copy_to_host>(op)
-                   && !Axm::isa<gpu::copy_to_device>(op)) {
+                   && !Axm::isa<gpu::copy_to_device>(op) && !plugin_borrows(op)) {
             escape(op->callee());
             escape(op->arg());
         }
@@ -131,6 +132,17 @@ void EscapeAnalysis::leave() {
     if (escaping)
         for (auto target : chain.targets)
             if (auto k = target->isa_mut<Lam>()) escape(k);
+}
+
+bool EscapeAnalysis::plugin_borrows(const App* app) {
+    if (auto i = plugin_borrows_.find(app); i != plugin_borrows_.end()) return i->second;
+    bool result = false;
+    if (auto axm = app->axm(); axm && isa_mem(app))
+        if (auto hook
+            = reinterpret_cast<BorrowsFn*>(driver().find_plugin_sym(Annex::demangle(axm->plugin()), "mim_mem_borrows")))
+            result = hook(app);
+    plugin_borrows_[app] = result;
+    return result;
 }
 
 bool EscapeAnalysis::may_hold(const Def* type) const {

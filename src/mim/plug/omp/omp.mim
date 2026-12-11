@@ -54,3 +54,6 @@ axm launch: {Env: *, n: Nat}
 /// A body whose kernel cannot be closed - it uses memory from outside the loop, or a type of a captured value
 /// depends on a value of the enclosing function - runs sequentially instead, with a warning.
 axm outline: compile.Phase;
+
+/// Compile-time task-grid hint, independent of the runtime team size.
+axm thread_hint: [] → Nat, normalize_thread_hint;

@@ -4,6 +4,7 @@
 
 #include <fe/vector.h>
 
+#include <mim/driver.h>
 #include <mim/lam.h>
 
 #include <mim/plug/core/core.h>
@@ -75,6 +76,40 @@ std::optional<DefVec> Outline::captures(Lam* body) {
     return result;
 }
 
+/// Does a type within @p body mention one of the @p captured values (e.g. an extent `Idx n` with a runtime `n`)?
+/// The kernel would then have to type its own code over the environment it loads, which the rewrite cannot express.
+bool Outline::typed_capture(Lam* body, const DefVec& captured) {
+    if (captured.empty()) return false;
+    auto targets = DefSet(captured.begin(), captured.end());
+    auto memo    = DefMap<bool>();
+    auto mentions = [&](auto& self, const Def* def) -> bool {
+        if (!def || def->is_closed()) return false;
+        if (targets.contains(def)) return true;
+        if (auto i = memo.find(def); i != memo.end()) return i->second;
+        memo[def] = false; // cuts cycles through mutables
+        bool res  = std::ranges::any_of(def->deps(), [&](auto dep) { return self(self, dep); });
+        return memo[def] = res;
+    };
+
+    auto seen  = DefSet();
+    auto found = false;
+    auto reach = [&](auto& self, const Def* def) -> void {
+        if (found || !def || def->is_closed() || !seen.emplace(def).second) return;
+        if (auto type = def->type(); type && mentions(mentions, type)) {
+            log().d("`{}: {}` mentions a captured value in its type", def, type);
+            found = true;
+            return;
+        }
+        if (auto mut = def->isa_mut())
+            if (auto var = mut->has_var()) self(self, var);
+        if (def->isa<Var>()) return;
+        for (auto op : def->ops())
+            self(self, op);
+    };
+    reach(reach, body);
+    return found;
+}
+
 const Def* Outline::rewrite_imm_App(const App* app) {
     auto par_for = Axm::isa<omp::par_for>(app);
     if (!par_for) return RWPhase::rewrite_imm_App(app);
@@ -94,6 +129,7 @@ const Def* Outline::rewrite_imm_App(const App* app) {
 
     // The body over the whole range as one direct-style call; cps2ds wants a continuation of two parameters.
     auto sequential = [&](std::string_view why) {
+        if (driver().arg_nat("omp", "strict").value_or(0)) app->blame("OpenMP loop cannot be outlined: {}", why).bail();
         log().w("{}: running sequentially since {}", app, why);
         auto seq         = w.mut_con(Defs{w.sigma({mem_ty, idx_ty, idx_ty}), w.cn(mem_ty)})->set("omp_seq");
         auto [args, ret] = seq->vars<2>();
@@ -104,6 +140,8 @@ const Def* Outline::rewrite_imm_App(const App* app) {
 
     auto captured = captures(old_body_lam);
     if (!captured) return sequential("its body uses memory or a whole variable of the enclosing function");
+    if (typed_capture(old_body_lam, *captured))
+        return sequential("the type of a captured value depends on the enclosing function");
 
     auto n      = captured->size();
     auto env    = w.tuple(DefVec(n, [&](size_t i) { return rewrite((*captured)[i]); }));
@@ -125,6 +163,8 @@ const Def* Outline::rewrite_imm_App(const App* app) {
     auto narrow = [&](const Def* i) { return w.call(core::conv::u, mod, i); };
 
     push();
+    bind_old(old_body_lam->has_var());
+    bind_new(kernel->has_var());
     for (size_t i = 0; i != n; ++i)
         map((*captured)[i], k_env->proj(n, i));
     map(old_body_lam->var(), w.tuple({k_cur, narrow(k_lo), narrow(k_hi), k_ret}));

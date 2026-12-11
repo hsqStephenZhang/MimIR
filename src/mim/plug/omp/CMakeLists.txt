@@ -1,6 +1,7 @@
 add_mim_plugin(omp
     SOURCES
         omp.cpp
+        normalizers.cpp
         phase/outline.cpp
 )
 
