@@ -28,6 +28,7 @@ plugin buffer;
 plugin vec; // for vec.fold
 plugin mem;
 import ll;  // for the ll.vec loop annotation (declarations only — no module load, no emit phase)
+import omp; // for omp.par_for, used only when the omp module is loaded (see outer_nest)
 import compile;
 
 use core.ops.n;
@@ -346,6 +347,44 @@ lam range_unroll (r: Nat, Sr: «r; Nat») (A: *) (lo hi: Nat)
     vec.fold.r @(Cn [«r; I32», mem.M 0, A, Cn [mem.M 0, A]], Nat) @m
         wrap (‹i: m; lo + core.idx2nat i›, inner);
 
+/// ### outer_nest
+///
+/// The outermost loops of a nest: one `loop`-implemented loop per leading dim in `[0, hi)`, with the
+/// `scratch` buffer the inner nest works on allocated in front of them and handed back to `release` after them.
+/// With the `omp` module loaded the dims are collapsed into one `omp.par_for` instead, and every chunk
+/// allocates (and releases) its own `scratch`, so threads never share it.
+lam outer_nest (r: Nat, Sr: «r; Nat») (A: *) (S: *) (loop: ForT A, hi: Nat)
+               (scratch: mem.M 0 → [mem.M 0, S], release: [mem.M 0, S] → mem.M 0)
+               (inner: Cn [«r; I32», mem.M 0, A, S, Cn [mem.M 0, A]])
+             : Cn [mem.M 0, A, Cn [mem.M 0, A]] =
+    con seq (m: mem.M 0, acc: A, k: Cn [mem.M 0, A])@tt =
+        let (m, s) = scratch m;
+        con at (pref: «r; I32», m: mem.M 0, acc: A, k: Cn [mem.M 0, A]) = inner (pref, m, acc, s, k);
+        con fin (m: mem.M 0, acc: A) = k (release (m, s), acc);
+        (range_nest (r, Sr) A (loop, 0, hi) at) (‹r; 0I32›, m, acc, fin);
+    con par (m: mem.M 0, acc: A, k: Cn [mem.M 0, A])@tt =
+        lam ext (d: Nat): Nat = Sr#(core.idx 0 r d);
+        lam mul (d: Nat, acc: Nat): Nat = acc * ext d;
+        let total = vec.fold.r @(Nat, Nat) @hi mul (‹d: hi; core.idx2nat d›, 1);
+        con chunk (m: mem.M 0, lo hi2: I32, kc: Cn [mem.M 0]) =
+            let (m, s) = scratch m;
+            con body (flat: I32, macc: [mem.M 0, A], yield: Cn [mem.M 0, A]) =
+                // Row-major delinearization of `flat` into the collapsed dims, last dim first.
+                lam digit (d: Nat, acc: [mem.M 0, I32, «r; I32»]): [mem.M 0, I32, «r; I32»] =
+                    let (m, rest, pref) = acc;
+                    let e         = core.bitcast I32 (ext d);
+                    let (m, c)    = core.div.urem (m, (rest, e));
+                    let (m, rest) = core.div.udiv (m, (rest, e));
+                    (m, rest, ‹j: r; core.select (core.idx2nat j == d, c, pref#j)›);
+                let (m, _, pref) = vec.fold.r @([mem.M 0, I32, «r; I32»], Nat) @hi digit
+                                       (‹d: hi; core.idx2nat d›, (macc#0_2, flat, ‹r; 0I32›));
+                inner (pref, m, macc#1_2, s, yield);
+            con cexit (macc: [mem.M 0, A]) = kc (release (macc#0_2, s));
+            loop body cexit (lo, hi2, 1I32, (m, acc));
+        let m = omp.par_for chunk (m, 0I32, core.bitcast I32 total, 1I32);
+        k (m, acc);
+    (seq, par)#(compile.is_loaded "omp");
+
 /// ### NestT
 ///
 /// The type of scheduled loop nests for a `map_reduce` over the domain `Sr` (`ro` leading parallel
@@ -388,6 +427,9 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
             cell (m, acc, pref, k);
         // The fully unrolled trailing window around the fold step.
         let win = range_unroll (r, Sr) To (u_lo, r) cell_at;
+        // The nests without a scratch buffer.
+        let no_scratch = lm (m: mem.M 0): [mem.M 0, []] = (m, ());
+        let no_release = lm (m: mem.M 0, _: []): mem.M 0 = m;
         // `vd` is `vdim` clamped through the dispatch condition: the non-selected branch is still
         // ELABORATED, so its body must be type-sane even when `vdim` is the out-of-range sentinel.
         let vec_ok = core.bit2.and 2 (vdim + 1 == ro, Sr#(core.idx 0 r ((0, vdim)#(vdim < r))) != 1);
@@ -396,13 +438,13 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
         // CLASSIC: reduction loops inside all output loops, one accumulator cell at a time; the
         // write-back target `U` is threaded through the output loops like any loop accumulator.
         con classic (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
-            con at_cell (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+            con at_cell (pref: «r; I32», m: mem.M 0, u: U, _: [], k: Cn [mem.M 0, U]) =
                 con folded (m: mem.M 0, v: To) =
                     wb (m, u, v, pref, k);
                 con seeded (m: mem.M 0, init: To) =
                     (range_nest (r, Sr) To (affine_for @To, ro, u_lo) win) (pref, m, init, folded);
                 init_cell (m, pref, seeded);
-            (range_nest (r, Sr) U (affine_for @U, 0, ro) at_cell) (‹r; 0I32›, m, u, done);
+            (outer_nest (r, Sr) U [] (affine_for @U, ro) (no_scratch, no_release) at_cell) (m, u, done);
 
         let row_ok = core.bit2.and 2 (vdim + 1 == ro, rr == 0);
         let rd     = (0, vdim)#row_ok;
@@ -414,18 +456,17 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                 con seeded (m: mem.M 0, init: To) =
                     (range_nest (r, Sr) To (affine_for @To, ro, u_lo) win) (pref, m, init, folded);
                 init_cell (m, pref, seeded);
-            (range_nest (r, Sr) U (novec_for @U, 0, rd) (range_nest (r, Sr) U (vec_for @U, rd, rd + 1) at_cell)) (‹r; 0I32›, m, u, done);
+            con at_row (pref: «r; I32», m: mem.M 0, u: U, _: [], k: Cn [mem.M 0, U]) =
+                (range_nest (r, Sr) U (vec_for @U, rd, rd + 1) at_cell) (pref, m, u, k);
+            (outer_nest (r, Sr) U [] (novec_for @U, rd) (no_scratch, no_release) at_row) (m, u, done);
 
         // VECTORIZED: the vector dim as the innermost loop over a row of accumulators — refill the
         // row per output row, fold whole rows in lockstep, then write the row back cell by cell.
         con vectorized (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
             let Sv = Sr#(core.idx 0 r vd);
             let vi_of = lm (pref: «r; I32»): Idx Sv = core.conv.u Sv (pref#(core.idx 0 r vd));
-            let (m, row) = buffer.alloc (1, Sv, To) m;
-            con done_row (m: mem.M 0, u: U) =
-                let m = buffer.free (1, Sv, To) (m, row);
-                done (m, u);
-            con at_row (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+            let Row = buffer.Buf (1, Sv, To);
+            con at_row (pref: «r; I32», m: mem.M 0, u: U, row: Row, k: Cn [mem.M 0, U]) =
                 con fill (pref: «r; I32», m: mem.M 0, uf: U, kf: Cn [mem.M 0, U]) =
                     con seeded (m: mem.M 0, init: To) =
                         let (m, _) = buffer.write (1, Sv, To) (m, row, vi_of pref, init);
@@ -447,7 +488,8 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                         (range_nest (r, Sr) U (vec_for @U, vd, vd + 1) at_point))
                         (pref, m, u, s2);
                 (range_nest (r, Sr) U (vec_for @U, vd, vd + 1) fill) (pref, m, u, s1);
-            (range_nest (r, Sr) U (novec_for @U, 0, vd) at_row) (‹r; 0I32›, m, u, done_row);
+            (outer_nest (r, Sr) U Row (novec_for @U, vd) (buffer.alloc (1, Sv, To), buffer.free (1, Sv, To)) at_row)
+                (m, u, done);
 
         // BLOCKED (`vdim = ro − 2`): the two trailing parallel dims are sunk inside the reduction
         // loops — the last dim runs as the vector loop and the BLOCK dim before it (any extent Sp;
@@ -467,11 +509,8 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                 core.conv.u Np (core.wrap.add 0
                     (core.wrap.mul 0 (pref#(core.idx 0 r pd_c), core.bitcast I32 Sv),
                      pref#(core.idx 0 r sd_c)));
-            let (m, panel) = buffer.alloc (1, Np, To) m;
-            con done_panel (m: mem.M 0, u: U) =
-                let m = buffer.free (1, Np, To) (m, panel);
-                done (m, u);
-            con at_block (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+            let Panel = buffer.Buf (1, Np, To);
+            con at_block (pref: «r; I32», m: mem.M 0, u: U, panel: Panel, k: Cn [mem.M 0, U]) =
                 con fill (pref: «r; I32», m: mem.M 0, uf: U, kf: Cn [mem.M 0, U]) =
                     con seeded (m: mem.M 0, init: To) =
                         let (m, _) = buffer.write (1, Np, To) (m, panel, vi_of pref, init);
@@ -496,7 +535,8 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                         (pref, m, u, s2);
                 (range_nest (r, Sr) U (novec_for @U, pd_c, sd_c)
                     (range_nest (r, Sr) U (vec_for @U, sd_c, ro) fill)) (pref, m, u, s1);
-            (range_nest (r, Sr) U (novec_for @U, 0, pd_c) at_block) (‹r; 0I32›, m, u, done_panel);
+            (outer_nest (r, Sr) U Panel (novec_for @U, pd_c) (buffer.alloc (1, Np, To), buffer.free (1, Np, To)) at_block)
+                (m, u, done);
 
         let cell_bytes  = core.select (0 < core.trait.size To, core.trait.size To, 4);
         let register_ok = core.bit2.and 2 (block_ok,
@@ -508,7 +548,7 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
         let Sr_regs = ‹j: r; let d = core.idx2nat j;
             core.select (d == pd_c, Sp, core.select (d == sd_c, Sv, Sr#j))›;
         con registers (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
-            con at_block (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+            con at_block (pref: «r; I32», m: mem.M 0, u: U, _: [], k: Cn [mem.M 0, U]) =
                 let vi = lm (p: «r; I32»): [Idx Sp, Idx Sv] =
                     (core.conv.u Sp (p#(core.idx 0 r pd_c)), core.conv.u Sv (p#(core.idx 0 r sd_c)));
                 let get = lm (acc: Regs, p: «r; I32»): To =
@@ -536,7 +576,7 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                         (pref, m, acc, folded);
                 (range_unroll (r, Sr_regs) Regs (pd_c, ro) fill)
                     (pref, m, ‹Sp; ‹Sv; ⊥:To››, seeded);
-            (range_nest (r, Sr) U (novec_for @U, 0, pd_c) at_block) (‹r; 0I32›, m, u, done);
+            (outer_nest (r, Sr) U [] (novec_for @U, pd_c) (no_scratch, no_release) at_block) (m, u, done);
 
         // REDUCTION-VECTORIZED (`ro ≤ vdim < r`: the schedule names the innermost REDUCTION dim):
         let rv_j      = (1, unroll)#(1 <= unroll);
@@ -555,11 +595,8 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                                   pref#(core.idx 0 r d));
             let bi_of = lm (pref: «r; I32»): Idx Sb =
                 core.conv.u Sb (vec.fold.r @(I32, Nat) @rv_j (rv_lin pref) (rv_ds, 0I32));
-            let (m, panel) = buffer.alloc (1, Sb, To) m;
-            con done_panel (m: mem.M 0, u: U) =
-                let m = buffer.free (1, Sb, To) (m, panel);
-                done (m, u);
-            con at_block (pref: «r; I32», m: mem.M 0, u: U, k: Cn [mem.M 0, U]) =
+            let Panel = buffer.Buf (1, Sb, To);
+            con at_block (pref: «r; I32», m: mem.M 0, u: U, panel: Panel, k: Cn [mem.M 0, U]) =
                 con fill (pref: «r; I32», m: mem.M 0, uf: U, kf: Cn [mem.M 0, U]) =
                     con seeded (m: mem.M 0, init: To) =
                         let (m, _) = buffer.write (1, Sb, To) (m, panel, bi_of pref, init);
@@ -583,7 +620,8 @@ anx lam mr_nest (ro rr: Nat, Sr: «ro + rr; Nat», To U: *) (s: Sched)
                             (range_unroll (r, Sr_rv) U (rv_bd, ro) at_point)))
                         (pref, m, u, s2);
                 (range_unroll (r, Sr_rv) U (rv_bd, ro) fill) (pref, m, u, s1);
-            (range_nest (r, Sr) U (novec_for @U, 0, rv_bd) at_block) (‹r; 0I32›, m, u, done_panel);
+            (outer_nest (r, Sr) U Panel (novec_for @U, rv_bd) (buffer.alloc (1, Sb, To), buffer.free (1, Sb, To)) at_block)
+                (m, u, done);
 
         con run (m: mem.M 0, u: U, done: Cn [mem.M 0, U])@tt =
             ((((((classic, vectorized)#vec_ok, rowwise)#row_ok, blocked)#block_ok, registers)#register_ok, redvec)#redvec_ok)
