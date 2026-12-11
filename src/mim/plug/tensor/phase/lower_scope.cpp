@@ -24,8 +24,8 @@ namespace mim::plug::tensor::phase {
 namespace {
 
 const Inj* ctor_of(const Def* def) {
-    auto name = def ? def->isa<Name>() : nullptr;
-    return name ? name->op()->isa<Inj>() : nullptr;
+    if (auto name = def->isa<Name>()) return name->op()->isa<Inj>();
+    return nullptr;
 }
 
 using Row = LowerToMem::ScopePlan::Row;
@@ -53,13 +53,15 @@ void decode_row(const Def* e, const Def* vals, size_t s, u64 scale, Row& row) {
         else
             row.linear = false;
     } else if (i == AffE_ctor::Add) {
-        decode_row(elem(v, 2, 0), vals, s, scale, row);
-        decode_row(elem(v, 2, 1), vals, s, scale, row);
+        auto [a, b] = v->projs<2>();
+        decode_row(a, vals, s, scale, row);
+        decode_row(b, vals, s, scale, row);
     } else if (i == AffE_ctor::Mul) {
-        auto k = ctor_of(elem(v, 2, 1));
-        auto c = k && k->index() == AffK_ctor::Num ? Lit::isa(k->value()) : std::nullopt;
+        auto [a, b] = v->projs<2>();
+        auto k      = ctor_of(b);
+        auto c      = k && k->index() == AffK_ctor::Num ? Lit::isa(k->value()) : std::nullopt;
         if (c)
-            decode_row(elem(v, 2, 0), vals, s, scale * *c, row);
+            decode_row(a, vals, s, scale * *c, row);
         else
             row.linear = false;
     } else {
@@ -74,7 +76,7 @@ fe::Vector<Row> rows_of(const Def* aff, const Def* Rn, u64 r) {
     auto name  = canon ? canon->isa<Name>() : nullptr;
     auto body  = name ? name->op() : canon;
     if (!body || body->num_projs() != 3) return res;
-    auto s = elem(body, 3, 0), vals = elem(body, 3, 1), rows = elem(body, 3, 2);
+    auto [s, vals, rows] = body->projs<3>();
     auto ns = Lit::isa(s);
     if (!ns) return res;
     for (u64 j = 0; j != r; ++j) {
@@ -147,8 +149,7 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
         } else if (tied == 0) {
             return std::format("node {} writes a result in every tile", k);
         } else {
-            // An untied output loop along an axis is fine only while a reduction loop tied to that axis splits what
-            // each tile adds.
+            // An untied output loop along an axis needs a reduction loop tied to it to split what each tile adds.
             auto splits = [&](bool col) {
                 for (u64 d = v.ro; d != v.rn; ++d)
                     if (v.tie[d] && v.col[d] == col) return true;
@@ -160,8 +161,7 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
                 if (auto d = v.loops[e]; (v.axial[d] || v.col[d]) && !v.tie[d] && !splits(v.col[d]))
                     return std::format("node {} writes coordinate {} of its result in every tile of the axis", k, e);
         }
-        // A box that moves with the tiles along a loop off the axes is derived for one temporary, not through a chain
-        // of them.
+        // A box that moves with a loop off the axes is derived for one temporary, not through a chain of them.
         for (u64 d = v.ro; d != v.rn; ++d) {
             if (!v.tie[d] || v.axial[d] || v.col[d]) continue;
             for (u64 i = 0; i != v.nis; ++i)
@@ -172,8 +172,7 @@ std::optional<std::string> LowerToMem::scope_check(const ScopePlan& plan) {
                     return std::format(
                         "node {} reads a chain of temporaries through loop {}, which does not run along an axis", k, d);
         }
-        // Lean's model ties any loop; the prototype ties a loop off the axes only as a reduction loop, which then runs
-        // within the axis's tiles.
+        // Lean ties any loop; the prototype ties one off the axes only as a reduction loop within the axis's tiles.
         for (u64 d = 0; d != v.rn; ++d)
             if (v.tie[d] && !v.axial[d] && !v.col[d] && (d < v.ro || v.ext[d] > plan.extent))
                 return std::format("node {} ties loop {}, which does not run along an axis", k, d);
@@ -310,6 +309,38 @@ static std::optional<std::string> lean_term(const LowerToMem::ScopePlan& plan, u
                        body);
 }
 
+const DefSet& LowerToMem::scope_body() {
+    if (scope_body_) return *scope_body_;
+    auto& seen = scope_body_.emplace();
+    auto lam   = curr_mut<Lam>();
+    auto stack = DefVec();
+    if (lam && lam->is_set()) stack.emplace_back(lam->body());
+    while (!stack.empty()) {
+        auto d = stack.back();
+        stack.pop_back();
+        if (!d || !seen.emplace(d).second) continue;
+        if (auto l = d->isa_mut<Lam>(); d->isa_mut() && !(l && !Pi::isa_cn(l->type()) && l->is_set() && l->is_open()))
+            continue;
+        for (auto op : d->ops())
+            stack.emplace_back(op);
+    }
+    return *scope_body_;
+}
+
+bool LowerToMem::reads_tensor(const Def* def) const {
+    auto seen  = DefSet();
+    auto stack = DefVec{def};
+    while (!stack.empty()) {
+        auto d = stack.back();
+        stack.pop_back();
+        if (!d || !seen.emplace(d).second) continue;
+        if (d->type() && is_tensor_type(d->type())) return true;
+        for (auto op : d->ops())
+            stack.emplace_back(op);
+    }
+    return false;
+}
+
 std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const App* app, bool siblings, DefSet skip) {
     auto& w   = new_world();
     auto& drv = w.driver();
@@ -319,7 +350,10 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         if (!a || claimed_.contains(a)) return {};
         auto old_mr = map_red(a->callee()->as<App>());
         auto ranks  = old_mr.ranks();
-        if (!ranks || ranks->nps != 0) return {};
+        // The interpreter indexes a node's output loops, which a scalar has none of.
+        if (!ranks || ranks->nps != 0 || ranks->ro == 0) return {};
+        // Planning rewrites the callee, which must not lower a tensor that its closures read.
+        if (reads_tensor(a->callee())) return {};
         auto c  = rewrite(a->callee())->as<App>();
         auto mr = map_red(c);
         if (!Check::test_alpha(mr.To, mr.Tp)) return {};
@@ -346,12 +380,12 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         return node;
     };
 
-    // A reader of a shared tensor in another Lam has variables that are not in scope here.
+    // A map-reduce that the body of this Lam does not reach runs in another Lam, a sibling branch, or another function.
     auto local = [&](const App* a) {
         auto lam = curr_mut();
         for (auto var : a->free_vars())
             if (auto b = var->binder(); lam && b != lam && !b->nests(lam)) return false;
-        return true;
+        return a == app || !lam || scope_body().contains(a);
     };
 
     // The map-reduces around `app`: its producers, and the other consumers of a producer, which then need not hold it.
@@ -429,6 +463,11 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         v.in.assign(v.nis, std::nullopt);
         for (u64 i = 0; i != v.nis; ++i)
             if (auto j = fe::lookup(index, xs[i])) {
+                // Size-1 axes collapse in types, so a slot may declare another shape than its producer writes.
+                auto& p = plan.nodes[*j];
+                if (map_red(p.app->callee()->as<App>()).So != map_red(v.app->callee()->as<App>()).Sis->proj(v.nis, i)
+                    || v.rows[i].size() != p.ro)
+                    return std::unexpected(std::format("node {} reads node {} in another shape", k, *j));
                 v.in[i] = *j;
                 plan.nodes[*j].readers.emplace_back(k, i);
                 ++inside[xs[i]];
@@ -436,6 +475,9 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
     }
     for (auto& v : plan.nodes)
         v.temp = uses_[v.app] == inside[v.app] && !v.readers.empty();
+    // A temporary has no buffer to stand for it, so the scope forms around one of its readers.
+    if (auto j = fe::lookup(index, app); !j || plan.nodes[*j].temp)
+        return std::unexpected("it is a temporary of the scope around its readers");
 
     // The loops that run along the axis: those that read one coordinate as the loops of other nodes write or read it.
     auto base = fe::Vector<size_t>(n + 1, 0);
@@ -489,7 +531,9 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         v.tie.assign(v.rn, false);
         v.col.assign(v.rn, false);
         for (u64 d = 0; d != v.rn; ++d) {
-            v.axial[d] = uf.find(base[k] + d) == cls && v.ext[d] == plan.extent;
+            // A temporary read through a window is longer than the axis, and its readers ask for a box per tile.
+            auto len   = v.ext[d] == plan.extent || (v.temp && d < v.ro && v.ext[d] > plan.extent);
+            v.axial[d] = uf.find(base[k] + d) == cls && len;
             v.tie[d]   = v.axial[d] && !v.temp;
         }
     }
@@ -503,8 +547,7 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
 
     // `-X tensor:scope-cols=<tile>` runs each node in a loop of its own over the tiles of a second loop of the result.
     if (auto ts1 = drv.arg_nat("tensor", "scope-cols")) {
-        // `-X tensor:scope-inner-node=<k> -X tensor:scope-inner-loop=<d>` picks the loop of another node, after the
-        // topological order.
+        // `-X tensor:scope-inner-node=<k> -X tensor:scope-inner-loop=<d>` picks loop `d` of the `k`-th node.
         auto in_k = drv.arg_nat("tensor", "scope-inner-node").value_or(anchor);
         auto in_d = drv.arg_nat("tensor", "scope-inner-loop");
         if (in_k >= n) return std::unexpected("no such node for the inner axis");
@@ -526,8 +569,7 @@ std::expected<LowerToMem::ScopePlan, std::string> LowerToMem::plan_scope(const A
         }
     }
 
-    // A pass over the inner axis runs a node after the passes that complete its inputs, and with the writer of a tile
-    // it reads.
+    // A node runs in the pass over the inner axis that writes a tile it reads, after those that complete its inputs.
     for (size_t k = 0; k != n; ++k) {
         auto& v = plan.nodes[k];
         for (u64 e = 0; e != v.ro; ++e)
@@ -643,8 +685,7 @@ LowerToMem::ScopePlan LowerToMem::tile_scope(const App* app, ScopePlan plan) {
         auto budget = drv.arg_nat("tensor", "scope-budget").value_or(32768);
         auto least  = (repack + 4095) / 4096;
         plan.ts     = std::clamp<u64>(std::max(budget / std::max<u64>(per, 1), least), 1, plan.extent);
-        // A tail tile runs every node once more in another shape, which a slightly larger tile that divides the extent
-        // avoids.
+        // A tail tile runs every node again in another shape, which a slightly larger divisor of the extent avoids.
         for (auto t = plan.ts; t <= plan.ts + plan.ts / 2 && t <= plan.extent; ++t)
             if (plan.extent % t == 0) {
                 plan.ts = t;
@@ -798,7 +839,8 @@ const Def* LowerToMem::emit_scope(const App* app, const ScopePlan& plan) {
                 if (plan.nodes[k].slot == s) (in_col(k) ? pass : after).emplace_back(k);
             if (!pass.empty()) {
                 auto body = chain(pass);
-                for (auto k : pass | std::views::reverse)
+                // The `Temp` of a reader encloses its producer's, which asks the reader for its box.
+                for (auto k : pass)
                     if (plan.nodes[k].inner) body = w.app(w.annex<tensor::scope_temp>(), {w.lit_nat(k), body});
                 items.emplace_back(w.app(w.annex<tensor::scope_loop>(), {w.lit_nat_1(), body}));
             }

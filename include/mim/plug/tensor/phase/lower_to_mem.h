@@ -121,6 +121,10 @@ private:
     /// The scope around @p app, with the map-reduces that read an input of a node too if @p siblings, or why there is
     /// none.
     std::expected<ScopePlan, std::string> plan_scope(const App* app, bool siblings, DefSet skip = {});
+    /// The old Def%s the body of curr_mut() reaches, through the element functions it lowers in place.
+    const DefSet& scope_body();
+    /// Whether @p def, closures included, uses a value of tensor type.
+    bool reads_tensor(const Def* def) const;
     ScopePlan tile_scope(const App* app, ScopePlan plan);
     const Def* emit_scope(const App* app, const ScopePlan& plan);
     const Def* lower_pe_cpu(const App*);
@@ -229,6 +233,7 @@ private:
     DefMap<const Def*> scoped_;
     DefSet claimed_;
     DefSet scope_tried_;
+    std::optional<DefSet> scope_body_;
     DefMap<fe::Vector<const App*>> readers_; ///< The map-reduces that read each tensor.
     LamSet shape_poly_;
     bool tensors_seen_ = false;

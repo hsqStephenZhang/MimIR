@@ -305,6 +305,7 @@ const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
     auto sc_ = fe::Restore(scoped_, element ? scoped_ : DefMap<const Def*>());
     auto cl_ = fe::Restore(claimed_, element ? claimed_ : DefSet());
     auto st_ = fe::Restore(scope_tried_, {});
+    auto sb_ = fe::Restore(scope_body_, std::optional<DefSet>());
     if (shape_poly_.contains(lam)) return uncurry(lam);
     auto new_lam = new_world().mut_lam(rewrite(lam->type())->as<Pi>());
     map(lam, new_lam);
@@ -684,7 +685,7 @@ LowerToMem::fuse_producer(const Def* input, const Def* map, const Def* Rn, const
     auto papp = Axm::isa<tensor::map_reduce_post>(input);
     if (!papp || !shares(input, false, 1, false)) return {};
     // What its own producer's tiles fill is not computed again.
-    if (drained(papp)) return {};
+    if (drained(papp) || scoped_.contains(papp)) return {};
     auto old_mr = map_red(papp->callee()->as<App>());
     auto ranks  = old_mr.ranks();
     if (!ranks || ranks->nps != 0) return {};

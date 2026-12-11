@@ -3505,7 +3505,7 @@ lam scope_run (g: LevelsGroup, ops: «g#K; ScopeOp», A: Nat, tiles: «A; ScopeT
         con fin (m: mem.M 0)@tt = return (run tt m);
         con raw (m: mem.M 0)@tt = return (run ff m);
         con gathered (m: mem.M 0)@tt = return (finish m);
-        con some (m: mem.M 0)@tt = ((((raw, (raw, gathered)#last)#carried), fin)#whole) m;
+        con some (m: mem.M 0)@tt = ((((raw, (raw, gathered)#(core.select (mb#finish, last, ff)))#carried), fin)#whole) m;
         (some, skip)#(empty) m;
     cps.cps2ds guard m;
 
@@ -3531,7 +3531,11 @@ lam scope_hold (g: LevelsGroup, ops: «g#K; ScopeOp», A: Nat, k: Nat, held: Boo
     let st     = env#(core.idx 0 K k);
     let store  = core.bitcast @(buffer.Buf (st#r, st#s, st#elem)) (buffer.Buf (Ro, core.bitcast @«st#r; Nat» «Ro; Nat» (st#s), To)) (st#data);
     let fresh  = λ (_: []): mem.M 0 = let (m, t) = buffer.alloc (Ro, ext, To) m; buffer.free (Ro, ext, To) (run (m, t), t);
-    let reuse  = λ (_: []): mem.M 0 = run (m, buffer.alias (Ro, ext, To) (Ro, core.bitcast @«st#r; Nat» «Ro; Nat» (st#s), store));
+    let cap0   = core.bitcast @«st#r; Nat» «Ro; Nat» (st#s);
+    let n      = vec.fold.r @(Nat, Idx Ro) @Ro (λ (e: Idx Ro, acc: Nat): Nat = core.nat.mul (cap0#e, acc)) (‹e: Ro; e›, 1);
+    let fits   = vec.fold.r @(Bool, Idx Ro) @Ro (λ (e: Idx Ro, acc: Bool): Bool = core.select (cap#e <= cap0#e, acc, ff)) (‹e: Ro; e›, tt);
+    let n      = refly.check (fits, n, "ScopeTree: a Held box exceeds the store its Hold allocated");
+    let reuse  = λ (_: []): mem.M 0 = run (m, buffer.view (Ro, ext, To) (n, buffer.alias (1, n, To) (Ro, cap0, store)));
     (fresh, reuse)#held ();
 
 /// Allocates once, around the loops in `body`, the store for node `k`'s temporary of the largest box its readers ask for in a tile.
@@ -3547,7 +3551,8 @@ lam scope_store (g: LevelsGroup, ops: «g#K; ScopeOp», A: Nat, axes: «A; [Nat,
     let full = ‹e: Ro; vec.fold.r @(Nat, Idx Rn) @Rn
         (λ (d: Idx Rn, acc: Nat): Nat =
             core.select (core.idx2nat d < Ro, core.select ((mb#inv)#(core.idx 0 Ro (core.idx2nat d)) == core.idx2nat e, (mb#Sr)#d, acc), acc)) (‹d: Rn; d›, 0)›;
-    let some = ‹a: A; let (e, ts) = axes#a; let t = core.select (ts < e, ts, e); (0, t, t, tt)›;
+    // A `Held` runs in the tiles of axis 0 alone, so any inner axis is still off where it asks for its box.
+    let some = ‹a: A; let (e, ts) = axes#a; let t = core.select (ts < e, ts, e); core.select (core.idx2nat a == 0, (0, t, t, tt), tiles#a)›;
     let (_, _, cap, dyn) = scope_demand (g, ops, A, some, env, bx, k, Ro, full);
     let (m, t) = buffer.alloc (Ro, cap, To) m;
     let env2   = levels_put (K, env, k, (tt, Ro, To, cap, ‹Ro; 0›, t) inj LevelsStaged);

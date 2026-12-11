@@ -1,0 +1,46 @@
+// The cases of the reviews of the Scope prototype, checked against a reference under ASan.
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-ts=8 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim > %t0.log 2>&1
+// RUN: %FileCheck %s --input-file=%t0.log
+// RUN: %mim -VV -p opt -X tensor:scope=1 -X tensor:scope-axis=2 -X tensor:scope-ts=8 -X tensor:scope-cols=16 -X tensor:scope-inner-loop=3 %s -p ll -X ll:asan=1 -X ll:o=%t1.ll -o %t1.mim > %t1.log 2>&1
+// RUN: %FileCheck %s --check-prefix=HALO --input-file=%t1.log
+// RUN: clang++ -O1 -fsanitize=address %S/scope_review_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
+// RUN: env ASAN_OPTIONS=detect_leaks=0 %t0.exec
+// RUN: clang++ -O1 -fsanitize=address %S/scope_review_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
+// RUN: env ASAN_OPTIONS=detect_leaks=0 %t1.exec
+
+// Two functions that share a constant each form a scope of their own nodes.
+// CHECK-DAG: scope of 2 map-reduces around the one over (37, 53), along an axis of 37 in tiles of 8
+
+// A temporary wider than the inner tiles, which a `Hold` allocates for a whole band of rows.
+// HALO: node 0: over (1, 2, 37, 55), a temporary, ties false, false, false, false, pass 0
+// HALO-NEXT: node 1: over (1, 2, 37, 53, 1, 3), a result, ties false, false, true, true, false, false, pass 1
+
+plugin tensor;
+plugin core;
+plugin math;
+
+let F32 = math.F32;
+lam add (x y: F32): F32 = math.arith.add 0 (x, y);
+lam mul (x y: F32): F32 = math.arith.mul 0 (x, y);
+lam fmax (x y: F32): F32 = math.extrema.fmax 0 (x, y);
+lam ex (x: F32): F32 = math.exp.exp 0 x;
+lam relu (x: F32): F32 = math.extrema.fmax 0 (x, 0.0:F32);
+
+extern fun shared_f (x: tensor.Tensor 2 (37, 53) F32): [tensor.Tensor 1 37 F32, tensor.Tensor 1 37 F32] =
+    let w = tensor.unary ex (tensor.splat ((37, 53), 0.5:F32));
+    let a = tensor.binary add (x, w);
+    return (tensor.reduce (add, 0:F32) 1_2 a, tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 a);
+
+extern fun shared_g (y: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 1 37 F32 =
+    let w = tensor.unary ex (tensor.splat ((37, 53), 0.5:F32));
+    return (tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 (tensor.binary mul (y, w)));
+
+// Each branch runs only the reduction it returns.
+extern fun branches (x: tensor.Tensor 2 (37, 53) F32, c: Bool): tensor.Tensor 1 37 F32 =
+    let e = tensor.unary ex x;
+    con yes () = return (tensor.reduce (add, 0:F32) 1_2 e);
+    con no () = return (tensor.reduce (fmax, math.neg_inf (23, 8)) 1_2 (tensor.binary mul (e, e)));
+    (no, yes)#c ();
+
+extern fun halo (x: tensor.Tensor 4 (1, 2, 37, 55) F32): tensor.Tensor 4 (1, 2, 37, 53) F32 =
+    return (tensor.pool (fmax, math.neg_inf (23, 8)) ((1, 3), (1, 1), (1, 1), (0, 0), (37, 53)) (tensor.unary relu x));
