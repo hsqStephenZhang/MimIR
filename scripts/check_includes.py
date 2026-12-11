@@ -7,6 +7,7 @@ The artifact a file belongs to - and hence the prefix of its own headers - is de
     src/mim/... include/mim/...                 libmim                  "mim/..."
     src/automaton/... include/automaton/...     libautomaton            "automaton/..."
     src/pbqp/... include/pbqp/...               libpbqp                 "pbqp/..."
+    src/salg/... include/salg/...               libsalg                 "salg/..."
     src/mim/plug/X/... include/mim/plug/X/...   plugin X                "mim/plug/X/..."
     extra/X/...                                 out-of-tree plugin X    "mim/plug/X/..."
     src/mim/cli/...                             the mim CLI             -
@@ -74,6 +75,8 @@ def artifact_of(path: Path) -> tuple[str, str | None] | None:
             return 'libautomaton', 'automaton/'
         case ('src' | 'include', 'pbqp', *rest) if rest:
             return 'libpbqp', 'pbqp/'
+        case ('src' | 'include', 'salg', *rest) if rest:
+            return 'libsalg', 'salg/'
         case _:
             return None
 
@@ -95,6 +98,11 @@ def check(path: Path, fix: bool) -> list[str]:
         included = m.group('path')
         quoted   = m.group('open') == '"'
         mine     = own is not None and included.startswith(own)
+
+        # The schedule algebra stays independent of the IR, so the checker and its Lean model can share it.
+        if name == 'libsalg' and included.startswith(('mim/', 'fe/', 'automaton/', 'pbqp/')):
+            diagnostics.append(f'{relative(path)}:{i + 1}: libsalg must not depend on {included}')
+            continue
 
         if quoted and '/' in included and not mine:
             old, new, why = f'"{included}"', f'<{included}>', f'is not part of {name}'
