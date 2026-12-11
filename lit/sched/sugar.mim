@@ -1,0 +1,35 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The sugar `blis` and `reduce` expands to the constructors the reference interpreter knows: its GEMM replays like the hand-written one.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (3, 3);
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let gemm = sched.spec (sched.list (24, 20, 16), sched.list (va, vb, vc), sched.one c);
+
+let at_core = sched.view (sched.avx512.core, 1);
+let blis: S = sched.blis (c, a, b, m, n, k, sched.avx512.vfmadd231ps, sched.avx512.reg, sched.avx512.l2, sched.avx512.l3, at_core, 2);
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 7;
+extern fun holes (): Nat = return (sched.holes blis);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 9;
+extern fun nodes (): Nat = return (sched.nodes blis);
+// CHECK: extern fun peak_l3
+// CHECK-NEXT: return 640;
+extern fun peak_l3 (): Nat = return (sched.peak (gemm, blis, 7, (0, 0, 20, 8, 4, 4, 2), sched.avx512.l3));
+// CHECK: extern fun runs
+// CHECK-NEXT: return 1;
+extern fun runs (): Nat = return (sched.replay (gemm, blis, 7, (0, 0, 7, 5, 5, 3, 2)));

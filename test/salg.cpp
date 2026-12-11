@@ -31,8 +31,20 @@ TEST_CASE("salg::foot: injectivity of writes") {
     foot::Box box{{{0, 4}, {0, 4}}};
     CHECK(foot::injective_on(foot::Affine{1, 2, {4, 1}, {0}}, box));
     CHECK_FALSE(foot::injective_on(foot::Affine{1, 2, {1, 1}, {0}}, box));
-    CHECK_THROWS_AS(foot::injective_on(foot::Affine{1, 2, {1, 1}, {0}}, foot::Box{{{0, 1024}, {0, 1024}}}),
-                    std::logic_error);
+    CHECK_FALSE(foot::injective_on(foot::Affine{1, 2, {1, 1}, {0}}, foot::Box{{{0, 1024}, {0, 1024}}}));
+    // A row-major index `4i + j` is injective as long as `j` stays below the row length, however many rows there are.
+    CHECK(foot::injective_on(foot::Affine{1, 2, {4, 1}, {0}}, foot::Box{{{0, 1 << 20}, {0, 4}}}));
+    CHECK_FALSE(foot::injective_on(foot::Affine{1, 2, {4, 1}, {0}}, foot::Box{{{0, 1 << 20}, {0, 5}}}));
+    // Two output coordinates `(i + j, i - j)` stay injective; their sum alone does not.
+    CHECK(foot::injective_on(foot::Affine{2, 2, {1, 1, 1, -1}, {0, 0}}, box));
+}
+
+TEST_CASE("salg::foot: peeling an axis at affine bounds") {
+    CHECK(foot::peel({0, 16}, {4, 8}) == std::vector<foot::Interval>{{0, 4}, {4, 8}, {8, 16}});
+    CHECK(foot::peel({0, 16}, {20, -3, 8}) == std::vector<foot::Interval>{{0, 8}, {8, 16}});
+    CHECK(foot::peel({4, 8}, {4, 4}) == std::vector<foot::Interval>{{4, 8}});
+    // ⌊(2i + j) / 4⌋ over i ∈ [0, 4), j ∈ [0, 3)
+    CHECK(foot::image_div(foot::Affine{1, 2, {2, 1}, {0}}, foot::Box{{{0, 4}, {0, 3}}}, 4) == foot::Interval{0, 3});
 }
 
 TEST_CASE("salg::layout: a lane permutation outside Triton's monomial layouts") {

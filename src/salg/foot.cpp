@@ -1,5 +1,7 @@
 #include "salg/foot.h"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <set>
 #include <stdexcept>
@@ -73,11 +75,89 @@ Box hull(const Box& x, const Box& y) {
     return h;
 }
 
+Interval image_div(const Affine& f, const Box& box, Int den) {
+    auto num = image(f, box).dims[0];
+    if (num.empty()) return {0, 0};
+    auto floor_div = [den](Int x) { return x >= 0 ? x / den : -((-x + den - 1) / den); };
+    return {floor_div(num.lo), floor_div(num.hi - 1) + 1};
+}
+
+namespace {
+using Vec = std::vector<Int>;
+
+// A basis of the integer kernel of `f`'s matrix by fraction-free column reduction (Hermite form of the transpose).
+std::vector<Vec> integer_kernel(const Affine& f) {
+    size_t n = f.cols;
+    // Columns of [A; I]: reducing the A part to echelon form leaves the kernel in the I part of the zeroed columns.
+    std::vector<Vec> cols(n, Vec(f.rows + n, 0));
+    for (size_t c = 0; c < n; ++c) {
+        for (size_t r = 0; r < f.rows; ++r)
+            cols[c][r] = f.coef(r, c);
+        cols[c][f.rows + c] = 1;
+    }
+    size_t piv = 0;
+    for (size_t r = 0; r < f.rows && piv < n; ++r) {
+        while (true) {
+            size_t best = n;
+            for (size_t c = piv; c < n; ++c)
+                if (cols[c][r] != 0 && (best == n || std::abs(cols[c][r]) < std::abs(cols[best][r]))) best = c;
+            if (best == n) break;
+            std::swap(cols[piv], cols[best]);
+            bool done = true;
+            for (size_t c = piv + 1; c < n; ++c) {
+                if (cols[c][r] == 0) continue;
+                Int q = cols[c][r] / cols[piv][r];
+                for (size_t k = 0; k < cols[c].size(); ++k)
+                    cols[c][k] -= q * cols[piv][k];
+                if (cols[c][r] != 0) done = false;
+            }
+            if (done) {
+                ++piv;
+                break;
+            }
+        }
+    }
+    std::vector<Vec> ker;
+    for (size_t c = piv; c < n; ++c)
+        ker.emplace_back(cols[c].begin() + f.rows, cols[c].end());
+    return ker;
+}
+
+bool fits(const Vec& d, const Box& box) {
+    bool nonzero = false;
+    for (size_t i = 0; i < d.size(); ++i) {
+        if (std::abs(d[i]) >= box.dims[i].size()) return false;
+        nonzero |= d[i] != 0;
+    }
+    return nonzero;
+}
+} // namespace
+
 bool injective_on(const Affine& f, const Box& box) {
-    static constexpr Int enumerable = Int(1) << 16;
     if (box.empty()) return true;
+    auto ker = integer_kernel(f);
+    if (ker.empty()) return true;
+    // A kernel vector d with |d_i| < extent_i makes x and x + d collide; search its combinations with small
+    // coefficients.
+    static constexpr Int span = 3;
+    std::vector<Int> k(ker.size(), -span);
+    while (true) {
+        Vec d(f.cols, 0);
+        for (size_t j = 0; j < ker.size(); ++j)
+            for (size_t i = 0; i < f.cols; ++i)
+                d[i] += k[j] * ker[j][i];
+        if (fits(d, box)) return false;
+        size_t j = 0;
+        for (; j < k.size(); ++j) {
+            if (++k[j] <= span) break;
+            k[j] = -span;
+        }
+        if (j == k.size()) break;
+    }
+    if (ker.size() == 1) return true;
+    static constexpr Int enumerable = Int(1) << 16;
     if (box.volume() > enumerable)
-        throw std::logic_error("salg::foot::injective_on: needs a Presburger procedure (P1)");
+        throw std::logic_error("salg::foot::injective_on: kernel of rank > 1 over a large box");
     std::set<std::vector<Int>> seen;
     std::vector<Int> x(box.rank());
     for (size_t d = 0; d < box.rank(); ++d)
@@ -91,6 +171,19 @@ bool injective_on(const Affine& f, const Box& box) {
         }
         if (d == box.rank()) return true;
     }
+}
+
+std::vector<Interval> peel(Interval range, std::vector<Int> cuts) {
+    std::ranges::sort(cuts);
+    std::vector<Interval> segs;
+    Int lo = range.lo;
+    for (Int c : cuts) {
+        c = std::clamp(c, range.lo, range.hi);
+        if (c > lo) segs.push_back({lo, c});
+        lo = std::max(lo, c);
+    }
+    if (range.hi > lo) segs.push_back({lo, range.hi});
+    return segs;
 }
 
 } // namespace salg::foot

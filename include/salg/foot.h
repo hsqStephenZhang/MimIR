@@ -55,8 +55,14 @@ bool disjoint(const Box& x, const Box& y);
 Box hull(const Box& x, const Box& y);
 std::optional<Box> meet(const Box& x, const Box& y);
 
+/// The image of `box` under `⌊f / den⌋` for a one-row `f` with non-negative coefficients, as an index reads it.
+Interval image_div(const Affine& f, const Box& box, Int den);
+
 /// Whether `f` maps the cells of `box` to pairwise distinct cells; the obligation of an ordinary write under `par`.
-/// Needs a Presburger procedure for the general case (P1).
+/// Decided through the integer kernel of `f`: exactly when no nonzero kernel vector fits into the differences of `box`.
 bool injective_on(const Affine& f, const Box& box);
+
+/// The consecutive non-empty segments of `range` that the points `cuts` delimit, as `split axis at bounds` runs them.
+std::vector<Interval> peel(Interval range, std::vector<Int> cuts);
 
 } // namespace salg::foot

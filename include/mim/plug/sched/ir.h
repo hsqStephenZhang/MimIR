@@ -1,0 +1,84 @@
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include <mim/def.h>
+
+#include "mim/plug/sched/autogen.h"
+
+/// The schedule IR and the specification as C++ data, decoded from closed `sched.Sched` and `sched.Spec` values.
+namespace mim::plug::sched::ir {
+
+struct Size {
+    nat_t kind = Size_ctor::Auto;
+    u64 n = 0, h = 0;
+};
+
+struct Term {
+    size_t d = 0;
+    u64 c    = 0;
+};
+
+/// `⌊(Σ c·x + shift) / den⌋`.
+struct Cut {
+    std::vector<Term> terms;
+    u64 shift = 0, den = 1;
+};
+
+struct Tile {
+    size_t d = 0;
+    Size ts;
+};
+
+struct Node;
+using NodeP = std::unique_ptr<Node>;
+
+/// One `Sched` constructor; the fields a constructor does not have stay empty.
+struct Node {
+    nat_t kind = Sched_ctor::Hole;
+    std::vector<NodeP> kids;
+    std::vector<size_t> vs;
+    std::vector<Tile> tiles;
+    bool par       = false;
+    nat_t order    = Order_ctor::Lex;
+    size_t order_d = 0;
+    Size group;
+    size_t axis   = 0;
+    bool has_axis = false;
+    u64 law = 0, atom = 0;
+    std::optional<u64> mem, lay;
+    bool pre = false;
+    Size u;
+    std::vector<Cut> cuts;
+    Size ts, depth;
+};
+
+struct Access {
+    size_t v = 0;
+    std::vector<Cut> idx;
+};
+
+struct Val {
+    bool input = true;
+    std::vector<size_t> dims;
+    u64 op = 0;
+    std::vector<Access> reads;
+    std::vector<size_t> red;
+    u64 comb = 0;
+};
+
+struct Spec {
+    std::vector<u64> ext;
+    std::vector<Val> vals;
+    std::vector<size_t> outs;
+};
+
+/// Nothing while a part is not yet a literal.
+NodeP decode_sched(const Def* s, size_t V, size_t X);
+std::optional<Spec> decode_spec(const Def* spec, size_t V, size_t X);
+/// The `n` elements of a closed `«n; Nat»`.
+std::optional<std::vector<u64>> decode_nats(const Def* a, size_t n);
+
+} // namespace mim::plug::sched::ir

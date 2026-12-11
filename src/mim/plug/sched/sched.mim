@@ -276,6 +276,71 @@ anx lam atom_exec (a: AtomSig): View = a#exec;
 anx lam atom_latency (a: AtomSig): Nat = a#lat;
 anx lam view_units (v: View): Nat = v#n;
 ///
+/// ## Specification
+///
+/// ## Sugar
+///
+/// Each expands to the constructors above, so E and R see only those.
+///
+/// Accumulates the reduction `v` in `mem` over `axis`, one `atom k` per step of `step`.
+anx lam reduce {V X: Nat} (v: Idx V, mem: Nat, axis: Idx X, step: Size, k: Nat): Sched (V, X) =
+    let acc: Sched (V, X)   = carry @(V, X) @1 (one v, mem, axis);
+    let steps: Sched (V, X) = over @(V, X) (tiles @X @1 (one (tile @X (axis, step))), seq, atom @(V, X) (k, v));
+    block @(V, X) @2 (list (acc, steps));
+/// The BLIS loop nest of `c = a·b` over the axes `(m, n, k)`: `b` packed in `l3` per `(n, k)` panel, `a` in `l2` per core, and an `mr × nr` register tile in `reg`.
+/// The panels, the core tile and the register tile are the holes `h` to `h + 4`, in the order `nc, kc, mc, nr, mr`.
+anx lam blis {V X: Nat} (c a b: Idx V, m n k: Idx X, fma: Nat, reg l2 l3: Nat, at: View, h: Nat): Sched (V, X) =
+    let micro: Sched (V, X) = over @(V, X) (tiles @X @2 (list (tile @X (n, hole (core.nat.add (h, 3))), tile @X (m, hole (core.nat.add (h, 4))))), seq,
+        reduce @(V, X) (c, reg, k, lit 1, fma));
+    let pack_a: Sched (V, X) = keep @(V, X) @1 (one a, l2, (Sched (V, X))#Hole);
+    let per_core: Sched (V, X) = over @(V, X) (tiles @X @1 (one (tile @X (m, hole (core.nat.add (h, 2))))), par (at, auto), block @(V, X) @2 (list (pack_a, micro)));
+    let pack_b: Sched (V, X) = keep @(V, X) @1 (one b, l3, (Sched (V, X))#Hole);
+    let panel: Sched (V, X)  = block @(V, X) @2 (list (pack_b, per_core));
+    let kc: Sched (V, X)     = over @(V, X) (tiles @X @1 (one (tile @X (k, hole (core.nat.add (h, 1))))), seq, panel);
+    over @(V, X) (tiles @X @1 (one (tile @X (n, hole h))), seq, kc);
+///
+/// The tensor equations a schedule implements: value `v` is an input or computed over the axes `dims`, from the values it reads at affine indices, reduced over `red` with `comb`.
+/// A value reads only values with smaller ids; `ops` and `combs` name the operators.
+///
+anx nom Access (V X: Nat) = [v: Idx V, n: Nat, idx: List n (Cut X)];
+anx nom Val (V X: Nat) =
+    | Input:   [n: Nat, dims: List n (Idx X)]
+    | Compute: [n: Nat, dims: List n (Idx X), op: Nat, nr: Nat, reads: List nr (Access (V, X)), nk: Nat, red: List nk (Idx X), comb: Nat];
+anx nom Spec (V X: Nat) = [ext: List X Nat, vals: List V (Val (V, X)), no: Nat, outs: List no (Idx V)];
+
+anx lam ax {X: Nat} (d: Idx X): Cut X = cut @X @1 (one (term @X (d, 1)), 0, 1);
+anx lam ax_sum {X: Nat} (d e: Idx X): Cut X = cut @X @2 (list (term @X (d, 1), term @X (e, 1)), 0, 1);
+anx lam access {V X: Nat} {n: Nat} (v: Idx V, idx: List n (Cut X)): Access (V, X) = (v, n, idx) inj Access (V, X);
+anx lam input {V X: Nat} {n: Nat} (dims: List n (Idx X)): Val (V, X) = (Val (V, X))#Input (n, dims);
+anx lam compute {V X: Nat} {n nr nk: Nat} (dims: List n (Idx X), op: Nat, reads: List nr (Access (V, X)), red: List nk (Idx X), comb: Nat): Val (V, X) =
+    (Val (V, X))#Compute (n, dims, op, nr, reads, nk, red, comb);
+anx lam spec {V X: Nat} {no: Nat} (ext: List X Nat, vals: List V (Val (V, X)), outs: List no (Idx V)): Spec (V, X) = (ext, vals, no, outs) inj Spec (V, X);
+
+/// The pointwise operator of a value over its reads `r0`, `r1`, `r2`.
+pub mod ops
+    pub let id = 0;
+    pub let mul = 1;
+    pub let add = 2;
+    pub let relu = 3;
+    pub let gelu_add = 4;
+    pub let exp_sub = 5;
+    pub let div = 6;
+    pub let relu_fma = 7;
+end
+
+pub mod combs
+    pub let sum = 0;
+    pub let max = 1;
+end
+///
+/// ### replay, peak
+///
+/// `replay` runs a schedule whose holes are `holes` on fixed pseudo-random inputs with the reference interpreter, once per choice of its `Either`s, and compares the outputs with the specification's; it yields the number of runs and reports the first violation as an error.
+/// `peak` is the most bytes of storage level `mem` that the `Keep`s of the schedule hold at once.
+///
+axm replay: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Nat, normalize_replay;
+axm peak: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat», mem: Nat] → Nat, normalize_peak;
+///
 /// ## Laws
 ///
 /// The ids that `Lift` names, in the order of `salg::law::library()`.

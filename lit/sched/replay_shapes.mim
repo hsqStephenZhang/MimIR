@@ -1,0 +1,140 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// P1: the fusion shapes G1–G4 on the CPU, run by the reference interpreter and compared with their specifications.
+// A result above 1 counts the runs over the choices of `either`.
+
+plugin core;
+plugin sched;
+
+let reg = sched.avx512.reg;
+let (l1, l2, l3) = (sched.avx512.l1, sched.avx512.l2, sched.avx512.l3);
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let at_core = sched.view (sched.avx512.core, 1);
+
+// G1: y = gelu(a·b + bias), written from the register tile.
+let S1 = sched.Sched (5, 3);
+let V1 = sched.Val (5, 3);
+let A1 = sched.Access (5, 3);
+let (m1, n1, k1) = (0_3, 1_3, 2_3);
+let (a1, b1, c1, bias, y1) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let g1_a: V1    = sched.input (sched.list (m1, k1));
+let g1_b: V1    = sched.input (sched.list (k1, n1));
+let g1_ra: A1   = sched.access (a1, sched.list (sched.ax m1, sched.ax k1));
+let g1_rb: A1   = sched.access (b1, sched.list (sched.ax k1, sched.ax n1));
+let g1_c: V1    = sched.compute (sched.list (m1, n1), sched.ops.mul, sched.list (g1_ra, g1_rb), sched.one k1, sched.combs.sum);
+let g1_bias: V1 = sched.input (sched.one n1);
+let g1_rc: A1   = sched.access (c1, sched.list (sched.ax m1, sched.ax n1));
+let g1_rbias: A1 = sched.access (bias, sched.one (sched.ax n1));
+let g1_y: V1    = sched.compute (sched.list (m1, n1), sched.ops.gelu_add, sched.list (g1_rc, g1_rbias), sched.list @0 @(Idx 3) (), sched.combs.sum);
+let g1_spec = sched.spec (sched.list (12, 16, 8), sched.list (g1_a, g1_b, g1_c, g1_bias, g1_y), sched.one y1);
+let g1_acc: S1   = sched.carry (sched.one c1, reg, k1);
+let g1_steps: S1 = sched.over (sched.tiles (sched.one (sched.tile (k1, sched.lit 1))), sched.seq, sched.atom (fma, c1));
+let g1_epi: S1   = sched.atom (store, y1);
+let g1_micro: S1 = sched.over (sched.tiles (sched.list (sched.tile (n1, sched.hole 2), sched.tile (m1, sched.hole 3))), sched.seq,
+    sched.block (sched.list (g1_acc, g1_steps, g1_epi)));
+let g1_pa: S1    = sched.keep (sched.one a1, l2, S1#Hole);
+let g1_core: S1  = sched.over (sched.tiles (sched.one (sched.tile (m1, sched.hole 1))), sched.par (at_core, sched.auto), sched.block (sched.list (g1_pa, g1_micro)));
+let g1_pb: S1    = sched.keep (sched.one b1, l3, S1#Hole);
+let g1: S1 = sched.over (sched.tiles (sched.one (sched.tile (n1, sched.hole 0))), sched.seq, sched.block (sched.list (g1_pb, g1_core)));
+
+// G2: c = relu(a·s + t)·b, the prologue computed into the pack of `a` in L2.
+let S2 = sched.Sched (6, 3);
+let V2 = sched.Val (6, 3);
+let A2 = sched.Access (6, 3);
+let (m2, n2, k2) = (0_3, 1_3, 2_3);
+let (a2, s2, t2, p2, b2, c2) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let g2_a: V2  = sched.input (sched.list (m2, k2));
+let g2_s: V2  = sched.input (sched.one k2);
+let g2_t: V2  = sched.input (sched.one k2);
+let g2_ra: A2 = sched.access (a2, sched.list (sched.ax m2, sched.ax k2));
+let g2_rs: A2 = sched.access (s2, sched.one (sched.ax k2));
+let g2_rt: A2 = sched.access (t2, sched.one (sched.ax k2));
+let g2_p: V2  = sched.compute (sched.list (m2, k2), sched.ops.relu_fma, sched.list (g2_ra, g2_rs, g2_rt), sched.list @0 @(Idx 3) (), sched.combs.sum);
+let g2_b: V2  = sched.input (sched.list (k2, n2));
+let g2_rp: A2 = sched.access (p2, sched.list (sched.ax m2, sched.ax k2));
+let g2_rb: A2 = sched.access (b2, sched.list (sched.ax k2, sched.ax n2));
+let g2_c: V2  = sched.compute (sched.list (m2, n2), sched.ops.mul, sched.list (g2_rp, g2_rb), sched.one k2, sched.combs.sum);
+let g2_spec = sched.spec (sched.list (12, 10, 16), sched.list (g2_a, g2_s, g2_t, g2_p, g2_b, g2_c), sched.one c2);
+let g2_acc: S2   = sched.carry (sched.one c2, reg, k2);
+let g2_steps: S2 = sched.over (sched.tiles (sched.one (sched.tile (k2, sched.lit 1))), sched.seq, sched.atom (fma, c2));
+let g2_micro: S2 = sched.over (sched.tiles (sched.list (sched.tile (n2, sched.hole 3), sched.tile (m2, sched.hole 4))), sched.seq, sched.block (sched.list (g2_acc, g2_steps)));
+let g2_pp: S2    = sched.keep (sched.one p2, l2, S2#Hole);
+let g2_core: S2  = sched.over (sched.tiles (sched.one (sched.tile (m2, sched.hole 2))), sched.par (at_core, sched.auto), sched.block (sched.list (g2_pp, g2_micro)));
+let g2_pb: S2    = sched.keep (sched.one b2, l3, S2#Hole);
+let g2: S2 =
+    sched.over (sched.tiles (sched.one (sched.tile (n2, sched.hole 0))), sched.seq,
+    sched.over (sched.tiles (sched.one (sched.tile (k2, sched.hole 1))), sched.seq,
+    sched.block (sched.list (g2_pb, g2_core))));
+
+// G3: softmax over the rows, two sibling reductions that share the row block; `exp(x - max)` is kept in L1 or recomputed.
+let S3 = sched.Sched (5, 2);
+let V3 = sched.Val (5, 2);
+let A3 = sched.Access (5, 2);
+let (r3, c3) = (0_2, 1_2);
+let (x3, mx, e3, sm, y3) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let g3_rx: A3  = sched.access (x3, sched.list (sched.ax r3, sched.ax c3));
+let g3_rmx: A3 = sched.access (mx, sched.one (sched.ax r3));
+let g3_re: A3  = sched.access (e3, sched.list (sched.ax r3, sched.ax c3));
+let g3_rsm: A3 = sched.access (sm, sched.one (sched.ax r3));
+let g3_x: V3   = sched.input (sched.list (r3, c3));
+let g3_mx: V3  = sched.compute (sched.one r3, sched.ops.id, sched.one g3_rx, sched.one c3, sched.combs.max);
+let g3_e: V3   = sched.compute (sched.list (r3, c3), sched.ops.exp_sub, sched.list (g3_rx, g3_rmx), sched.list @0 @(Idx 2) (), sched.combs.sum);
+let g3_sm: V3  = sched.compute (sched.one r3, sched.ops.id, sched.one g3_re, sched.one c3, sched.combs.sum);
+let g3_y: V3   = sched.compute (sched.list (r3, c3), sched.ops.div, sched.list (g3_re, g3_rsm), sched.list @0 @(Idx 2) (), sched.combs.sum);
+let g3_spec = sched.spec (sched.list (6, 20), sched.list (g3_x, g3_mx, g3_e, g3_sm, g3_y), sched.one y3);
+let g3_cols = sched.tiles (sched.one (sched.tile (c3, sched.hole 1)));
+let g3_px: S3   = sched.keep (sched.one x3, l1, S3#Hole);
+let g3_amx: S3  = sched.carry (sched.one mx, reg, c3);
+let g3_fmx: S3  = sched.over (g3_cols, sched.seq, sched.atom (fma, mx));
+let g3_asm: S3  = sched.carry (sched.one sm, reg, c3);
+let g3_fsm: S3  = sched.over (g3_cols, sched.seq, sched.atom (fma, sm));
+let g3_ke: S3   = sched.keep (sched.one e3, l1, S3#Hole);
+let g3_wy: S3   = sched.over (g3_cols, sched.seq, sched.atom (store, y3));
+let g3_rows = sched.tiles (sched.one (sched.tile (r3, sched.hole 0)));
+let g3_par = sched.par (at_core, sched.auto);
+let g3_mx_done: S3 = sched.block (sched.list (g3_amx, g3_fmx));
+let g3_sm_done: S3 = sched.block (sched.list (g3_asm, g3_fsm));
+let g3_kept: S3 = sched.over (g3_rows, g3_par, sched.block (sched.list (g3_px, g3_mx_done, g3_ke, g3_sm_done, g3_wy)));
+let g3_redo: S3 = sched.over (g3_rows, g3_par, sched.block (sched.list (g3_px, g3_mx_done, g3_sm_done, g3_wy)));
+let g3: S3 = sched.either (g3_kept, g3_redo);
+
+// G4: relu → conv 3×3, `relu(x)` kept with its halo in L1 or recomputed at each read.
+let S4 = sched.Sched (5, 8);
+let V4 = sched.Val (5, 8);
+let A4 = sched.Access (5, 8);
+let (oh, ow, co, ci, kh, kw, ih, iw) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let (x4, r4, w4, y4) = (0_5, 1_5, 2_5, 4_5);
+let g4_x: V4  = sched.input (sched.list (ih, iw, ci));
+let g4_rx: A4 = sched.access (x4, sched.list (sched.ax ih, sched.ax iw, sched.ax ci));
+let g4_r: V4  = sched.compute (sched.list (ih, iw, ci), sched.ops.relu, sched.one g4_rx, sched.list @0 @(Idx 8) (), sched.combs.sum);
+let g4_w: V4  = sched.input (sched.list (kh, kw, ci, co));
+let g4_unused: V4 = sched.input (sched.one co);
+let g4_rr: A4 = sched.access (r4, sched.list (sched.ax_sum (oh, kh), sched.ax_sum (ow, kw), sched.ax ci));
+let g4_rw: A4 = sched.access (w4, sched.list (sched.ax kh, sched.ax kw, sched.ax ci, sched.ax co));
+let g4_y: V4  = sched.compute (sched.list (oh, ow, co), sched.ops.mul, sched.list (g4_rr, g4_rw), sched.list (ci, kh, kw), sched.combs.sum);
+let g4_spec = sched.spec (sched.list (6, 5, 4, 3, 3, 3, 8, 7), sched.list (g4_x, g4_r, g4_w, g4_unused, g4_y), sched.one y4);
+let g4_acc: S4   = sched.carry (sched.one y4, reg, ci);
+let g4_steps: S4 = sched.over (sched.tiles (sched.list (sched.tile (ci, sched.lit 1), sched.tile (kh, sched.lit 1), sched.tile (kw, sched.lit 1))), sched.seq, sched.atom (fma, y4));
+let g4_conv: S4  = sched.over (sched.tiles (sched.one (sched.tile (co, sched.hole 2))), sched.seq, sched.block (sched.list (g4_acc, g4_steps)));
+let g4_tiles = sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1)));
+let g4_kr: S4 = sched.keep (sched.one r4, l1, S4#Hole);
+let g4_reside: S4 = sched.over (g4_tiles, sched.par (at_core, sched.auto), sched.block (sched.list (g4_kr, g4_conv)));
+let g4_redo: S4 = sched.over (g4_tiles, sched.par (at_core, sched.auto), g4_conv);
+let g4: S4 = sched.either (g4_reside, g4_redo);
+
+// CHECK: extern fun g1_runs
+// CHECK-NEXT: return 1;
+extern fun g1_runs (): Nat = return (sched.replay (g1_spec, g1, 4, (8, 5, 4, 2)));
+// CHECK: extern fun g2_runs
+// CHECK-NEXT: return 1;
+extern fun g2_runs (): Nat = return (sched.replay (g2_spec, g2, 5, (5, 8, 4, 2, 3)));
+// CHECK: extern fun g3_runs
+// CHECK-NEXT: return 2;
+extern fun g3_runs (): Nat = return (sched.replay (g3_spec, g3, 2, (4, 8)));
+// CHECK: extern fun g4_l1
+// CHECK-NEXT: return 192;
+extern fun g4_l1 (): Nat = return (sched.peak (g4_spec, g4, 3, (2, 2, 2), l1));
+// CHECK: extern fun g4_runs
+// CHECK-NEXT: return 2;
+extern fun g4_runs (): Nat = return (sched.replay (g4_spec, g4, 3, (4, 3, 3)));

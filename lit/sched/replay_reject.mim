@@ -1,0 +1,80 @@
+// RUN: %mim %s -o - 2>&1 | %FileCheck %s
+// RUN: %mim -X sched:strict=1 %s -o %t.mim > %t.log 2>&1; test $? -ne 0
+// RUN: %FileCheck %s --check-prefix=STRICT --input-file=%t.log
+// UNSUPPORTED: roundtrip
+
+// P1 counterexamples: schedules of `c[m, n] = Σ_k a[m, k]·b[k, n]` and `y = relu(c)` that the reference interpreter must reject.
+// The stuck calls dump one copy of each recursive nominal per constructor call, which do not re-read as one type.
+// Without `-X sched:strict=1` every rejection is reported and its call left stuck; with it, the first one fails the compilation.
+// STRICT: error: `sched.replay` rejects the schedule: v2 is read at (0, 0) before it is complete
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (4, 3);
+let Val = sched.Val (4, 3);
+let Acc = sched.Access (4, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c, y) = (0_4, 1_4, 2_4, 3_4);
+let reg = sched.avx512.reg;
+let l1 = sched.avx512.l1;
+let fma = sched.avx512.vfmadd231ps;
+let at_core = sched.view (sched.avx512.core, 1);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let rc: Acc = sched.access (c, sched.list (sched.ax m, sched.ax n));
+let vy: Val = sched.compute (sched.list (m, n), sched.ops.relu, sched.one rc, sched.list @0 @(Idx 3) (), sched.combs.sum);
+let spec = sched.spec (sched.list (8, 8, 8), sched.list (va, vb, vc, vy), sched.one y);
+
+let mn = sched.tiles (sched.list (sched.tile (m, sched.lit 4), sched.tile (n, sched.lit 4)));
+let ks = λ (s: Nat): sched.Part 3 = sched.tiles (sched.one (sched.tile (k, sched.lit s)));
+let acc: S  = sched.carry (sched.one c, reg, k);
+let mma: S  = sched.atom (fma, c);
+let relu: S = sched.atom (fma, y);
+let steps: S = sched.over (ks 1, sched.seq, mma);
+
+// The epilogue reads `c` inside the tile of `k` that splits the reduction above it.
+let split_k: S = sched.over (mn, sched.seq, sched.over (ks 4, sched.seq, sched.block (sched.list (acc, steps, relu))));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: v2 is read at (0, 0) before it is complete
+extern fun epilogue_under_split_k (): Nat = return (sched.replay (spec, split_k, 0, ()));
+
+// Two parallel tiles of `k` contribute to the same cells of `c` without an accumulator of their own.
+let racy: S = sched.over (mn, sched.seq, sched.block (sched.list (sched.over (ks 4, sched.par (at_core, sched.auto), mma), relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: two tiles of a `par` over write v2 at
+extern fun race (): Nat = return (sched.replay (spec, racy, 0, ()));
+
+// The reduction is computed twice into one accumulator.
+let twice: S = sched.over (mn, sched.seq, sched.block (sched.list (acc, mma, mma, relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: v2 at (0, 0) receives a contribution twice
+extern fun double_count (): Nat = return (sched.replay (spec, twice, 0, ()));
+
+// A producer that leaves its box empty.
+let empty: S = sched.skip @(4, 3);
+let hollow: S = sched.over (mn, sched.seq, sched.block (sched.list (sched.keep (sched.one c, l1, empty), relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: the producer of the `keep` of v2 leaves (0, 0) incomplete
+extern fun empty_producer (): Nat = return (sched.replay (spec, hollow, 0, ()));
+
+// Nothing computes the output.
+// CHECK-DAG: error: `sched.replay` rejects the schedule: output v3 at (0, 0) is never completed
+extern fun no_output (): Nat = return (sched.replay (spec, empty, 0, ()));
+
+// Holes are the search's to fill.
+let open: S = sched.over (sched.tiles (sched.one (sched.tile (m, sched.hole 0))), sched.seq, sched.block (sched.list (acc, steps, relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: hole `?0` has no value
+extern fun unassigned (): Nat = return (sched.replay (spec, open, 0, ()));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: a `Hole` outside the producer of a `keep` is left for the search
+extern fun hole_statement (): Nat = return (sched.replay (spec, S#Hole, 0, ()));
+
+// An accumulator for a pointwise value.
+let pointwise: S = sched.over (mn, sched.seq, sched.block (sched.list (acc, steps, sched.carry (sched.one y, reg, k), relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: `carry` of v3, which is not a reduction
+extern fun carry_pointwise (): Nat = return (sched.replay (spec, pointwise, 0, ()));
+
+// `prepacked` promises a layout only an input can arrive in.
+let pre: S = sched.over (mn, sched.seq, sched.block (sched.list (sched.prepacked (sched.one c, reg, 0), acc, steps, relu)));
+// CHECK-DAG: error: `sched.replay` rejects the schedule: `prepacked` holds v2, which is not an input
+extern fun prepacked_value (): Nat = return (sched.replay (spec, pre, 0, ()));

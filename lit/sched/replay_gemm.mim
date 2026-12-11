@@ -1,0 +1,70 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// P1: the CPU GEMM of gemm_targets.mim, run by the reference interpreter and compared with `c[m, n] = Σ_k a[m, k]·b[k, n]`.
+// The second assignment leaves ragged edge tiles; the variants launch the `par` tiles in swizzled and Hilbert order.
+// The schedules below them exercise `split` lanes and `peel` at an affine bound.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (3, 3);
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let gemm = sched.spec (sched.list (24, 20, 16), sched.list (va, vb, vc), sched.one c);
+
+let acc: S   = sched.carry (sched.one c, sched.avx512.reg, k);
+let steps: S = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (sched.avx512.vfmadd231ps, c));
+let micro: S = sched.over (sched.tiles (sched.list (sched.tile (n, sched.hole 3), sched.tile (m, sched.hole 4))), sched.seq, sched.block (sched.list (acc, steps)));
+let pack_a: S = sched.keep (sched.one a, sched.avx512.l2, S#Hole);
+let pack_b: S = sched.keep (sched.one b, sched.avx512.l3, S#Hole);
+let at_core = sched.view (sched.avx512.core, 1);
+let blis_in = λ (order: sched.Order 3): S =
+    let per_core: S = sched.over_in (sched.tiles (sched.list (sched.tile (m, sched.hole 2), sched.tile (n, sched.hole 5))), sched.par (at_core, sched.auto), order,
+        sched.block (sched.list (pack_a, micro)));
+    sched.over (sched.tiles (sched.one (sched.tile (n, sched.hole 0))), sched.seq,
+    sched.over (sched.tiles (sched.one (sched.tile (k, sched.hole 1))), sched.seq,
+    sched.block (sched.list (pack_b, per_core))));
+let blis: S     = blis_in (sched.Order 3)#Lex;
+let swizzled: S = blis_in (sched.swizzle (m, sched.lit 2));
+let hilbert: S  = blis_in (sched.Order 3)#Hilbert;
+
+// Four accumulator lanes over `k`, folded when the register tile ends.
+let lanes: S = sched.split (k, sched.lit 4);
+let lane_micro: S = sched.over (sched.tiles (sched.list (sched.tile (n, sched.lit 4), sched.tile (m, sched.lit 4))), sched.seq, sched.block (sched.list (lanes, acc, steps)));
+// Each row tile peels `n` at the affine bound `m + 3` and runs the segments one after another.
+let diag = sched.cut (sched.one (sched.term (m, 1)), 3, 1);
+let peeled_micro: S = sched.peel (n, sched.one diag, micro);
+let peeled: S = sched.over (sched.tiles (sched.one (sched.tile (m, sched.lit 6))), sched.seq, peeled_micro);
+
+// CHECK: extern fun hilbert_runs
+// CHECK-NEXT: return 1;
+extern fun hilbert_runs (): Nat = return (sched.replay (gemm, hilbert, 6, (20, 8, 4, 4, 2, 5)));
+// CHECK: extern fun lane_runs
+// CHECK-NEXT: return 1;
+extern fun lane_runs (): Nat = return (sched.replay (gemm, lane_micro, 0, ()));
+// CHECK: extern fun peak_l2
+// CHECK-NEXT: return 128;
+extern fun peak_l2 (): Nat = return (sched.peak (gemm, blis, 6, (20, 8, 4, 4, 2, 20), sched.avx512.l2));
+// CHECK: extern fun peak_l3
+// CHECK-NEXT: return 640;
+extern fun peak_l3 (): Nat = return (sched.peak (gemm, blis, 6, (20, 8, 4, 4, 2, 20), sched.avx512.l3));
+// CHECK: extern fun peeled_runs
+// CHECK-NEXT: return 1;
+extern fun peeled_runs (): Nat = return (sched.replay (gemm, peeled, 5, (0, 0, 0, 3, 5)));
+// CHECK: extern fun ragged_runs
+// CHECK-NEXT: return 1;
+extern fun ragged_runs (): Nat = return (sched.replay (gemm, blis, 6, (7, 5, 5, 3, 2, 20)));
+// CHECK: extern fun runs
+// CHECK-NEXT: return 1;
+extern fun runs (): Nat = return (sched.replay (gemm, blis, 6, (20, 8, 4, 4, 2, 20)));
+// CHECK: extern fun swizzled_runs
+// CHECK-NEXT: return 1;
+extern fun swizzled_runs (): Nat = return (sched.replay (gemm, swizzled, 6, (20, 8, 4, 4, 2, 5)));

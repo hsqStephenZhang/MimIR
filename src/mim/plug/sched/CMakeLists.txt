@@ -1,4 +1,10 @@
 add_mim_plugin(sched
     SOURCES
+        decode.cpp
+        elab.cpp
+        normalizers.cpp
+        run.cpp
         sched.cpp
+    PRIVATE
+        salg
 )
