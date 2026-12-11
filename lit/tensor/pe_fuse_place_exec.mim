@@ -1,3 +1,4 @@
+// REQUIRES: sched-old
 // RUN: %mim -VVV -p opt %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
 // RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_place_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
 // RUN: %t0.exec
@@ -5,6 +6,7 @@
 // RUN: clang++ -O2 -fsanitize=address %S/pe_fuse_place_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
 // RUN: %t1.exec
 
+// The old path of sched/fuse_place.mim, only with `--param sched=old`.
 // A producer is staged per band only where the bands recompute little of it, and else once outside them.
 // A broadcast row is computed once before the map that reads it, which then needs no tree.
 // CHECK-NOT:  tile the map-reduce over (200, 512)

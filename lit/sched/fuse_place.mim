@@ -1,0 +1,62 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The new path of tensor/pe_fuse_place_exec.mim (run with `--param sched=old`), replayed by R at its shapes.
+// G4: the row sums `p` of a window sum are kept per band of the output with the two-row halo the window reads, or computed once outside the bands.
+// The broadcast row `exp(b)` is kept once in L2 before the map that reads it; the constant of the exponent is a 0-d input.
+
+plugin core;
+plugin sched;
+
+let reg = sched.avx512.reg;
+let (l1, l2) = (sched.avx512.l1, sched.avx512.l2);
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let at_core = sched.view (sched.avx512.core, 1);
+
+let SW = sched.Sched (3, 4);
+let VW = sched.Val (3, 4);
+let AW = sched.Access (3, 4);
+let (i, j, o, t) = (0_4, 1_4, 2_4, 3_4);
+let (a, p, w) = (0_3, 1_3, 2_3);
+let wa: VW  = sched.input (sched.list (i, j));
+let wra: AW = sched.access (a, sched.list (sched.ax i, sched.ax j));
+let wp: VW  = sched.compute (sched.one i, sched.ops.id, sched.one wra, sched.one j, sched.combs.sum);
+let wrp: AW = sched.access (p, sched.one (sched.ax_sum (o, t)));
+let ww: VW  = sched.compute (sched.one o, sched.ops.id, sched.one wrp, sched.one t, sched.combs.sum);
+let window = sched.spec (sched.list (512, 64, 510, 3), sched.list (wa, wp, ww), sched.one w);
+let sums: SW   = sched.reduce (w, reg, t, sched.lit 1, fma);
+let halo: SW   = sched.keep (sched.one p, l1, SW#Hole);
+let banded: SW = sched.rows (o, sched.hole 0, at_core, sched.block (sched.list (halo, sums)));
+let all_p: SW  = sched.atom (fma, p);
+let once: SW   = sched.block (sched.list (all_p, sched.rows (o, sched.hole 0, at_core, sums)));
+let windowed: SW = sched.either (banded, once);
+
+let SB = sched.Sched (5, 2);
+let VB = sched.Val (5, 2);
+let AB = sched.Access (5, 2);
+let (r, c) = (0_2, 1_2);
+let (x, b, s, e, y) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let none = sched.list @0 @(Idx 2) ();
+let bx: VB  = sched.input (sched.list (r, c));
+let bb: VB  = sched.input (sched.one c);
+let bs: VB  = sched.input none;
+let brb: AB = sched.access (b, sched.one (sched.ax c));
+let brs: AB = sched.access (s, sched.list @0 @(sched.Cut 2) ());
+let be: VB  = sched.compute (sched.one c, sched.ops.exp_sub, sched.list (brb, brs), none, sched.combs.sum);
+let brx: AB = sched.access (x, sched.list (sched.ax r, sched.ax c));
+let bre: AB = sched.access (e, sched.one (sched.ax c));
+let by: VB  = sched.compute (sched.list (r, c), sched.ops.add, sched.list (brx, bre), none, sched.combs.sum);
+let bias_exp = sched.spec (sched.list (200, 512), sched.list (bx, bb, bs, be, by), sched.one y);
+let row: SB  = sched.keep (sched.one e, l2, SB#Hole);
+let map: SB  = sched.rows (r, sched.hole 0, at_core, sched.pass (y, c, sched.hole 1, store));
+let bsched: SB = sched.block (sched.list (row, map));
+
+// CHECK: extern fun bias_exp_runs
+// CHECK-NEXT: return 1;
+extern fun bias_exp_runs (): Nat = return (sched.replay (bias_exp, bsched, 2, (8, 64)));
+// CHECK: extern fun window_l1
+// CHECK-NEXT: return 72;
+extern fun window_l1 (): Nat = return (sched.peak (window, banded, 1, 16, l1));
+// CHECK: extern fun window_runs
+// CHECK-NEXT: return 4;
+extern fun window_runs (): Nat = return (core.nat.add (sched.replay (window, windowed, 1, 16), sched.replay (window, windowed, 1, 4)));

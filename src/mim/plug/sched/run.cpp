@@ -30,6 +30,12 @@ double apply(u64 op, const std::vector<double>& r) {
         case 5: return std::exp(x(0) - x(1));
         case 6: return x(0) / x(1);
         case 7: return std::max(x(0) * x(1) + x(2), 0.0);
+        case 8: return x(0) - x(1);
+        case 9: return std::max(x(0) + x(1), 0.0);
+        case 10: return x(0) * x(1) + x(2);
+        case 11: return (x(0) - x(1)) * (x(0) - x(1));
+        case 12: return 1 / std::sqrt(x(0) * x(0) + 1e-5);
+        case 13: return (x(0) - x(1)) * x(2);
         default: throw Violation{std::format("unknown operator {}", op)};
     }
 }

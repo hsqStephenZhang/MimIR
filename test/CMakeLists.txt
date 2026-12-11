@@ -76,6 +76,17 @@ add_mim_test(mim-salg-test
         salg
 )
 
+# E and R are linked in directly; a static build already has them in `mim_static_plugins`.
+set(SCHED_DIR ${PROJECT_SOURCE_DIR}/src/mim/plug/sched)
+add_mim_test(mim-sched-test
+    SOURCES
+        sched.cpp
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/elab.cpp>
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/run.cpp>
+    PRIVATE
+        salg
+)
+
 mim_extra_plugins(test MIM_EXTRA_PLUGINS)
 foreach(PLUGIN IN LISTS MIM_EXTRA_PLUGINS)
     set(DIR "${PROJECT_SOURCE_DIR}/extra/${PLUGIN}")

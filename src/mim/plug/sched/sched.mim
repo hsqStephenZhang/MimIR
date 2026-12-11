@@ -287,6 +287,54 @@ anx lam reduce {V X: Nat} (v: Idx V, mem: Nat, axis: Idx X, step: Size, k: Nat):
     let acc: Sched (V, X)   = carry @(V, X) @1 (one v, mem, axis);
     let steps: Sched (V, X) = over @(V, X) (tiles @X @1 (one (tile @X (axis, step))), seq, atom @(V, X) (k, v));
     block @(V, X) @2 (list (acc, steps));
+/// One `atom k` for `v` per step of `step` along `axis`.
+anx lam pass {V X: Nat} (v: Idx V, axis: Idx X, step: Size, k: Nat): Sched (V, X) =
+    over @(V, X) (tiles @X @1 (one (tile @X (axis, step))), seq, atom @(V, X) (k, v));
+/// Tiles of `ts` along `d`, run in parallel on the units of `at`.
+anx lam rows {V X: Nat} (d: Idx X, ts: Size, at: View, body: Sched (V, X)): Sched (V, X) =
+    over @(V, X) (tiles @X @1 (one (tile @X (d, ts))), par (at, auto), body);
+/// The register tile: `nr` along `n`, then `mr` along `m`.
+anx lam micro {V X: Nat} (m n: Idx X, mr nr: Size, body: Sched (V, X)): Sched (V, X) =
+    over @(V, X) (tiles @X @2 (list (tile @X (n, nr), tile @X (m, mr))), seq, body);
+/// One batch element after another along `d`.
+anx lam batched {V X: Nat} (d: Idx X, body: Sched (V, X)): Sched (V, X) =
+    over @(V, X) (tiles @X @1 (one (tile @X (d, lit 1))), seq, body);
+/// `c = a·b` with the pointwise epilogue `y` in the core tile that ends each tile's reduction: the `k` panels run inside the `(nc, mc)` tile, then `y` over its register tiles.
+/// The holes from `h` are `nc, kc, mc, nr, mr`, as for `blis`.
+anx lam gemm_epi {V X: Nat} (c a b y: Idx V, m n k: Idx X, fma store: Nat, reg l2 l3: Nat, at: View, h: Nat): Sched (V, X) =
+    let (nr, mr) = (hole (core.nat.add (h, 3)), hole (core.nat.add (h, 4)));
+    let pack_b: Sched (V, X)  = keep @(V, X) @1 (one b, l3, (Sched (V, X))#Hole);
+    let pack_a: Sched (V, X)  = keep @(V, X) @1 (one a, l2, (Sched (V, X))#Hole);
+    let acc: Sched (V, X)     = micro @(V, X) (m, n, mr, nr, reduce @(V, X) (c, reg, k, lit 1, fma));
+    let panel: Sched (V, X)   = block @(V, X) @3 (list (pack_b, pack_a, acc));
+    let panels: Sched (V, X)  = over @(V, X) (tiles @X @1 (one (tile @X (k, hole (core.nat.add (h, 1))))), seq, panel);
+    let epi: Sched (V, X)     = micro @(V, X) (m, n, mr, nr, atom @(V, X) (store, y));
+    let tile_mn: Sched (V, X) = rows @(V, X) (m, hole (core.nat.add (h, 2)), at, block @(V, X) @2 (list (panels, epi)));
+    over @(V, X) (tiles @X @1 (one (tile @X (n, hole h))), seq, tile_mn);
+/// Softmax along `c` of each row tile along `r`: `mx` and `sm` reduce in `reg`, `x` is kept in `l1`, and `e = exp(x - mx)` is kept in `l1` or recomputed where `sm` and `y` read it.
+/// The holes from `h` are the row tile and the column step.
+anx lam softmax_rows {V X: Nat} (x mx e sm y: Idx V, r c: Idx X, k store: Nat, reg l1: Nat, at: View, h: Nat): Sched (V, X) =
+    let cs = hole (core.nat.add (h, 1));
+    let px: Sched (V, X)   = keep @(V, X) @1 (one x, l1, (Sched (V, X))#Hole);
+    let rmx: Sched (V, X)  = reduce @(V, X) (mx, reg, c, cs, k);
+    let ke: Sched (V, X)   = keep @(V, X) @1 (one e, l1, (Sched (V, X))#Hole);
+    let rsm: Sched (V, X)  = reduce @(V, X) (sm, reg, c, cs, k);
+    let wy: Sched (V, X)   = pass @(V, X) (y, c, cs, store);
+    let kept: Sched (V, X) = block @(V, X) @5 (list (px, rmx, ke, rsm, wy));
+    let redo: Sched (V, X) = block @(V, X) @4 (list (px, rmx, rsm, wy));
+    rows @(V, X) (r, hole h, at, either @(V, X) (kept, redo));
+/// Layer norm along `c` of each row tile along `r`: the row sums `s1` and `s2` reduce in `reg`, their scaled `mean`, `var` and `rstd` are single atoms, and `x` is kept in `l1`.
+/// The holes from `h` are the row tile and the column step.
+anx lam norm_rows {V X: Nat} (x s1 mean s2 var rstd y: Idx V, r c: Idx X, k store: Nat, reg l1: Nat, at: View, h: Nat): Sched (V, X) =
+    let cs = hole (core.nat.add (h, 1));
+    let px: Sched (V, X)  = keep @(V, X) @1 (one x, l1, (Sched (V, X))#Hole);
+    let r1: Sched (V, X)  = reduce @(V, X) (s1, reg, c, cs, k);
+    let am: Sched (V, X)  = atom @(V, X) (store, mean);
+    let r2: Sched (V, X)  = reduce @(V, X) (s2, reg, c, cs, k);
+    let av: Sched (V, X)  = atom @(V, X) (store, var);
+    let ar: Sched (V, X)  = atom @(V, X) (store, rstd);
+    let wy: Sched (V, X)  = pass @(V, X) (y, c, cs, store);
+    rows @(V, X) (r, hole h, at, block @(V, X) @7 (list (px, r1, am, r2, av, ar, wy)));
 /// The BLIS loop nest of `c = a·b` over the axes `(m, n, k)`: `b` packed in `l3` per `(n, k)` panel, `a` in `l2` per core, and an `mr × nr` register tile in `reg`.
 /// The panels, the core tile and the register tile are the holes `h` to `h + 4`, in the order `nc, kc, mc, nr, mr`.
 anx lam blis {V X: Nat} (c a b: Idx V, m n k: Idx X, fma: Nat, reg l2 l3: Nat, at: View, h: Nat): Sched (V, X) =
@@ -326,6 +374,13 @@ pub mod ops
     pub let exp_sub = 5;
     pub let div = 6;
     pub let relu_fma = 7;
+    pub let sub = 8;
+    pub let relu_add = 9;
+    pub let fma = 10;
+    pub let sq_sub = 11;
+    /// `1/sqrt(r0² + 1e-5)`, defined for every `r0`.
+    pub let rsqrt_sq = 12;
+    pub let sub_mul = 13;
 end
 
 pub mod combs

@@ -13,6 +13,10 @@ except TypeError:
 
 config.suffixes = ['.mim']
 
+# The old schedule path of the cases the `sched` plugin replays runs only with `--param sched=old`, as their baseline.
+if lit_config.params.get('sched') == 'old':
+    config.available_features.add('sched-old')
+
 if not getattr(config, 'test_source_root', None):
     config.test_source_root = os.path.dirname(__file__)
 config.test_exec_root = os.path.join(config.my_obj_root, 'lit', 'out')

@@ -1,0 +1,55 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The new path of tensor/pe_epilogue_exec.mim (run with `--param sched=old`): G1, a pointwise epilogue in the core tile that ends each tile's reduction, replayed by R.
+// The shapes are those of the old test and of the sizes its driver passes to the dynamic functions, including `K = 0`, under the tile parameters `(nc, kc, mc, nr, mr)` of its two RUN lines.
+// Constants of the old functions are 0-d inputs, and `0.5·c + 1` is `c·e`: the schedule and what each value reads are the same.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (5, 3);
+let Val = sched.Val (5, 3);
+let Acc = sched.Access (5, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c, e, y) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let none = sched.list @0 @(Idx 3) ();
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let at_core = sched.view (sched.avx512.core, 1);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let rc: Acc = sched.access (c, sched.list (sched.ax m, sched.ax n));
+// `e` is a scalar for `relu(c - 1)` and a column vector for the bias.
+let scalar: Val = sched.input none;
+let column: Val = sched.input (sched.one n);
+let rs: Acc = sched.access (e, sched.list @0 @(sched.Cut 3) ());
+let rcol: Acc = sched.access (e, sched.one (sched.ax n));
+let relu: Val = sched.compute (sched.list (m, n), sched.ops.relu_add, sched.list (rc, rs), none, sched.combs.sum);
+let relu_bias: Val = sched.compute (sched.list (m, n), sched.ops.relu_add, sched.list (rc, rcol), none, sched.combs.sum);
+let add_bias: Val = sched.compute (sched.list (m, n), sched.ops.add, sched.list (rc, rcol), none, sched.combs.sum);
+let scale: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (rc, rs), none, sched.combs.sum);
+let shape = λ (mm nn kk: Nat): sched.List 3 Nat = sched.list (mm, nn, kk);
+
+let epi: S = sched.gemm_epi (c, a, b, y, m, n, k, fma, store, sched.avx512.reg, sched.avx512.l2, sched.avx512.l3, at_core, 0);
+let both = λ (spec: sched.Spec (5, 3)): Nat = core.nat.add (sched.replay (spec, epi, 5, (48, 16, 24, 16, 6)), sched.replay (spec, epi, 5, (16, 16, 8, 16, 6)));
+let relu_mm = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, scalar, relu), sched.one y));
+let affine_mm = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, scalar, scale), sched.one y));
+let bias_mm = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, column, relu_bias), sched.one y));
+let bias_dyn = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, column, add_bias), sched.one y));
+
+// CHECK: extern fun affine
+// CHECK-NEXT: return 48;
+extern fun affine (): Nat = return (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (affine_mm (1, 3, 0), affine_mm (1, 33, 0)), affine_mm (7, 3, 0)), affine_mm (7, 33, 0)), affine_mm (19, 3, 0)), affine_mm (19, 33, 0)), affine_mm (1, 3, 1)), affine_mm (1, 33, 1)), affine_mm (7, 3, 1)), affine_mm (7, 33, 1)), affine_mm (19, 3, 1)), affine_mm (19, 33, 1)), affine_mm (1, 3, 9)), affine_mm (1, 33, 9)), affine_mm (7, 3, 9)), affine_mm (7, 33, 9)), affine_mm (19, 3, 9)), affine_mm (19, 33, 9)), affine_mm (1, 3, 40)), affine_mm (1, 33, 40)), affine_mm (7, 3, 40)), affine_mm (7, 33, 40)), affine_mm (19, 3, 40)), affine_mm (19, 33, 40)));
+// CHECK: extern fun bias
+// CHECK-NEXT: return 2;
+extern fun bias (): Nat = return (bias_mm (37, 29, 53));
+// CHECK: extern fun bias_sizes
+// CHECK-NEXT: return 24;
+extern fun bias_sizes (): Nat = return (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (bias_dyn (1, 3, 0), bias_dyn (1, 29, 0)), bias_dyn (19, 3, 0)), bias_dyn (19, 29, 0)), bias_dyn (1, 3, 9)), bias_dyn (1, 29, 9)), bias_dyn (19, 3, 9)), bias_dyn (19, 29, 9)), bias_dyn (1, 3, 40)), bias_dyn (1, 29, 40)), bias_dyn (19, 3, 40)), bias_dyn (19, 29, 40)));
+// CHECK: extern fun relu_shift
+// CHECK-NEXT: return 2;
+extern fun relu_shift (): Nat = return (relu_mm (37, 29, 53));

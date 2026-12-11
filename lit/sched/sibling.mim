@@ -1,0 +1,67 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The new path of tensor/pe_sibling_exec.mim (run with `--param sched=old`): G3, sibling reductions that share the row tile, replayed by R at the old test's shapes.
+// Softmax runs with `exp(x - max)` kept in L1 and recomputed, so each replay counts two runs; layer norm scales its row sums by a 0-d input in place of `1/n`.
+
+plugin core;
+plugin sched;
+
+let reg = sched.avx512.reg;
+let l1 = sched.avx512.l1;
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let at_core = sched.view (sched.avx512.core, 1);
+let (r, c) = (0_2, 1_2);
+let none = sched.list @0 @(Idx 2) ();
+
+let SS = sched.Sched (5, 2);
+let VS = sched.Val (5, 2);
+let AS = sched.Access (5, 2);
+let (x, mx, e, sm, y) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let srx: AS  = sched.access (x, sched.list (sched.ax r, sched.ax c));
+let srmx: AS = sched.access (mx, sched.one (sched.ax r));
+let sre: AS  = sched.access (e, sched.list (sched.ax r, sched.ax c));
+let srsm: AS = sched.access (sm, sched.one (sched.ax r));
+let sx: VS   = sched.input (sched.list (r, c));
+let smx: VS  = sched.compute (sched.one r, sched.ops.id, sched.one srx, sched.one c, sched.combs.max);
+let se: VS   = sched.compute (sched.list (r, c), sched.ops.exp_sub, sched.list (srx, srmx), none, sched.combs.sum);
+let ssm: VS  = sched.compute (sched.one r, sched.ops.id, sched.one sre, sched.one c, sched.combs.sum);
+let sy: VS   = sched.compute (sched.list (r, c), sched.ops.div, sched.list (sre, srsm), none, sched.combs.sum);
+let softmax = λ (rows cols: Nat): sched.Spec (5, 2) = sched.spec (sched.list (rows, cols), sched.list (sx, smx, se, ssm, sy), sched.one y);
+let ssched: SS = sched.softmax_rows (x, mx, e, sm, y, r, c, fma, store, reg, l1, at_core, 0);
+
+let SL = sched.Sched (8, 2);
+let VL = sched.Val (8, 2);
+let AL = sched.Access (8, 2);
+let (lx, inv, s1, mean, s2, var, rstd, ly) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let lrx: AL    = sched.access (lx, sched.list (sched.ax r, sched.ax c));
+let lrinv: AL  = sched.access (inv, sched.list @0 @(sched.Cut 2) ());
+let lrs1: AL   = sched.access (s1, sched.one (sched.ax r));
+let lrmean: AL = sched.access (mean, sched.one (sched.ax r));
+let lrs2: AL   = sched.access (s2, sched.one (sched.ax r));
+let lrvar: AL  = sched.access (var, sched.one (sched.ax r));
+let lrrstd: AL = sched.access (rstd, sched.one (sched.ax r));
+let lvx: VL    = sched.input (sched.list (r, c));
+let lvinv: VL  = sched.input none;
+let lvs1: VL   = sched.compute (sched.one r, sched.ops.id, sched.one lrx, sched.one c, sched.combs.sum);
+let lvmean: VL = sched.compute (sched.one r, sched.ops.mul, sched.list (lrs1, lrinv), none, sched.combs.sum);
+let lvs2: VL   = sched.compute (sched.one r, sched.ops.sq_sub, sched.list (lrx, lrmean), sched.one c, sched.combs.sum);
+let lvvar: VL  = sched.compute (sched.one r, sched.ops.mul, sched.list (lrs2, lrinv), none, sched.combs.sum);
+let lvrstd: VL = sched.compute (sched.one r, sched.ops.rsqrt_sq, sched.one lrvar, none, sched.combs.sum);
+let lvy: VL    = sched.compute (sched.list (r, c), sched.ops.sub_mul, sched.list (lrx, lrmean, lrrstd), none, sched.combs.sum);
+let layer = λ (rows cols: Nat): sched.Spec (8, 2) =
+    sched.spec (sched.list (rows, cols), sched.list (lvx, lvinv, lvs1, lvmean, lvs2, lvvar, lvrstd, lvy), sched.one ly);
+let lsched: SL = sched.norm_rows (lx, s1, mean, s2, var, rstd, ly, r, c, fma, store, reg, l1, at_core, 0);
+
+// CHECK: extern fun layer_big
+// CHECK-NEXT: return 1;
+extern fun layer_big (): Nat = return (sched.replay (layer (256, 1000), lsched, 2, (16, 64)));
+// CHECK: extern fun layer_small
+// CHECK-NEXT: return 1;
+extern fun layer_small (): Nat = return (sched.replay (layer (37, 53), lsched, 2, (4, 8)));
+// CHECK: extern fun softmax_big
+// CHECK-NEXT: return 2;
+extern fun softmax_big (): Nat = return (sched.replay (softmax (256, 1000), ssched, 2, (16, 64)));
+// CHECK: extern fun softmax_small
+// CHECK-NEXT: return 2;
+extern fun softmax_small (): Nat = return (sched.replay (softmax (37, 53), ssched, 2, (4, 8)));

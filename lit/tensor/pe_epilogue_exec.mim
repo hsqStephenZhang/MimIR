@@ -1,3 +1,4 @@
+// REQUIRES: sched-old
 // RUN: %mim -VVV -p opt -X tensor:cpu-kc=16 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %t0.mim 2>&1 | %FileCheck %s
 // RUN: clang++ -O2 -fsanitize=address %S/pe_epilogue_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
 // RUN: %t0.exec
@@ -5,6 +6,7 @@
 // RUN: clang++ -O2 -fsanitize=address %S/pe_epilogue_aux.cpp %t1.ll -o %t1.exec -Wno-override-module
 // RUN: %t1.exec
 
+// The old path of sched/epilogue.mim, only with `--param sched=old`.
 // An elementwise epilogue of a contraction runs in the leaf that ends each tile's reduction, whose K is cut into several blocks and may end at run time.
 // With a run-time K of 0 no leaf runs, and the epilogue maps the initial cells.
 // An epilogue with inputs, a bias per column, runs there as well.

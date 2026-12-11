@@ -1,3 +1,4 @@
+// REQUIRES: sched-old
 // RUN: %mim -p opt -X tensor:cpu-pack-b=1 -X tensor:cpu-mr=4 -X tensor:cpu-nr=8 -X tensor:cpu-mc=16 -X tensor:cpu-nc=32 -X tensor:cpu-kc=16 -X tensor:cpu-order=0 %s -p ll -X ll:asan=1 -X ll:o=%t0.ll -o %ta.mim
 // RUN: clang++ -O2 -fsanitize=address %S/pe_cpu_tiling_aux.cpp %t0.ll -o %t0.exec -Wno-override-module
 // RUN: %t0.exec
@@ -17,6 +18,7 @@
 // RUN: clang++ -O2 -fsanitize=address %S/pe_cpu_tiling_aux.cpp %t4.ll -o %t4.exec -Wno-override-module
 // RUN: %t4.exec
 
+// The old path of sched/cpu_tiling.mim, only with `--param sched=old`.
 // CHECK-DAG: tile the contraction over ‹3; 32› with tensor.run_levels
 // CHECK-DAG: tile the contraction over (19, 37, 29) with tensor.run_levels
 // CHECK-DAG: tile the contraction over (1, 35, 23) with tensor.run_levels

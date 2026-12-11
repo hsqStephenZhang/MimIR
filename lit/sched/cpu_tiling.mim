@@ -1,0 +1,101 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The new path of tensor/pe_cpu_tiling_exec.mim (run with `--param sched=old`): its GEMMs, at its shapes and under the tile parameters its RUN lines set, replayed by R.
+// Each `runs_*` sums the replays over the parameter sets `(nc, kc, mc, nr, mr)` = (32, 16, 16, 8, 4), (48, 16, 24, 16, 6), (48, 7, 24, 16, 6).
+// The chain keeps `a·b` in the L2 pack of the second product, which computes it panel by panel, as the old path fuses it.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (3, 3);
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let (reg, l2, l3) = (sched.avx512.reg, sched.avx512.l2, sched.avx512.l3);
+let at_core = sched.view (sched.avx512.core, 1);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let vbt: Val = sched.input (sched.list (n, k));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let rbt: Acc = sched.access (b, sched.list (sched.ax n, sched.ax k));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let vct: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rbt), sched.one k, sched.combs.sum);
+let nn = λ (mm nn kk: Nat): sched.Spec (3, 3) = sched.spec (sched.list (mm, nn, kk), sched.list (va, vb, vc), sched.one c);
+let nt = λ (mm nn kk: Nat): sched.Spec (3, 3) = sched.spec (sched.list (mm, nn, kk), sched.list (va, vbt, vct), sched.one c);
+let blis: S = sched.blis (c, a, b, m, n, k, fma, reg, l2, l3, at_core, 0);
+let three = λ (spec: sched.Spec (3, 3), s: S): Nat =
+    core.nat.add (sched.replay (spec, s, 5, (32, 16, 16, 8, 4)), core.nat.add (sched.replay (spec, s, 5, (48, 16, 24, 16, 6)), sched.replay (spec, s, 5, (48, 7, 24, 16, 6))));
+
+// Batched: a batch axis `t` outside the product.
+let SB = sched.Sched (3, 4);
+let VB = sched.Val (3, 4);
+let AB = sched.Access (3, 4);
+let (bm, bn, bk, bt) = (0_4, 1_4, 2_4, 3_4);
+let ba: VB = sched.input (sched.list (bt, bm, bk));
+let bb: VB = sched.input (sched.list (bt, bk, bn));
+let bra: AB = sched.access (a, sched.list (sched.ax bt, sched.ax bm, sched.ax bk));
+let brb: AB = sched.access (b, sched.list (sched.ax bt, sched.ax bk, sched.ax bn));
+let bc: VB = sched.compute (sched.list (bt, bm, bn), sched.ops.mul, sched.list (bra, brb), sched.one bk, sched.combs.sum);
+let bmm = sched.spec (sched.list (13, 21, 19, 3), sched.list (ba, bb, bc), sched.one c);
+let bblis: SB = sched.blis (c, a, b, bm, bn, bk, fma, reg, l2, l3, at_core, 0);
+let bsched: SB = sched.batched (bt, bblis);
+
+// Bias: `y = a·b + bias[n]` as the epilogue of the product.
+let SE = sched.Sched (5, 3);
+let VE = sched.Val (5, 3);
+let AE = sched.Access (5, 3);
+let ea: VE = sched.input (sched.list (m, k));
+let eb: VE = sched.input (sched.list (k, n));
+let era: AE = sched.access (0_5, sched.list (sched.ax m, sched.ax k));
+let erb: AE = sched.access (1_5, sched.list (sched.ax k, sched.ax n));
+let ec: VE = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (era, erb), sched.one k, sched.combs.sum);
+let ebias: VE = sched.input (sched.one n);
+let erc: AE = sched.access (2_5, sched.list (sched.ax m, sched.ax n));
+let erbias: AE = sched.access (3_5, sched.one (sched.ax n));
+let ey: VE = sched.compute (sched.list (m, n), sched.ops.add, sched.list (erc, erbias), sched.list @0 @(Idx 3) (), sched.combs.sum);
+let bias = sched.spec (sched.list (17, 19, 23), sched.list (ea, eb, ec, ebias, ey), sched.one 4_5);
+let esched: SE = sched.gemm_epi (2_5, 0_5, 1_5, 4_5, m, n, k, fma, store, reg, l2, l3, at_core, 0);
+let ethree = λ (spec: sched.Spec (5, 3), s: SE): Nat =
+    core.nat.add (sched.replay (spec, s, 5, (32, 16, 16, 8, 4)), core.nat.add (sched.replay (spec, s, 5, (48, 16, 24, 16, 6)), sched.replay (spec, s, 5, (48, 7, 24, 16, 6))));
+
+// Chain: `y = (a·b)·d` over the axes `(m, j, k, n)`.
+let SC = sched.Sched (5, 4);
+let VC = sched.Val (5, 4);
+let AC = sched.Access (5, 4);
+let (xm, xj, xk, xn) = (0_4, 1_4, 2_4, 3_4);
+let ca: VC = sched.input (sched.list (xm, xk));
+let cb: VC = sched.input (sched.list (xk, xj));
+let cra: AC = sched.access (0_5, sched.list (sched.ax xm, sched.ax xk));
+let crb: AC = sched.access (1_5, sched.list (sched.ax xk, sched.ax xj));
+let ct: VC = sched.compute (sched.list (xm, xj), sched.ops.mul, sched.list (cra, crb), sched.one xk, sched.combs.sum);
+let cd: VC = sched.input (sched.list (xj, xn));
+let crt: AC = sched.access (2_5, sched.list (sched.ax xm, sched.ax xj));
+let crd: AC = sched.access (3_5, sched.list (sched.ax xj, sched.ax xn));
+let cy: VC = sched.compute (sched.list (xm, xn), sched.ops.mul, sched.list (crt, crd), sched.one xj, sched.combs.sum);
+let chain = sched.spec (sched.list (18, 22, 20, 17), sched.list (ca, cb, ct, cd, cy), sched.one 4_5);
+let csched: SC = sched.blis (4_5, 2_5, 3_5, xm, xn, xj, fma, reg, l2, l3, at_core, 0);
+let cthree = λ (spec: sched.Spec (5, 4), s: SC): Nat =
+    core.nat.add (sched.replay (spec, s, 5, (32, 16, 16, 8, 4)), core.nat.add (sched.replay (spec, s, 5, (48, 16, 24, 16, 6)), sched.replay (spec, s, 5, (48, 7, 24, 16, 6))));
+let bthree = λ (spec: sched.Spec (3, 4), s: SB): Nat =
+    core.nat.add (sched.replay (spec, s, 5, (32, 16, 16, 8, 4)), core.nat.add (sched.replay (spec, s, 5, (48, 16, 24, 16, 6)), sched.replay (spec, s, 5, (48, 7, 24, 16, 6))));
+
+// CHECK: extern fun runs_bias
+// CHECK-NEXT: return 3;
+extern fun runs_bias (): Nat = return (ethree (bias, esched));
+// CHECK: extern fun runs_bmm
+// CHECK-NEXT: return 3;
+extern fun runs_bmm (): Nat = return (bthree (bmm, bsched));
+// CHECK: extern fun runs_chain
+// CHECK-NEXT: return 3;
+extern fun runs_chain (): Nat = return (cthree (chain, csched));
+// CHECK: extern fun runs_nn
+// CHECK-NEXT: return 12;
+extern fun runs_nn (): Nat = return (core.nat.add (core.nat.add (three (nn (32, 32, 32), blis), three (nn (19, 37, 29), blis)), core.nat.add (three (nn (1, 35, 23), blis), three (nn (13, 1, 23), blis))));
+// CHECK: extern fun runs_nt
+// CHECK-NEXT: return 3;
+extern fun runs_nt (): Nat = return (three (nt (15, 21, 25), blis));

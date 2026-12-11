@@ -1,0 +1,47 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// The new path of tensor/pe_fuse_chain_exec.mim (run with `--param sched=old`): G2, `y = relu(a·b)·d`, replayed by R at its shapes.
+// Fused, the pack of the second product computes `t = a·b` and `relu(t)` panel by panel; unfused, both are computed whole first.
+// The tile parameters `(nc, kc, mc, nr, mr)` follow the old RUN lines that set `mc = 8, nc = 16` and those that keep the defaults.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (6, 4);
+let Val = sched.Val (6, 4);
+let Acc = sched.Access (6, 4);
+let (m, j, k, n) = (0_4, 1_4, 2_4, 3_4);
+let (a, b, t, r, d, y) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let none = sched.list @0 @(Idx 4) ();
+let fma = sched.avx512.vfmadd231ps;
+let (reg, l2, l3) = (sched.avx512.reg, sched.avx512.l2, sched.avx512.l3);
+let at_core = sched.view (sched.avx512.core, 1);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, j));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax j));
+let vt: Val = sched.compute (sched.list (m, j), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let rt: Acc = sched.access (t, sched.list (sched.ax m, sched.ax j));
+let vr: Val = sched.compute (sched.list (m, j), sched.ops.relu, sched.one rt, none, sched.combs.sum);
+let vd: Val = sched.input (sched.list (j, n));
+let rr: Acc = sched.access (r, sched.list (sched.ax m, sched.ax j));
+let rd: Acc = sched.access (d, sched.list (sched.ax j, sched.ax n));
+let vy: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (rr, rd), sched.one j, sched.combs.sum);
+let chain = sched.spec (sched.list (40, 36, 24, 20), sched.list (va, vb, vt, vr, vd, vy), sched.one y);
+
+let micro: S = sched.micro (m, n, sched.hole 4, sched.hole 3, sched.reduce (y, reg, j, sched.lit 1, fma));
+let pack_tr: S = sched.keep (sched.list (t, r), l2, S#Hole);
+let per_core: S = sched.rows (m, sched.hole 2, at_core, sched.block (sched.list (pack_tr, micro)));
+let pack_d: S = sched.keep (sched.one d, l3, S#Hole);
+let panels: S = sched.over (sched.tiles (sched.one (sched.tile (j, sched.hole 1))), sched.seq, sched.block (sched.list (pack_d, per_core)));
+let fused: S = sched.over (sched.tiles (sched.one (sched.tile (n, sched.hole 0))), sched.seq, panels);
+let first: S = sched.blis (t, a, b, m, j, k, fma, reg, l2, l3, at_core, 0);
+let relu_all: S = sched.atom (fma, r);
+let second: S = sched.blis (y, r, d, m, n, j, fma, reg, l2, l3, at_core, 0);
+let unfused: S = sched.block (sched.list (first, relu_all, second));
+let both: S = sched.either (fused, unfused);
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return 4;
+extern fun runs (): Nat = return (core.nat.add (sched.replay (chain, both, 5, (16, 16, 8, 16, 6)), sched.replay (chain, both, 5, (48, 16, 24, 16, 6))));
