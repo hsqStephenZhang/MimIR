@@ -9,10 +9,10 @@ plugin sched;
 let S = sched.Sched (9, 4);
 let (b, h, i, j) = (0_4, 1_4, 2_4, 3_4);
 let (q, k, v, s, p, o, m, l, scale) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
-let (reg, smem) = (0, 1);
-let (cta, warpgroup) = (sched.view (1, 1), sched.view (2, 128));
-let (tma_load_2d, wgmma_ss, wgmma_rs, tma_store_2d) = (0, 1, 2, 3);
-let online_softmax = 1;
+let (reg, smem) = (sched.sm90.reg, sched.sm90.smem);
+let (cta, warpgroup) = (sched.view (sched.sm90.cta, 1), sched.view (sched.sm90.thread, 128));
+let (tma_load_2d, wgmma_ss, wgmma_rs, tma_store_2d) = (sched.sm90.tma_load_2d, sched.sm90.wgmma_ss, sched.sm90.wgmma_rs, sched.sm90.tma_store_2d);
+let online_softmax = sched.laws.online_softmax;
 
 let load_k: S  = sched.atom (tma_load_2d, k);
 let load_v: S  = sched.atom (tma_load_2d, v);

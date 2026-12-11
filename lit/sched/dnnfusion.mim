@@ -1,0 +1,27 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §9.3.2: a DNNFusion block, `z = transpose(relu(a·b + a·c))`.
+// Its algebraic rewrite `a·b + a·c = a·(b + c)` is a `rewrite` by `distrib`; its mapping types come from the footprints:
+// `b + c` is one-to-one and inlined into the load of the GEMM, the GEMM is many-to-many, `relu` is one-to-one and the transpose is a reorganize, both absorbed into the store.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (6, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (y, z) = (4_6, 5_6);
+
+let distrib: S = sched.rewrite (sched.one y, sched.laws.distrib);
+let acc: S     = sched.carry (sched.one y, sched.avx512.reg, k);
+let steps: S   = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (sched.avx512.vfmadd231ps, y));
+let store: S   = sched.atom (sched.avx512.vmovups_store, z);
+let block: S   = sched.over (sched.tiles (sched.list (sched.tile (m, sched.hole 0), sched.tile (n, sched.hole 1))), sched.par (sched.view (sched.avx512.core, 1), sched.auto),
+    sched.block (sched.list (acc, steps, store)));
+let fused: S   = sched.block (sched.list (distrib, block));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 2;
+extern fun holes (): Nat = return (sched.holes fused);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 6;
+extern fun nodes (): Nat = return (sched.nodes fused);

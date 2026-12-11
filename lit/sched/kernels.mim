@@ -1,0 +1,98 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// External kernels of study 12 written as schedules; the remaining ones are fa3.mim, pingpong.mim, gemm_gemm.mim and gemm_targets.mim.
+
+plugin core;
+plugin sched;
+
+// CUTLASS 55, W4A16 on sm90: int4 weights arrive prepacked, are dequantized into registers per k-step and feed `wgmma_rs`.
+// `dequant(0) = zero ≠ 0`, so the tail of `k` is masked rather than padded.
+let S55 = sched.Sched (6, 3);
+let (m55, n55, k55) = (0_3, 1_3, 2_3);
+let (x55, wq, sc, zp, w55, c55) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let w_packed: S55 = sched.prepacked (sched.one wq, sched.sm90.global, sched.sm90.int4_shuffled);
+let tma_x: S55    = sched.atom (sched.sm90.tma_load_2d, x55);
+let tma_w: S55    = sched.atom (sched.sm90.tma_load_2d, wq);
+let tma_s: S55    = sched.atom (sched.sm90.tma_load_2d, sc);
+let tma_z: S55    = sched.atom (sched.sm90.tma_load_2d, zp);
+let load55: S55   = sched.keep (sched.list (x55, wq, sc, zp), sched.sm90.smem, sched.block (sched.list (tma_x, tma_w, tma_s, tma_z)));
+let deq: S55      = sched.keep_as (sched.one w55, sched.sm90.reg, sched.sm90.wgmma_a, S55#Hole);
+let mma55: S55    = sched.atom (sched.sm90.wgmma_rs, c55);
+let step55: S55   = sched.block (sched.list (deq, mma55));
+let roles55 = sched.list (
+    sched.role (sched.one 0, sched.lit 1, sched.lit 40, sched.list @0 @sched.Res ()),
+    sched.role (sched.one 1, sched.lit 2, sched.lit 232, sched.list @0 @sched.Res ()));
+let pipe55: S55   = sched.pipeline (k55, sched.hole 2, sched.hole 3, sched.list (load55, step55), roles55);
+let acc55: S55    = sched.carry (sched.one c55, sched.sm90.reg, k55);
+let epi55: S55    = sched.keep (sched.one c55, sched.sm90.smem, sched.atom (sched.sm90.tma_store_2d, c55));
+let mixed: S55    = sched.over (sched.tiles (sched.list (sched.tile (m55, sched.hole 0), sched.tile (n55, sched.hole 1))),
+    sched.par (sched.view (sched.sm90.cta, 1), sched.auto), sched.block (sched.list (w_packed, acc55, pipe55, epi55)));
+
+// Liger fused_add_rms_norm, forward: `s = x + r` stays in registers and is written; the sum of squares, `rstd` and `y` share the row.
+let SR = sched.Sched (7, 2);
+let (row, col) = (0_2, 1_2);
+let (s_r, ss, rstd) = (2_7, 3_7, 4_7);
+let keep_s: SR  = sched.keep (sched.one s_r, sched.sm80.reg, SR#Hole);
+let acc_ss: SR  = sched.carry (sched.one ss, sched.sm80.reg, col);
+let fold_ss: SR = sched.over (sched.tiles (sched.one (sched.tile (col, sched.hole 1))), sched.seq, sched.atom (sched.sm80.shfl_xor, ss));
+let keep_r: SR  = sched.keep (sched.one rstd, sched.sm80.reg, SR#Hole);
+let rms: SR     = sched.over (sched.tiles (sched.one (sched.tile (row, sched.hole 0))), sched.par (sched.view (sched.sm80.cta, 1), sched.auto),
+    sched.block (sched.list (keep_s, acc_ss, fold_ss, keep_r)));
+
+// ThunderKittens based: second-order Taylor linear attention, chunked over `c` with three state channels.
+let SB = sched.Sched (7, 3);
+let (ch, ti, dd) = (0_3, 1_3, 2_3);
+let (qb, kb, vb, a0, a1, a2, ob) = (0_7, 1_7, 2_7, 3_7, 4_7, 5_7, 6_7);
+let scan: SB    = sched.lift (sched.list (a0, a1, a2, ob), sched.laws.linear_attn_chunk_scan, ch);
+let state: SB   = sched.carry (sched.list (a0, a1, a2), sched.sm90.reg, ch);
+let tma_q: SB   = sched.atom (sched.sm90.tma_load_2d, qb);
+let tma_k: SB   = sched.atom (sched.sm90.tma_load_2d, kb);
+let tma_v: SB   = sched.atom (sched.sm90.tma_load_2d, vb);
+let load_b: SB  = sched.keep (sched.list (qb, kb, vb), sched.sm90.smem, sched.block (sched.list (tma_q, tma_k, tma_v)));
+let intra: SB   = sched.atom (sched.sm90.wgmma_ss, ob);
+let inter: SB   = sched.atom (sched.sm90.wgmma_rs, a1);
+let chunk: SB   = sched.block (sched.list (intra, inter));
+let pipe_b: SB  = sched.pipeline (ch, sched.lit 1, sched.hole 0, sched.list (load_b, chunk), sched.list @0 @sched.Role ());
+let based: SB   = sched.block (sched.list (scan, state, pipe_b));
+
+// Triton 06, FA2 forward on sm80 with a causal mask: the steps of `j` split into the unmasked body and the diagonal band.
+let SA = sched.Sched (8, 4);
+let (bh, i, j, dh) = (0_4, 1_4, 2_4, 3_4);
+let (q, k, v, s, p, o, m, l) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let online: SA  = sched.lift (sched.list (m, l, o), sched.laws.online_softmax, j);
+let keep_q: SA  = sched.keep (sched.one q, sched.sm80.smem, SA#Hole);
+let ml: SA      = sched.carry (sched.list (m, l), sched.sm80.reg, j);
+let acc_o: SA   = sched.carry (sched.one o, sched.sm80.reg, j);
+let cp_k: SA    = sched.atom (sched.sm80.cp_async_16, k);
+let cp_v: SA    = sched.atom (sched.sm80.cp_async_16, v);
+let load_kv: SA = sched.keep (sched.list (k, v), sched.sm80.smem, sched.block (sched.list (cp_k, cp_v)));
+let qk: SA      = sched.atom (sched.sm80.mma_m16n8k16, s);
+let soft: SA    = sched.keep (sched.one p, sched.sm80.reg, SA#Hole);
+let pv: SA      = sched.atom (sched.sm80.mma_m16n8k16, o);
+let step_a: SA  = sched.block (sched.list (qk, soft, pv));
+let pipe_a: SA  = sched.pipeline (j, sched.hole 1, sched.lit 2, sched.list (load_kv, step_a), sched.list @0 @sched.Role ());
+let lo = sched.cut (sched.one (sched.term (i, 1)), 0, 1);
+let hi = sched.cut (sched.one (sched.term (i, 1)), 1, 1);
+let causal: SA  = sched.peel (j, sched.list (lo, hi), pipe_a);
+let per_cta: SA = sched.over (sched.tiles (sched.list (sched.tile (bh, sched.lit 1), sched.tile (i, sched.hole 0))), sched.par (sched.view (sched.sm80.cta, 1), sched.auto),
+    sched.block (sched.list (keep_q, ml, acc_o, causal)));
+let fa2: SA     = sched.block (sched.list (online, per_cta));
+
+// CHECK: extern fun based_nodes
+// CHECK-NEXT: return 9;
+extern fun based_nodes (): Nat = return (sched.nodes based);
+// CHECK: extern fun fa2_holes
+// CHECK-NEXT: return 2;
+extern fun fa2_holes (): Nat = return (sched.holes fa2);
+// CHECK: extern fun fa2_nodes
+// CHECK-NEXT: return 13;
+extern fun fa2_nodes (): Nat = return (sched.nodes fa2);
+// CHECK: extern fun mixed_holes
+// CHECK-NEXT: return 4;
+extern fun mixed_holes (): Nat = return (sched.holes mixed);
+// CHECK: extern fun mixed_nodes
+// CHECK-NEXT: return 13;
+extern fun mixed_nodes (): Nat = return (sched.nodes mixed);
+// CHECK: extern fun rms_nodes
+// CHECK-NEXT: return 6;
+extern fun rms_nodes (): Nat = return (sched.nodes rms);

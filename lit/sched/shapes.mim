@@ -1,0 +1,118 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §9.5 step 1, graph dimension: the shapes of §9.2 that §4 does not already write.
+// G2 is gemm_prologue.mim, G3 layernorm.mim, G5 fa3.mim and kernels.mim (FA2), G6 gemm_gemm.mim and mlp_skeletons.mim.
+
+plugin core;
+plugin sched;
+
+// G1, GEMM + bias + GELU on the CPU: `y = gelu(c + bias)` is written from the micro-tile.
+// The epilogue needs the whole reduction in the tile, so `k` is not split above it.
+let S1 = sched.Sched (5, 3);
+let (m1, n1, k1) = (0_3, 1_3, 2_3);
+let (a1, b1, c1, y1) = (0_5, 1_5, 2_5, 4_5);
+let g1_acc: S1   = sched.carry (sched.one c1, sched.avx512.reg, k1);
+let g1_steps: S1 = sched.over (sched.tiles (sched.one (sched.tile (k1, sched.lit 1))), sched.seq, sched.atom (sched.avx512.vfmadd231ps, c1));
+let g1_epi: S1   = sched.atom (sched.avx512.vmovups_store, y1);
+let g1_micro: S1 = sched.over (sched.tiles (sched.list (sched.tile (n1, sched.hole 2), sched.tile (m1, sched.hole 3))), sched.seq,
+    sched.block (sched.list (g1_acc, g1_steps, g1_epi)));
+let g1_a: S1     = sched.keep (sched.one a1, sched.avx512.l2, S1#Hole);
+let g1_core: S1  = sched.over (sched.tiles (sched.one (sched.tile (m1, sched.hole 1))), sched.par (sched.view (sched.avx512.core, 1), sched.auto),
+    sched.block (sched.list (g1_a, g1_micro)));
+let g1_b: S1     = sched.keep (sched.one b1, sched.avx512.l3, S1#Hole);
+let g1: S1 = sched.over (sched.tiles (sched.one (sched.tile (n1, sched.hole 0))), sched.seq, sched.block (sched.list (g1_b, g1_core)));
+
+// G4, relu → conv 3×3 on the CPU: keep `relu(x)` with its halo in L1, or recompute it at each read.
+let S4 = sched.Sched (4, 6);
+let (oh, ow, co, ci, kh, kw) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let (r4, y4) = (1_4, 3_4);
+let g4_acc: S4   = sched.carry (sched.one y4, sched.avx512.reg, ci);
+let g4_steps: S4 = sched.over (sched.tiles (sched.list (sched.tile (ci, sched.lit 1), sched.tile (kh, sched.lit 1), sched.tile (kw, sched.lit 1))), sched.seq,
+    sched.atom (sched.avx512.vfmadd231ps, y4));
+let g4_conv: S4  = sched.over (sched.tiles (sched.one (sched.tile (co, sched.hole 2))), sched.seq, sched.block (sched.list (g4_acc, g4_steps)));
+let g4_tiles = sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1)));
+let g4_par = sched.par (sched.view (sched.avx512.core, 1), sched.auto);
+let g4_r: S4 = sched.keep (sched.one r4, sched.avx512.l1, S4#Hole);
+let g4_reside: S4 = sched.over (g4_tiles, g4_par, sched.block (sched.list (g4_r, g4_conv)));
+let g4_recompute: S4 = sched.over (g4_tiles, g4_par, g4_conv);
+let g4: S4 = sched.either (g4_reside, g4_recompute);
+
+// G7, SwiGLU on sm80: `g = x·wg` and `u = x·wu` share the stage of `x`; `silu(g)·u` is written from registers.
+let S7 = sched.Sched (6, 3);
+let (m7, n7, k7) = (0_3, 1_3, 2_3);
+let (x7, wg, wu, g7, u7) = (0_6, 1_6, 2_6, 3_6, 4_6);
+let g7_cp_x: S7  = sched.atom (sched.sm80.cp_async_16, x7);
+let g7_cp_g: S7  = sched.atom (sched.sm80.cp_async_16, wg);
+let g7_cp_u: S7  = sched.atom (sched.sm80.cp_async_16, wu);
+let g7_load: S7  = sched.keep (sched.list (x7, wg, wu), sched.sm80.smem, sched.block (sched.list (g7_cp_x, g7_cp_g, g7_cp_u)));
+let g7_mma_g: S7 = sched.atom (sched.sm80.mma_m16n8k16, g7);
+let g7_mma_u: S7 = sched.atom (sched.sm80.mma_m16n8k16, u7);
+let g7_mma: S7   = sched.block (sched.list (g7_mma_g, g7_mma_u));
+let g7_pipe: S7  = sched.pipeline (k7, sched.hole 2, sched.hole 3, sched.list (g7_load, g7_mma), sched.list @0 @sched.Role ());
+let g7_acc: S7   = sched.carry (sched.list (g7, u7), sched.sm80.reg, k7);
+let g7: S7 = sched.over (sched.tiles (sched.list (sched.tile (m7, sched.hole 0), sched.tile (n7, sched.hole 1))), sched.par (sched.view (sched.sm80.cta, 1), sched.auto),
+    sched.block (sched.list (g7_acc, g7_pipe)));
+
+// G8, one producer `p = relu(x)` read by a GEMM and by a row sum: keep `p` per row block, or recompute it for each reader.
+let S8 = sched.Sched (5, 3);
+let (m8, n8, k8) = (0_3, 1_3, 2_3);
+let (p8, a8, s8) = (1_5, 3_5, 4_5);
+let g8_acc: S8      = sched.carry (sched.one a8, sched.sm80.reg, k8);
+let g8_mma: S8      = sched.over (sched.tiles (sched.one (sched.tile (k8, sched.hole 2))), sched.seq, sched.atom (sched.sm80.mma_m16n8k16, a8));
+let g8_gemm: S8     = sched.over (sched.tiles (sched.one (sched.tile (n8, sched.hole 1))), sched.seq, sched.block (sched.list (g8_acc, g8_mma)));
+let g8_sum_acc: S8  = sched.carry (sched.one s8, sched.sm80.reg, k8);
+let g8_sum_step: S8 = sched.over (sched.tiles (sched.one (sched.tile (k8, sched.hole 3))), sched.seq, sched.atom (sched.sm80.shfl_xor, s8));
+let g8_sum: S8      = sched.block (sched.list (g8_sum_acc, g8_sum_step));
+let g8_rows = sched.tiles (sched.one (sched.tile (m8, sched.hole 0)));
+let g8_par = sched.par (sched.view (sched.sm80.cta, 1), sched.auto);
+let g8_p: S8 = sched.keep (sched.one p8, sched.sm80.smem, S8#Hole);
+let g8_keep: S8 = sched.over (g8_rows, g8_par, sched.block (sched.list (g8_p, g8_gemm, g8_sum)));
+let g8_recompute: S8 = sched.over (g8_rows, g8_par, sched.block (sched.list (g8_gemm, g8_sum)));
+let g8: S8 = sched.either (g8_keep, g8_recompute);
+
+// G9, a transpose between relu and a GEMM: the transpose is the layout `relu(x)` is kept in, not a copy.
+let S9 = sched.Sched (4, 3);
+let (m9, n9, k9) = (0_3, 1_3, 2_3);
+let (rt, c9) = (1_4, 3_4);
+let g9_acc: S9   = sched.carry (sched.one c9, sched.sm80.reg, k9);
+let g9_rt: S9    = sched.keep_as (sched.one rt, sched.sm80.smem, sched.sm80.swizzled, S9#Hole);
+let g9_mma: S9   = sched.atom (sched.sm80.mma_m16n8k16, c9);
+let g9_steps: S9 = sched.over (sched.tiles (sched.one (sched.tile (k9, sched.hole 2))), sched.seq, sched.block (sched.list (g9_rt, g9_mma)));
+let g9: S9 = sched.over (sched.tiles (sched.list (sched.tile (m9, sched.hole 0), sched.tile (n9, sched.hole 1))), sched.par (sched.view (sched.sm80.cta, 1), sched.auto),
+    sched.block (sched.list (g9_acc, g9_steps)));
+
+// G10, regions of a transformer block: what each region keeps in global memory is a cut; the bodies are holes for the search.
+let S10 = sched.Sched (10, 4);
+let t = 0_4;
+let (ln1, qkv, o, ln2, h, y10) = (1_10, 2_10, 6_10, 7_10, 8_10, 9_10);
+let g10_rows = λ (i: Nat): sched.Part 4 = sched.tiles (sched.one (sched.tile (t, sched.hole i)));
+let g10_par = sched.par (sched.view (sched.sm80.cta, 1), sched.auto);
+let g10_ln1: S10  = sched.keep (sched.one ln1, sched.sm80.smem, S10#Hole);
+let g10_qkv: S10  = sched.keep (sched.one qkv, sched.sm80.global, sched.over (g10_rows 0, g10_par, sched.block (sched.list (g10_ln1, S10#Hole))));
+let g10_attn: S10 = sched.keep (sched.one o, sched.sm80.global, sched.over (g10_rows 1, g10_par, S10#Hole));
+let g10_ln2: S10  = sched.keep (sched.one ln2, sched.sm80.smem, S10#Hole);
+let g10_up: S10   = sched.keep (sched.one h, sched.sm80.global, sched.over (g10_rows 2, g10_par, sched.block (sched.list (g10_ln2, S10#Hole))));
+let g10_down: S10 = sched.keep (sched.one y10, sched.sm80.global, sched.over (g10_rows 3, g10_par, S10#Hole));
+let g10: S10 = sched.block (sched.list (g10_qkv, g10_attn, g10_up, g10_down));
+
+// CHECK: extern fun g10_nodes
+// CHECK-NEXT: return 10;
+extern fun g10_nodes (): Nat = return (sched.nodes g10);
+// CHECK: extern fun g1_holes
+// CHECK-NEXT: return 4;
+extern fun g1_holes (): Nat = return (sched.holes g1);
+// CHECK: extern fun g1_nodes
+// CHECK-NEXT: return 9;
+extern fun g1_nodes (): Nat = return (sched.nodes g1);
+// CHECK: extern fun g4_nodes
+// CHECK-NEXT: return 11;
+extern fun g4_nodes (): Nat = return (sched.nodes g4);
+// CHECK: extern fun g7_nodes
+// CHECK-NEXT: return 9;
+extern fun g7_nodes (): Nat = return (sched.nodes g7);
+// CHECK: extern fun g8_nodes
+// CHECK-NEXT: return 17;
+extern fun g8_nodes (): Nat = return (sched.nodes g8);
+// CHECK: extern fun g9_nodes
+// CHECK-NEXT: return 5;
+extern fun g9_nodes (): Nat = return (sched.nodes g9);

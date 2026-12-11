@@ -10,7 +10,7 @@ let (rows, cols) = (0_2, 1_2);
 let (x, mean, var) = (0_4, 1_4, 2_4);
 let (reg, l1) = (sched.avx512.reg, sched.avx512.l1);
 let at_core = sched.view (sched.avx512.core, 1);
-let welford = 0;
+let welford = sched.laws.welford;
 
 let keep_row: S  = sched.keep (sched.one x, l1, S#Hole);
 let one_pass: S  = sched.lift (sched.list (mean, var), welford, cols);

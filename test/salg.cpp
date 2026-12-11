@@ -78,6 +78,13 @@ TEST_CASE("salg::event: deadlock is a cycle, reuse needs ordered lifetimes") {
 }
 
 TEST_CASE("salg::law: contracts name laws of the library") {
+    std::vector<std::string> names;
+    for (const auto& l : law::library())
+        names.push_back(l.name);
+    CHECK(names
+          == std::vector<std::string>{"reassoc(+)", "reassoc(max)", "fma", "online_softmax", "welford",
+                                      "flash_decoding_merge", "matmul_assoc", "linear_attn_chunk_scan", "split_lanes",
+                                      "distrib"});
     auto softmax = law::find("online_softmax");
     REQUIRE(softmax);
     CHECK_FALSE(softmax->premises.empty());

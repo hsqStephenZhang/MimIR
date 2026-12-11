@@ -6,21 +6,25 @@
 namespace salg::law {
 
 namespace {
-const std::array<Law, 9>& table() {
-    static const std::array<Law, 9> laws{{
-        {"reassoc(+)", "", {}},
-        {"reassoc(max)", "", {}},
-        {"fma", "", {}},
-        {"online_softmax", "", {"the scale of a step is uniform over the lanes a split leaves unfolded"}},
-        {"welford", "", {}},
-        {"flash_decoding_merge", "", {}},
+// The plugin sched numbers the laws in this order (`sched.laws`).
+const std::array<Law, 10>& table() {
+    static const std::array<Law, 10> laws{{
+        {"reassoc(+)", "AM.SemiringMerge.StateMerge.splitK_eq_foldl", {}},
+        {"reassoc(max)", "AM.SemiringMerge.StateMerge.splitK_eq_foldl", {}},
+        {"fma", "", {"the contract accepts fused rounding"}},
+        {"online_softmax",
+         "AM.SemiringMerge.flashAttention_rolling_eq_twoPass",
+         {"the scale of a step is uniform over the lanes a split leaves unfolded"}},
+        {"welford", "AM.SemiringMerge.welford_rolling_eq_twoPass", {}},
+        {"flash_decoding_merge", "AM.SemiringMerge.flashDecoding_splitK_eq_twoPass", {}},
         {"matmul_assoc",
          "",
          {"no nonlinear operator between the products", "the contract accepts moved rounding points"}},
         {"linear_attn_chunk_scan", "", {"the decay gate is given for gated variants (GLA, Mamba-2 SSD)"}},
         {"split_lanes",
-         "",
+         "Sched.Merge.rfactor",
          {"the combiner is associative and commutative", "folded where the accumulators leave their scope"}},
+        {"distrib", "", {"the contract accepts moved rounding points"}},
     }};
     return laws;
 }

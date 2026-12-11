@@ -7,6 +7,7 @@ plugin sched;
 
 let cpu = sched.avx512.desc (56, 110100480);
 let gpu = sched.sm80.desc 108;
+let h100 = sched.sm90.desc 132;
 
 // CHECK: extern fun cp_async_is_async
 // CHECK-NEXT: return 1;
@@ -14,6 +15,9 @@ extern fun cp_async_is_async (): Nat = return (core.select (sched.atom_async (sc
 // CHECK: extern fun fma_latency
 // CHECK-NEXT: return 4;
 extern fun fma_latency (): Nat = return (sched.atom_latency (sched.atom_of (cpu, sched.avx512.vfmadd231ps)));
+// CHECK: extern fun hopper_smem
+// CHECK-NEXT: return 232448;
+extern fun hopper_smem (): Nat = return (sched.store_bytes (sched.store_of (h100, sched.sm90.smem)));
 // CHECK: extern fun l2_bytes
 // CHECK-NEXT: return 2097152;
 extern fun l2_bytes (): Nat = return (sched.store_bytes (sched.store_of (cpu, sched.avx512.l2)));
@@ -23,3 +27,6 @@ extern fun mma_warp (): Nat = return (sched.view_units (sched.atom_exec (sched.a
 // CHECK: extern fun smem_banks
 // CHECK-NEXT: return 32;
 extern fun smem_banks (): Nat = return (sched.store_banks (sched.store_of (gpu, sched.sm80.smem)));
+// CHECK: extern fun wgmma_warpgroup
+// CHECK-NEXT: return 128;
+extern fun wgmma_warpgroup (): Nat = return (sched.view_units (sched.atom_exec (sched.atom_of (h100, sched.sm90.wgmma_rs))));

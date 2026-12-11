@@ -1,0 +1,71 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §9.5 step 1, op dimension: one GEMM `c = a·b` on three targets.
+// The schedules differ where the targets do: synchronous loads on the CPU, `cp.async` with `ldmatrix` and two nested pipelines on sm80 (CUTLASS multistage), TMA with a producer role and `setmaxnreg` quotas on sm90 (CUTLASS warp-specialized cooperative).
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+
+// BLIS: the panel of `b` in L3, the block of `a` in L2, a register micro-tile.
+let cpu_micro: S = sched.over (sched.tiles (sched.list (sched.tile (n, sched.hole 3), sched.tile (m, sched.hole 4))), sched.seq, sched.block (sched.list (
+    sched.carry (sched.one c, sched.avx512.reg, k),
+    sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (sched.avx512.vfmadd231ps, c)))));
+let cpu_core: S = sched.over (sched.tiles (sched.one (sched.tile (m, sched.hole 2))), sched.par (sched.view (sched.avx512.core, 1), sched.auto),
+    sched.block (sched.list (sched.keep (sched.list (a), sched.avx512.l2, S#Hole), cpu_micro)));
+let gemm_cpu: S =
+    sched.over (sched.tiles (sched.one (sched.tile (n, sched.hole 0))), sched.seq,
+    sched.over (sched.tiles (sched.one (sched.tile (k, sched.hole 1))), sched.seq,
+    sched.block (sched.list (sched.keep (sched.one b, sched.avx512.l3, S#Hole), cpu_core))));
+
+// CUTLASS sm80 multistage: `cp.async` stages into shared memory around `ldmatrix` stages into registers.
+let s80_cp_a: S   = sched.atom (sched.sm80.cp_async_16, a);
+let s80_cp_b: S   = sched.atom (sched.sm80.cp_async_16, b);
+let s80_load: S   = sched.keep (sched.list (a, b), sched.sm80.smem, sched.block (sched.list (s80_cp_a, s80_cp_b)));
+let s80_ld_a: S   = sched.atom (sched.sm80.ldmatrix_x4, a);
+let s80_ld_b: S   = sched.atom (sched.sm80.ldmatrix_x4, b);
+let s80_frag: S   = sched.keep (sched.list (a, b), sched.sm80.reg, sched.block (sched.list (s80_ld_a, s80_ld_b)));
+let s80_mma: S    = sched.atom (sched.sm80.mma_m16n8k16, c);
+let s80_inner: S  = sched.pipeline (k, sched.lit 16, sched.lit 2, sched.list (s80_frag, s80_mma), sched.list @0 @sched.Role ());
+let s80_warps: S  = sched.over (sched.tiles (sched.list (sched.tile (m, sched.hole 4), sched.tile (n, sched.hole 5))),
+    sched.par (sched.view (sched.sm80.thread, 32), sched.auto), s80_inner);
+let s80_outer: S  = sched.pipeline (k, sched.hole 2, sched.hole 3, sched.list (s80_load, s80_warps), sched.list @0 @sched.Role ());
+let s80_acc: S    = sched.carry (sched.one c, sched.sm80.reg, k);
+let gemm_sm80: S  = sched.over_in (sched.tiles (sched.list (sched.tile (m, sched.hole 0), sched.tile (n, sched.hole 1))),
+    sched.par (sched.view (sched.sm80.cta, 1), sched.auto), sched.swizzle (m, sched.hole 6), sched.block (sched.list (s80_acc, s80_outer)));
+
+// CUTLASS sm90 cooperative: a TMA producer and two consumer warpgroups on one tile, the epilogue through shared memory.
+let s90_tma_a: S  = sched.atom (sched.sm90.tma_load_2d, a);
+let s90_tma_b: S  = sched.atom (sched.sm90.tma_load_2d, b);
+let s90_load: S   = sched.keep (sched.list (a, b), sched.sm90.smem, sched.block (sched.list (s90_tma_a, s90_tma_b)));
+let s90_mma: S    = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq, sched.atom (sched.sm90.wgmma_ss, c));
+let s90_roles = sched.list (
+    sched.role (sched.one 0, sched.lit 1, sched.lit 40, sched.list @0 @sched.Res ()),
+    sched.role (sched.one 1, sched.lit 2, sched.lit 232, sched.list @0 @sched.Res ()));
+let s90_main: S   = sched.pipeline (k, sched.hole 2, sched.hole 3, sched.list (s90_load, s90_mma), s90_roles);
+let s90_acc: S    = sched.carry (sched.one c, sched.sm90.reg, k);
+let s90_epi: S    = sched.keep (sched.one c, sched.sm90.smem, sched.atom (sched.sm90.tma_store_2d, c));
+let gemm_sm90: S  = sched.over_in (sched.tiles (sched.list (sched.tile (m, sched.hole 0), sched.tile (n, sched.hole 1))),
+    sched.par (sched.view (sched.sm90.cta, 1), sched.lit 132), sched.swizzle (m, sched.hole 4), sched.block (sched.list (s90_acc, s90_main, s90_epi)));
+
+// CHECK: extern fun cpu_holes
+// CHECK-NEXT: return 5;
+extern fun cpu_holes (): Nat = return (sched.holes gemm_cpu);
+// CHECK: extern fun cpu_nodes
+// CHECK-NEXT: return 9;
+extern fun cpu_nodes (): Nat = return (sched.nodes gemm_cpu);
+// CHECK: extern fun sm80_holes
+// CHECK-NEXT: return 7;
+extern fun sm80_holes (): Nat = return (sched.holes gemm_sm80);
+// CHECK: extern fun sm80_nodes
+// CHECK-NEXT: return 12;
+extern fun sm80_nodes (): Nat = return (sched.nodes gemm_sm80);
+// CHECK: extern fun sm90_holes
+// CHECK-NEXT: return 5;
+extern fun sm90_holes (): Nat = return (sched.holes gemm_sm90);
+// CHECK: extern fun sm90_nodes
+// CHECK-NEXT: return 10;
+extern fun sm90_nodes (): Nat = return (sched.nodes gemm_sm90);

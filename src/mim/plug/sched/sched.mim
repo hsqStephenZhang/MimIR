@@ -140,6 +140,8 @@ anx lam over_in {V X: Nat} (p: Part X, mode: Mode, order: Order X, body: Sched (
 anx lam swizzle {X: Nat} (d: Idx X, group: Size): Order X = (Order X)#Swizzle (d, group);
 anx lam keep {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, body: Sched (V, X)): Sched (V, X) =
     (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#None, ff, body);
+anx lam keep_as {V X: Nat} {n: Nat} (vs: List n (Idx V), mem lay: Nat, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#Some lay, ff, body);
 anx lam prepacked {V X: Nat} {n: Nat} (vs: List n (Idx V), mem lay: Nat): Sched (V, X) =
     (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#Some lay, tt, (Sched (V, X))#Hole);
 anx lam carry {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, axis: Idx X): Sched (V, X) =
@@ -147,6 +149,7 @@ anx lam carry {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, axis: Idx X): S
 anx lam atom {V X: Nat} (k: Nat, v: Idx V): Sched (V, X) = (Sched (V, X))#Atom (k, v);
 anx lam skip {V X: Nat}: Sched (V, X) = (Sched (V, X))#Block (0, list @0 @(Sched (V, X)) ());
 anx lam lift {V X: Nat} {n: Nat} (vs: List n (Idx V), law: Nat, axis: Idx X): Sched (V, X) = (Sched (V, X))#Lift (n, vs, law, option.Opt#Some axis);
+anx lam rewrite {V X: Nat} {n: Nat} (vs: List n (Idx V), law: Nat): Sched (V, X) = (Sched (V, X))#Lift (n, vs, law, option.Opt#None);
 anx lam split {V X: Nat} (r: Idx X, u: Size): Sched (V, X) = (Sched (V, X))#Split (0, list @0 @(Idx V) (), r, u);
 anx lam split_of {V X: Nat} {n: Nat} (vs: List n (Idx V), r: Idx X, u: Size): Sched (V, X) = (Sched (V, X))#Split (n, vs, r, u);
 anx lam peel {V X: Nat} {n: Nat} (d: Idx X, cuts: List n (Cut X), body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Peel (d, n, cuts, body);
@@ -273,6 +276,23 @@ anx lam atom_exec (a: AtomSig): View = a#exec;
 anx lam atom_latency (a: AtomSig): Nat = a#lat;
 anx lam view_units (v: View): Nat = v#n;
 ///
+/// ## Laws
+///
+/// The ids that `Lift` names, in the order of `salg::law::library()`.
+///
+pub mod laws
+    pub let reassoc_add = 0;
+    pub let reassoc_max = 1;
+    pub let fma = 2;
+    pub let online_softmax = 3;
+    pub let welford = 4;
+    pub let flash_decoding_merge = 5;
+    pub let matmul_assoc = 6;
+    pub let linear_attn_chunk_scan = 7;
+    pub let split_lanes = 8;
+    pub let distrib = 9;
+end
+///
 /// ## Target Data
 ///
 /// Each target names its ids in a module of its own; `0` units on a level means the launch decides.
@@ -357,3 +377,51 @@ pub mod sm80
             3, option.Opt#None);
 end
 
+///
+/// ### sm90
+///
+/// An H100 SXM with `sms` SMs: the levels of sm80; a warpgroup is `view (thread, 128)`, which `setmaxnreg` rebalances registers over.
+///
+pub mod sm90
+    pub let grid = 0;
+    pub let cta = 1;
+    pub let thread = 2;
+    pub let reg = 0;
+    pub let smem = 1;
+    pub let l2 = 2;
+    pub let global = 3;
+    pub let wgmma_ss = 0;
+    pub let wgmma_rs = 1;
+    pub let tma_load_2d = 2;
+    pub let tma_store_2d = 3;
+    pub let tma_reduce_add_2d = 4;
+    pub let shfl_xor = 5;
+    pub let tensor = 0;
+    pub let tma = 1;
+    pub let alu = 2;
+    pub let plain = 0;
+    pub let wgmma_a = 1;
+    pub let wgmma_acc = 2;
+    pub let swizzled = 3;
+    pub let int4_shuffled = 4;
+    pub lam desc (sms: Nat): Target =
+        let warpgroup = view (thread, 128);
+        let warp = view (thread, 32);
+        let lane = view (thread, 1);
+        target (
+            list (1, 0, 1024),
+            list (store (thread, 1020, 4, 0), store (cta, 232448, 128, 32), store (grid, 52428800, 128, 0), store (grid, 0, 32, 0)),
+            list (async_atom (list (operand (smem, warpgroup, swizzled, 128, ff, Hold#Retire), operand (smem, warpgroup, swizzled, 128, ff, Hold#Retire),
+                                   operand (reg, warpgroup, wgmma_acc, 4, tt, Hold#Retire)), tensor, warpgroup, 100, 120),
+                  async_atom (list (operand (reg, warpgroup, wgmma_a, 4, ff, Hold#Retire), operand (smem, warpgroup, swizzled, 128, ff, Hold#Retire),
+                                   operand (reg, warpgroup, wgmma_acc, 4, tt, Hold#Retire)), tensor, warpgroup, 100, 120),
+                  async_atom (list (operand (global, lane, plain, 16, ff, Hold#Issue), operand (smem, lane, swizzled, 128, tt, Hold#Retire)),
+                              tma, lane, 100, 600),
+                  async_atom (list (operand (smem, lane, swizzled, 128, ff, Hold#Retire), operand (global, lane, plain, 16, tt, Hold#Issue)),
+                              tma, lane, 100, 600),
+                  async_atom (list (operand (smem, lane, swizzled, 128, ff, Hold#Retire), operand (global, lane, plain, 16, tt, Hold#Issue)),
+                              tma, lane, 100, 800),
+                  sync_atom (list (operand (reg, warp, plain, 4, ff, Hold#Issue), operand (reg, warp, plain, 4, tt, Hold#Issue)),
+                             alu, warp, 200, 25)),
+            3, option.Opt#Some warpgroup);
+end

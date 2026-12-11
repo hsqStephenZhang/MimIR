@@ -9,10 +9,10 @@ plugin sched;
 let S = sched.Sched (3, 3);
 let (m, n, k) = (0_3, 1_3, 2_3);
 let (a, b, d) = (0_3, 1_3, 2_3);
-let (reg, smem, global) = (0, 1, 3);
-let cta = sched.view (1, 1);
-let (tma_load_2d, wgmma_ss, tma_store_2d) = (0, 1, 3);
-let swizzled = 4;
+let (reg, smem, global) = (sched.sm90.reg, sched.sm90.smem, sched.sm90.global);
+let cta = sched.view (sched.sm90.cta, 1);
+let (tma_load_2d, wgmma_ss, tma_store_2d) = (sched.sm90.tma_load_2d, sched.sm90.wgmma_ss, sched.sm90.tma_store_2d);
+let swizzled = sched.sm90.swizzled;
 
 let load_a: S = sched.atom (tma_load_2d, a);
 let load_b: S = sched.atom (tma_load_2d, b);

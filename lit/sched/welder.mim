@@ -1,0 +1,39 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §9.3.2: Welder's plan of its Figure 5, Conv → ReLU → MaxPool, connected in registers and in shared memory.
+// The level an edge connects at is the level the consumer's prefix keeps the producer in; Welder's tile propagation is the footprint each `keep` derives.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (5, 8);
+let (oh, ow, co, ci, kh, kw, ph, pw) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let (c, r, p) = (2_5, 3_5, 4_5);
+
+// Conv–ReLU in registers: `relu(c)` is applied to the accumulator, so `c` is never kept.
+let acc: S   = sched.carry (sched.one c, sched.sm80.reg, ci);
+let mma: S   = sched.over (sched.tiles (sched.list (sched.tile (ci, sched.hole 3), sched.tile (kh, sched.lit 1), sched.tile (kw, sched.lit 1))), sched.seq,
+    sched.atom (sched.sm80.mma_m16n8k16, c));
+let conv: S  = sched.block (sched.list (acc, mma));
+// ReLU–MaxPool in shared memory: the pool window reads `r` with its overlap.
+let keep_r: S = sched.keep (sched.one r, sched.sm80.smem, conv);
+let pool_acc: S = sched.carry (sched.one p, sched.sm80.reg, ph);
+let pool: S  = sched.over (sched.tiles (sched.list (sched.tile (ph, sched.lit 1), sched.tile (pw, sched.lit 1))), sched.seq, sched.atom (sched.sm80.shfl_xor, p));
+let fig5: S  = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
+    sched.par (sched.view (sched.sm80.cta, 1), sched.auto), sched.block (sched.list (keep_r, pool_acc, pool)));
+
+// Welder's first search step tries each level for an edge: for ReLU–MaxPool, global memory is the unfused plan.
+let unfused_r: S = sched.keep (sched.one r, sched.sm80.global, conv);
+let unfused: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
+    sched.par (sched.view (sched.sm80.cta, 1), sched.auto), sched.block (sched.list (unfused_r, pool_acc, pool)));
+let edge_levels: S = sched.either (fig5, unfused);
+
+// CHECK: extern fun edge_levels_nodes
+// CHECK-NEXT: return 16;
+extern fun edge_levels_nodes (): Nat = return (sched.nodes edge_levels);
+// CHECK: extern fun holes
+// CHECK-NEXT: return 4;
+extern fun holes (): Nat = return (sched.holes fig5);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 8;
+extern fun nodes (): Nat = return (sched.nodes fig5);
