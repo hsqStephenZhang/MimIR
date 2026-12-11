@@ -1,0 +1,49 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.6.4: the four skeletons S0-S3 of GEMM → relu → GEMM as one search space.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (6, 4);
+let (m, n, k1, k2) = (0_4, 1_4, 2_4, 3_4);
+let (a, b, t, c, e, d) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let (reg, smem, global) = (sched.sm80.reg, sched.sm80.smem, sched.sm80.global);
+let cta = sched.view (sched.sm80.cta, 1);
+let mma = sched.sm80.mma_m16n8k16;
+
+let tile2 = λ (x: Idx 4, hx: Nat, y: Idx 4, hy: Nat): sched.Part 4 = sched.tiles (sched.list (sched.tile (x, sched.hole hx), sched.tile (y, sched.hole hy)));
+let loop  = λ (x: Idx 4, hx: Nat, body: S): S = sched.over (sched.tiles (sched.one (sched.tile (x, sched.hole hx))), sched.seq, body);
+
+let acc_t: S  = sched.carry (sched.one t, reg, k1);
+let acc_d: S  = sched.carry (sched.one d, reg, k2);
+let mma_t: S  = sched.atom (mma, t);
+let mma_d: S  = sched.atom (mma, d);
+let keep_ab: S = sched.keep (sched.list (a, b), smem, S#Hole);
+let keep_e: S = sched.keep (sched.one e, smem, S#Hole);
+let gemm1: S  = sched.block (sched.list (acc_t, loop (k1, 4, sched.block (sched.list (keep_ab, mma_t)))));
+
+let gemm1_alone: S = sched.over (tile2 (m, 0, k2, 1), sched.par (cta, sched.auto), sched.block (sched.list (acc_t, loop (k1, 2, mma_t))));
+let gemm2_alone: S = sched.over (tile2 (m, 3, n, 4), sched.par (cta, sched.auto), sched.block (sched.list (acc_d, loop (k2, 5, mma_d))));
+let keep_c_global: S = sched.keep (sched.one c, global, gemm1_alone);
+let s0: S = sched.block (sched.list (keep_c_global, gemm2_alone));
+
+let fused = λ (cmem: Nat): S =
+    let keep_c: S = sched.keep (sched.one c, cmem, gemm1);
+    sched.over (tile2 (m, 0, n, 1), sched.par (cta, sched.hole 2),
+        sched.block (sched.list (acc_d, loop (k2, 3, sched.block (sched.list (keep_c, keep_e, mma_d))))));
+let s1: S = fused smem;
+let s3: S = fused reg;
+
+let keep_c_row: S = sched.keep (sched.one c, smem, gemm1);
+let s2: S = sched.over (tile2 (m, 0, n, 1), sched.par (cta, sched.hole 2),
+    sched.block (sched.list (acc_d, keep_c_row, loop (k2, 3, sched.block (sched.list (keep_e, mma_d))))));
+
+let skeletons: S = sched.either (sched.either (s0, s1), sched.either (s2, s3));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 6;
+extern fun holes (): Nat = return (sched.holes skeletons);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 39;
+extern fun nodes (): Nat = return (sched.nodes skeletons);

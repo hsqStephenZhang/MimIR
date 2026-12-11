@@ -1,0 +1,58 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.3: FlashAttention-3 with a load role and two ping-pong consumers.
+// `(m, l)` and `O` are separate carry channels, so `soft(j)` overlaps `pv(j-1)`; `l` stays split over 4 lanes until the end.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (9, 4);
+let (b, h, i, j) = (0_4, 1_4, 2_4, 3_4);
+let (q, k, v, s, p, o, m, l, scale) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let (reg, smem) = (0, 1);
+let (cta, warpgroup) = (sched.view (1, 1), sched.view (2, 128));
+let (tma_load_2d, wgmma_ss, wgmma_rs, tma_store_2d) = (0, 1, 2, 3);
+let online_softmax = 1;
+
+let load_k: S  = sched.atom (tma_load_2d, k);
+let load_v: S  = sched.atom (tma_load_2d, v);
+let load: S    = sched.keep (sched.list (k, v), smem, sched.block (sched.list (load_k, load_v)));
+let qk: S      = sched.keep (sched.one s, reg, sched.atom (wgmma_ss, s));
+let soft: S    = sched.keep (sched.list (p, scale), reg, S#Hole);
+let rescale: S = S#Hole;
+let pv: S      = sched.atom (wgmma_rs, o);
+let stages = sched.list (load, qk, soft, rescale, pv);
+let roles = sched.list (
+    sched.role (sched.one 0, sched.lit 1, sched.lit 40, sched.list @0 @sched.Res ()),
+    sched.role (sched.list (1, 2, 3, 4), sched.lit 2, sched.lit 192, sched.list (sched.on_stage 1, sched.on_stage 4)));
+let pipe: S = sched.pipeline (j, sched.hole 1, sched.hole 2, stages, roles);
+
+let keep_q: S   = sched.keep (sched.one q, smem, S#Hole);
+let lanes: S    = sched.split_of (sched.one l, j, sched.lit 4);
+let ml: S       = sched.carry (sched.list (m, l), reg, j);
+let acc: S      = sched.carry (sched.one o, reg, j);
+let consumer: S = sched.over (sched.tiles (sched.one (sched.tile (i, sched.hole 0))), sched.par (warpgroup, sched.auto),
+    sched.block (sched.list (keep_q, lanes, ml, acc, pipe)));
+
+let keep_o: S  = sched.keep (sched.one o, smem, S#Hole);
+let store_o: S = sched.atom (tma_store_2d, o);
+let per_cta: S = sched.over_in (sched.tiles (sched.list (sched.tile (b, sched.lit 1), sched.tile (h, sched.lit 1), sched.tile (i, sched.mul (2, 0)))),
+    sched.par (cta, sched.auto), sched.swizzle (i, sched.hole 3), sched.block (sched.list (consumer, keep_o, store_o)));
+let online: S  = sched.lift (sched.list (m, l, o), online_softmax, j);
+let fa3: S = sched.block (sched.list (online, per_cta));
+
+// With a causal mask the steps of `j` split at the diagonal band `[i, i + 1)` of the query tile.
+let lo = sched.cut (sched.one (sched.term (i, 1)), 0, 1);
+let hi = sched.cut (sched.one (sched.term (i, 1)), 1, 1);
+let band = sched.list (lo, hi);
+let causal: S = sched.peel (j, band, pipe);
+
+// CHECK: extern fun causal_nodes
+// CHECK-NEXT: return 9;
+extern fun causal_nodes (): Nat = return (sched.nodes causal);
+// CHECK: extern fun holes
+// CHECK-NEXT: return 4;
+extern fun holes (): Nat = return (sched.holes fa3);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 17;
+extern fun nodes (): Nat = return (sched.nodes fa3);

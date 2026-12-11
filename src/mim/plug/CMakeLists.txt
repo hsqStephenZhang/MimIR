@@ -18,6 +18,7 @@ set(MIM_PLUGINS
     ord
     refly
     regex
+    sched
     tensor
     tuple
     vec

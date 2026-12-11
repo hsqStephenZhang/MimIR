@@ -1,0 +1,29 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.2: LayerNorm with the row kept in L1, Welford as an alternative, and split accumulator chains.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (4, 2);
+let (rows, cols) = (0_2, 1_2);
+let (x, mean, var) = (0_4, 1_4, 2_4);
+let (reg, l1) = (sched.avx512.reg, sched.avx512.l1);
+let at_core = sched.view (sched.avx512.core, 1);
+let welford = 0;
+
+let keep_row: S  = sched.keep (sched.one x, l1, S#Hole);
+let one_pass: S  = sched.lift (sched.list (mean, var), welford, cols);
+let passes: S    = sched.either (one_pass, sched.skip @(4, 2));
+let chains: S    = sched.split (cols, sched.hole 1);
+let stats: S     = sched.carry (sched.list (mean, var), reg, cols);
+let normalize: S = sched.over (sched.tiles (sched.one (sched.tile (cols, sched.lit 16))), sched.seq, S#Hole);
+let layernorm: S = sched.over (sched.tiles (sched.one (sched.tile (rows, sched.hole 0))), sched.par (at_core, sched.auto),
+    sched.block (sched.list (keep_row, passes, chains, stats, normalize)));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 2;
+extern fun holes (): Nat = return (sched.holes layernorm);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 6;
+extern fun nodes (): Nat = return (sched.nodes layernorm);

@@ -1,0 +1,37 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// CUTLASS sm90 ping-pong GEMM: a persistent CTA pipelines its output tiles, two consumers take turns on the MMA stage and on the epilogue's shared memory.
+// A consumer releases the shared memory only once its TMA stores retire; the weights arrive prepacked.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, d) = (0_3, 1_3, 2_3);
+let (reg, smem, global) = (0, 1, 3);
+let cta = sched.view (1, 1);
+let (tma_load_2d, wgmma_ss, tma_store_2d) = (0, 1, 3);
+let swizzled = 4;
+
+let load_a: S = sched.atom (tma_load_2d, a);
+let load_b: S = sched.atom (tma_load_2d, b);
+let load: S   = sched.keep (sched.list (a, b), smem, sched.block (sched.list (load_a, load_b)));
+let acc: S    = sched.carry (sched.one d, reg, k);
+let steps: S  = sched.over (sched.tiles (sched.one (sched.tile (k, sched.hole 3))), sched.seq, sched.atom (wgmma_ss, d));
+let mma: S    = sched.block (sched.list (acc, steps));
+let epi: S    = sched.keep (sched.one d, smem, sched.atom (tma_store_2d, d));
+let roles = sched.list (
+    sched.role (sched.one 0, sched.lit 1, sched.lit 40, sched.list @0 @sched.Res ()),
+    sched.role (sched.list (1, 2), sched.lit 2, sched.lit 232, sched.list (sched.on_stage 1, sched.on_store smem)));
+let tiles: S  = sched.pipeline (m, sched.hole 0, sched.lit 2, sched.list (load, mma, epi), roles);
+let weights: S = sched.prepacked (sched.one b, global, swizzled);
+let pingpong: S = sched.over_in (sched.tiles (sched.one (sched.tile (n, sched.hole 1))), sched.par (cta, sched.lit 384), sched.swizzle (n, sched.hole 2),
+    sched.block (sched.list (weights, tiles)));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 4;
+extern fun holes (): Nat = return (sched.holes pingpong);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 11;
+extern fun nodes (): Nat = return (sched.nodes pingpong);

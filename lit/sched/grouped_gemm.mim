@@ -1,0 +1,26 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.5: a statically grouped GEMM, one `Over` on the disjoint union of the groups' iteration spaces.
+
+plugin core;
+plugin sched;
+
+let X = 6;
+let S = sched.Sched (2, X);
+let P = sched.Part X;
+let (m0, n0, m1, n1) = (0_6, 1_6, 3_6, 4_6);
+let (c0, c1) = (0_2, 1_2);
+let cta = sched.view (sched.sm80.cta, 1);
+let mma = sched.sm80.mma_m16n8k16;
+
+let groups: P = P#Union (2, sched.list (
+    sched.tiles (sched.list (sched.tile (m0, sched.hole 0), sched.tile (n0, sched.hole 1))),
+    sched.tiles (sched.list (sched.tile (m1, sched.hole 0), sched.tile (n1, sched.hole 1)))));
+let grouped: S = sched.over (groups, sched.par (cta, sched.auto), sched.block (sched.list (sched.atom (mma, c0), sched.atom (mma, c1))));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 2;
+extern fun holes (): Nat = return (sched.holes grouped);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 3;
+extern fun nodes (): Nat = return (sched.nodes grouped);

@@ -1,0 +1,359 @@
+/// # The sched Plugin {#sched}
+///
+/// @see mim::plug::sched
+///
+/// Schedules as data: the constructs of design 09 §3.3 over a specification with `V` values and `X` axes.
+/// A schedule only says where and when values live and which atom computes a leaf; what is computed stays in the specification.
+/// Storage levels, layouts, execution levels, atoms and laws are ids into the target description and the contract.
+///
+/// [TOC]
+///
+/// ## Dependencies
+///
+plugin core;
+plugin option;
+plugin vec;
+///
+/// ## Types
+///
+/// ### List
+///
+/// `List n T` keeps its length and element type in a singleton witness, as `tensor.Tensor` does, so `List 1 T` does not fold into `T` and `n` is inferable from the type.
+///
+anx nom List (n: Nat) (T: *) = [len: «(n, ⊥:T)», data: «n; T»];
+
+anx lam list {n: Nat} {T: *} (a: «n; T»): List n T = (‹(n, ⊥:T)›, a) inj List n T;
+anx lam one {T: *} (x: T): List 1 T = list @1 @T x;
+anx lam at {n: Nat} {T: *} (l: List n T, i: Idx n): T = l#data#i;
+///
+/// ### Size
+///
+/// A tile size, unit count or depth: a literal, a search hole `?k` (equal ids are one unknown), a multiple `k·?h` of a hole, or `Auto` for elaboration to derive.
+///
+anx nom Size =
+    | Lit:  Nat
+    | Hole: Nat
+    | Mul:  [k h: Nat]
+    | Auto: [];
+///
+/// ### Order, Dist
+///
+/// The order in which an `Over` enumerates its tiles, and how a tile size distributes over the units below.
+/// An order is a bijection on the tile numbers: lexicographic, grouped by `group` along `d` (L2 rasterization), or along a Hilbert curve.
+///
+anx nom Order (X: Nat) =
+    | Lex:     []
+    | Swizzle: [d: Idx X, group: Size]
+    | Hilbert: [];
+
+anx nom Dist =
+    | Block:  []
+    | Cyclic: [];
+///
+/// ### Part
+///
+/// The iteration space an `Over` partitions: tiles of some axes, or a disjoint union of such spaces (horizontal fusion).
+///
+anx nom Tile (X: Nat) = [d: Idx X, ts: Size, dist: Dist];
+
+anx nom Part (X: Nat) =
+    | Tiles: [n: Nat, ts: List n (Tile X)]
+    | Union: [n: Nat, ps: List n (Part X)];
+///
+/// ### Cut
+///
+/// A cut point on an axis as an affine function `⌊(Σ c·x + shift) / den⌋` of the loop coordinates `x`, such as the start of a causal band.
+///
+anx nom Term (X: Nat) = [d: Idx X, c: Nat];
+anx nom Cut (X: Nat) = [n: Nat, terms: List n (Term X), shift: Nat, den: Nat];
+///
+/// ### View
+///
+/// An aligned subgroup `level[n]` of a physical level: `thread[32]` is a warp, `thread[128]` a warpgroup, `cta[2]` a CTA pair.
+///
+anx nom View = [level: Nat, n: Nat];
+anx lam view (level n: Nat): View = (level, n) inj View;
+///
+/// ### Mode
+///
+/// `Seq` runs the tiles in time; `Par at units` maps them to units of the view `at`, each with `units` units of the next level below it.
+///
+anx nom Mode =
+    | Seq: []
+    | Par: [at: View, units: Size];
+///
+/// ### Role
+///
+/// One group of a pipeline's map: the ids of the stages it runs, how many copies of it exist, its register quota per thread, and the resources its copies take turns on.
+/// A resource is a stage, whose pipe the copies hold in turn, or a storage level, which a copy holds until its asynchronous writes retire.
+/// A pipeline without roles maps all stages to time.
+/// Stages are ids rather than a mask over the pipeline's stages: the dumper loses the parameter of a nominal applied to a binder of another one.
+///
+anx nom Res =
+    | Stage: Nat
+    | Store: Nat;
+
+anx nom Role = [ns: Nat, stages: List ns Nat, copies: Size, regs: Size, nt: Nat, turn: List nt Res];
+///
+/// ### Sched
+///
+/// - `Block ss`: the statements `ss` in order; the order must be a topological order of the data dependencies.
+/// - `Over p mode order body`: for each tile of `p`, produce what the outputs need there.
+/// - `Lift vs law axis`: rewrite the reductions of `vs` by a law of the contract, along `axis` if given.
+/// - `Split vs r u`: split the reductions of `vs` (all reductions along `r` if none) into `u` independent accumulators, folded where they leave their scope.
+/// - `Peel d cuts body`: run `body` on each of the consecutive segments of axis `d` that the affine `cuts` of the other coordinates delimit (causal bands, tails).
+/// - `Keep vs mem lay pre body`: the values `vs` live in `mem` as `lay` within the enclosing scope, filled by the producer's schedule `body`; `pre` says a read-only input already arrives laid out so.
+/// - `Carry vs mem axis`: the state `vs` is carried in `mem` across the steps of `axis`; each `Carry` is a channel of its own.
+/// - `Atom k v`: the leaf computing `v` is the target's atom `k`.
+/// - `Pipeline d ts depth stages roles`: the steps of `d` in tiles of `ts` flow through `stages` with `depth` buffers, mapped to `roles`.
+/// - `Either a b`: a choice for search; `Hole`: a sub-schedule for search, or the inline fill of a pointwise producer.
+///
+anx nom Sched (V X: Nat) =
+    | Block:    [n: Nat, ss: List n (Sched (V, X))]
+    | Over:     [p: Part X, mode: Mode, order: Order X, body: Sched (V, X)]
+    | Lift:     [n: Nat, vs: List n (Idx V), law: Nat, axis: option.Opt@(Idx X)]
+    | Split:    [n: Nat, vs: List n (Idx V), r: Idx X, u: Size]
+    | Peel:     [d: Idx X, n: Nat, cuts: List n (Cut X), body: Sched (V, X)]
+    | Keep:     [n: Nat, vs: List n (Idx V), mem: option.Opt@Nat, lay: option.Opt@Nat, pre: Bool, body: Sched (V, X)]
+    | Carry:    [n: Nat, vs: List n (Idx V), mem: option.Opt@Nat, axis: Idx X]
+    | Atom:     [k: Nat, v: Idx V]
+    | Pipeline: [d: Idx X, ts depth: Size, n: Nat, stages: List n (Sched (V, X)), g: Nat, roles: List g Role]
+    | Either:   [a b: Sched (V, X)]
+    | Hole:     [];
+///
+/// ## Construction
+///
+anx lam lit  (n: Nat): Size = Size#Lit n;
+anx lam hole (k: Nat): Size = Size#Hole k;
+anx lam mul (k h: Nat): Size = Size#Mul (k, h);
+anx let auto: Size = Size#Auto;
+
+anx lam tile {X: Nat} (d: Idx X, ts: Size): Tile X = (d, ts, Dist#Block) inj Tile X;
+anx lam tiles {X: Nat} {n: Nat} (ts: List n (Tile X)): Part X = (Part X)#Tiles (n, ts);
+
+anx let seq: Mode = Mode#Seq;
+anx lam par (at: View, units: Size): Mode = Mode#Par (at, units);
+
+anx lam block {V X: Nat} {n: Nat} (ss: List n (Sched (V, X))): Sched (V, X) = (Sched (V, X))#Block (n, ss);
+anx lam over {V X: Nat} (p: Part X, mode: Mode, body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Over (p, mode, (Order X)#Lex, body);
+anx lam over_in {V X: Nat} (p: Part X, mode: Mode, order: Order X, body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Over (p, mode, order, body);
+anx lam swizzle {X: Nat} (d: Idx X, group: Size): Order X = (Order X)#Swizzle (d, group);
+anx lam keep {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#None, ff, body);
+anx lam prepacked {V X: Nat} {n: Nat} (vs: List n (Idx V), mem lay: Nat): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#Some lay, tt, (Sched (V, X))#Hole);
+anx lam carry {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, axis: Idx X): Sched (V, X) =
+    (Sched (V, X))#Carry (n, vs, option.Opt#Some mem, axis);
+anx lam atom {V X: Nat} (k: Nat, v: Idx V): Sched (V, X) = (Sched (V, X))#Atom (k, v);
+anx lam skip {V X: Nat}: Sched (V, X) = (Sched (V, X))#Block (0, list @0 @(Sched (V, X)) ());
+anx lam lift {V X: Nat} {n: Nat} (vs: List n (Idx V), law: Nat, axis: Idx X): Sched (V, X) = (Sched (V, X))#Lift (n, vs, law, option.Opt#Some axis);
+anx lam split {V X: Nat} (r: Idx X, u: Size): Sched (V, X) = (Sched (V, X))#Split (0, list @0 @(Idx V) (), r, u);
+anx lam split_of {V X: Nat} {n: Nat} (vs: List n (Idx V), r: Idx X, u: Size): Sched (V, X) = (Sched (V, X))#Split (n, vs, r, u);
+anx lam peel {V X: Nat} {n: Nat} (d: Idx X, cuts: List n (Cut X), body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Peel (d, n, cuts, body);
+anx lam term {X: Nat} (d: Idx X, c: Nat): Term X = (d, c) inj Term X;
+anx lam cut {X: Nat} {n: Nat} (terms: List n (Term X), shift den: Nat): Cut X = (n, terms, shift, den) inj Cut X;
+anx lam either {V X: Nat} (a b: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Either (a, b);
+anx lam role {ns nt: Nat} (stages: List ns Nat, copies regs: Size, turn: List nt Res): Role = (ns, stages, copies, regs, nt, turn) inj Role;
+anx lam on_stage (k: Nat): Res = Res#Stage k;
+anx lam on_store (m: Nat): Res = Res#Store m;
+anx lam pipeline {V X: Nat} {n g: Nat} (d: Idx X, ts depth: Size, stages: List n (Sched (V, X)), roles: List g Role): Sched (V, X) =
+    (Sched (V, X))#Pipeline (d, ts, depth, n, stages, g, roles);
+///
+/// ## Targets
+///
+/// A target is data: execution levels, storage levels and atom signatures (design 09 §3.4, §3.8).
+/// Schedules refer to them by their position in these lists.
+///
+/// ### Store
+///
+/// A storage level with its capacity in bytes per instance of the execution level `per`, its transfer granule (cache line or sector) and its banks.
+///
+anx nom Store = [per: Nat, bytes: Nat, granule: Nat, banks: Nat];
+anx lam store (per bytes granule banks: Nat): Store = (per, bytes, granule, banks) inj Store;
+///
+/// ### Operand, AtomSig
+///
+/// An atom's operand: where it lives, the view holding it, its layout id, the byte alignment of base and stride, whether it is written, and whether it is held until issue or until the atom retires.
+/// An atom: its operands, whether it is asynchronous, the pipe it occupies, the view that issues it, and its throughput and latency in cycles.
+///
+anx nom Hold =
+    | Issue:  []
+    | Retire: [];
+
+anx nom Operand = [mem: Nat, by: View, lay: Nat, align: Nat, written: Bool, hold: Hold];
+anx lam operand (mem: Nat, by: View, lay align: Nat, written: Bool, hold: Hold): Operand = (mem, by, lay, align, written, hold) inj Operand;
+
+anx nom AtomSig = [n: Nat, ops: List n Operand, async: Bool, pipe: Nat, exec: View, tput lat: Nat];
+anx lam sync_atom {n: Nat} (ops: List n Operand, pipe: Nat, exec: View, tput lat: Nat): AtomSig = (n, ops, ff, pipe, exec, tput, lat) inj AtomSig;
+anx lam async_atom {n: Nat} (ops: List n Operand, pipe: Nat, exec: View, tput lat: Nat): AtomSig = (n, ops, tt, pipe, exec, tput, lat) inj AtomSig;
+///
+/// ### Target
+///
+/// `levels` lists the physical execution levels outermost first with the units each has per unit above, `stores` the storage levels, `atoms` the atom signatures, `pipes` the number of pipes.
+/// `rebalance` is the view at which registers can be moved between subgroups, if the target can.
+///
+anx nom Target = [nl: Nat, levels: List nl Nat, ns: Nat, stores: List ns Store, na: Nat, atoms: List na AtomSig, pipes: Nat, rebalance: option.Opt@View];
+anx lam target {nl ns na: Nat} (levels: List nl Nat, stores: List ns Store, atoms: List na AtomSig, pipes: Nat, rebalance: option.Opt@View): Target =
+    (nl, levels, ns, stores, na, atoms, pipes, rebalance) inj Target;
+///
+/// ## Queries
+///
+/// ### nodes, holes
+///
+/// The number of nodes of a schedule, counting every alternative of an `Either`, and one more than the largest size hole id in it (`0` without size holes).
+///
+lam nmax (a b: Nat): Nat = core.select (core.ncmp.l (a, b), b, a);
+
+lam size_holes (s: Size)@(core.pe.is_closed s): Nat =
+    match s with
+        | Lit _      => 0
+        | Hole k     => core.nat.add (k, 1)
+        | Mul (_, h) => core.nat.add (h, 1)
+        | Auto       => 0;
+
+lam part_holes {X: Nat} (p: Part X)@(core.pe.is_closed p): Nat =
+    match p with
+        | Tiles (n, tl) => vec.fold.l nmax (0, ‹i: n; size_holes ((at @n @(Tile X) (tl, i))#ts)›)
+        | Union (n, ps) => vec.fold.l nmax (0, ‹i: n; part_holes @X (at @n @(Part X) (ps, i))›);
+
+lam mode_holes (m: Mode)@(core.pe.is_closed m): Nat =
+    match m with
+        | Seq        => 0
+        | Par (_, u) => size_holes u;
+
+lam order_holes {X: Nat} (o: Order X)@(core.pe.is_closed o): Nat =
+    match o with
+        | Lex            => 0
+        | Swizzle (_, g) => size_holes g
+        | Hilbert        => 0;
+
+lam role_holes (r: Role): Nat = nmax (size_holes r#copies, size_holes r#regs);
+
+anx lam nodes {V X: Nat} (s: Sched (V, X))@(core.pe.is_closed s): Nat =
+    let sum = λ {k: Nat} (ss: List k (Sched (V, X))): Nat = vec.fold.l core.nat.add (0, ‹i: k; nodes @(V, X) (at @k @(Sched (V, X)) (ss, i))›);
+    match s with
+        | Block (n, ss)                   => sum @n ss
+        | Over (_, _, _, b)               => core.nat.add (1, nodes @(V, X) b)
+        | Lift _                          => 1
+        | Split _                         => 1
+        | Peel (_, _, _, b)               => core.nat.add (1, nodes @(V, X) b)
+        | Keep (_, _, _, _, _, b)         => core.nat.add (1, nodes @(V, X) b)
+        | Carry _                         => 1
+        | Atom _                          => 1
+        | Pipeline (_, _, _, n, ss, _, _) => core.nat.add (1, sum @n ss)
+        | Either (a, b)                   => core.nat.add (nodes @(V, X) a, nodes @(V, X) b)
+        | Hole                            => 0;
+
+anx lam holes {V X: Nat} (s: Sched (V, X))@(core.pe.is_closed s): Nat =
+    let max = λ {k: Nat} (ss: List k (Sched (V, X))): Nat = vec.fold.l nmax (0, ‹i: k; holes @(V, X) (at @k @(Sched (V, X)) (ss, i))›);
+    match s with
+        | Block (n, ss)                         => max @n ss
+        | Over (p, m, o, b)                     => nmax (nmax (part_holes @X p, mode_holes m), nmax (order_holes @X o, holes @(V, X) b))
+        | Lift _                                => 0
+        | Split (_, _, _, u)                    => size_holes u
+        | Peel (_, _, _, b)                     => holes @(V, X) b
+        | Keep (_, _, _, _, _, b)               => holes @(V, X) b
+        | Carry _                               => 0
+        | Atom _                                => 0
+        | Pipeline (_, ts, depth, n, ss, g, rs) =>
+            nmax (nmax (size_holes ts, size_holes depth), nmax (max @n ss, vec.fold.l nmax (0, ‹i: g; role_holes (at @g @Role (rs, i))›)))
+        | Either (a, b)                         => nmax (holes @(V, X) a, holes @(V, X) b)
+        | Hole                                  => 0;
+///
+/// ### store_of, atom_of
+///
+/// The storage level and the atom signature of a target with the given ids, and the fields that other components read.
+///
+anx lam store_of (t: Target, m: Nat): Store = at @(t#ns) @Store (t#stores, core.idx 0 (t#ns) m);
+anx lam atom_of (t: Target, k: Nat): AtomSig = at @(t#na) @AtomSig (t#atoms, core.idx 0 (t#na) k);
+anx lam store_bytes (s: Store): Nat = s#bytes;
+anx lam store_banks (s: Store): Nat = s#banks;
+anx lam atom_async (a: AtomSig): Bool = a#async;
+anx lam atom_exec (a: AtomSig): View = a#exec;
+anx lam atom_latency (a: AtomSig): Nat = a#lat;
+anx lam view_units (v: View): Nat = v#n;
+///
+/// ## Target Data
+///
+/// Each target names its ids in a module of its own; `0` units on a level means the launch decides.
+/// Throughputs are in hundredths of a cycle per instruction and latencies in cycles; both are rough until the cost model calibrates them.
+///
+/// ### avx512
+///
+/// One socket of `cores` Sapphire Rapids cores sharing `l3` bytes of L3: levels machine > core > lane.
+///
+pub mod avx512
+    pub let machine = 0;
+    pub let core = 1;
+    pub let lane = 2;
+    pub let reg = 0;
+    pub let l1 = 1;
+    pub let l2 = 2;
+    pub let l3 = 3;
+    pub let dram = 4;
+    pub let vfmadd231ps = 0;
+    pub let vbroadcastss = 1;
+    pub let vmovups_load = 2;
+    pub let vmovups_store = 3;
+    pub let fma_pipe = 0;
+    pub let load_pipe = 1;
+    pub let store_pipe = 2;
+    pub let plain = 0;
+    pub lam desc (cores l3: Nat): Target =
+        let one_core = view (core, 1);
+        let r = λ (written: Bool): Operand = operand (reg, one_core, plain, 64, written, Hold#Issue);
+        let m = λ (align: Nat, written: Bool): Operand = operand (l1, one_core, plain, align, written, Hold#Issue);
+        target (
+            list (1, cores, 16),
+            list (store (core, 2048, 64, 0), store (core, 49152, 64, 0), store (core, 2097152, 64, 0),
+                  store (machine, l3, 64, 0), store (machine, 0, 64, 0)),
+            list (sync_atom (list (r ff, r ff, r tt), fma_pipe, one_core, 50, 4),
+                  sync_atom (list (m (4, ff), r tt), load_pipe, one_core, 50, 5),
+                  sync_atom (list (m (64, ff), r tt), load_pipe, one_core, 50, 5),
+                  sync_atom (list (r ff, m (64, tt)), store_pipe, one_core, 100, 1)),
+            3, option.Opt#None);
+end
+
+
+///
+/// ### sm80
+///
+/// An Ampere GPU (A100) with `sms` SMs: levels grid > cta > thread.
+///
+pub mod sm80
+    pub let grid = 0;
+    pub let cta = 1;
+    pub let thread = 2;
+    pub let reg = 0;
+    pub let smem = 1;
+    pub let l2 = 2;
+    pub let global = 3;
+    pub let mma_m16n8k16 = 0;
+    pub let ldmatrix_x4 = 1;
+    pub let cp_async_16 = 2;
+    pub let shfl_xor = 3;
+    pub let tensor = 0;
+    pub let lsu = 1;
+    pub let alu = 2;
+    pub let plain = 0;
+    pub let mma_a = 1;
+    pub let mma_b = 2;
+    pub let mma_acc = 3;
+    pub let swizzled = 4;
+    pub lam desc (sms: Nat): Target =
+        let warp = view (thread, 32);
+        let lane = view (thread, 1);
+        target (
+            list (1, 0, 1024),
+            list (store (thread, 1020, 4, 0), store (cta, 166912, 128, 32), store (grid, 41943040, 128, 0), store (grid, 0, 32, 0)),
+            list (sync_atom (list (operand (reg, warp, mma_a, 4, ff, Hold#Issue), operand (reg, warp, mma_b, 4, ff, Hold#Issue),
+                                  operand (reg, warp, mma_acc, 4, tt, Hold#Issue)), tensor, warp, 400, 33),
+                  sync_atom (list (operand (smem, warp, swizzled, 16, ff, Hold#Issue), operand (reg, warp, mma_a, 4, tt, Hold#Issue)),
+                             lsu, warp, 100, 30),
+                  async_atom (list (operand (global, lane, plain, 16, ff, Hold#Issue), operand (smem, lane, plain, 16, tt, Hold#Retire)),
+                              lsu, lane, 100, 400),
+                  sync_atom (list (operand (reg, warp, plain, 4, ff, Hold#Issue), operand (reg, warp, plain, 4, tt, Hold#Issue)),
+                             lsu, warp, 200, 25)),
+            3, option.Opt#None);
+end
+

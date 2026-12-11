@@ -1,0 +1,29 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.4: Welder-style fusion of two GEMMs in shared memory, partitioned by the output.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (5, 4);
+let (m, n2, n1, k1) = (0_4, 1_4, 2_4, 3_4);
+let (mid, out) = (2_5, 4_5);
+let (reg, smem) = (sched.sm80.reg, sched.sm80.smem);
+let cta = sched.view (sched.sm80.cta, 1);
+let mma = sched.sm80.mma_m16n8k16;
+
+let gemm_gemm: S =
+    sched.over (sched.tiles (sched.list (sched.tile (m, sched.hole 0), sched.tile (n2, sched.hole 1))), sched.par (cta, sched.hole 2), sched.block (sched.list (
+        sched.carry (sched.one out, reg, n1),
+        sched.over (sched.tiles (sched.one (sched.tile (n1, sched.hole 3))), sched.seq, sched.block (sched.list (
+            sched.keep (sched.one mid, smem, sched.block (sched.list (
+                sched.carry (sched.one mid, reg, k1),
+                sched.over (sched.tiles (sched.one (sched.tile (k1, sched.hole 4))), sched.seq, sched.atom (mma, mid))))),
+            sched.atom (mma, out)))))));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 5;
+extern fun holes (): Nat = return (sched.holes gemm_gemm);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 8;
+extern fun nodes (): Nat = return (sched.nodes gemm_gemm);

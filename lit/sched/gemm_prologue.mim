@@ -1,0 +1,30 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// Design 09 §4.1: BLIS GEMM with the prologue `A' = relu(A·s + b)` fused into the pack of `A`.
+
+plugin core;
+plugin sched;
+
+let S = sched.Sched (6, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a1, b, c) = (3_6, 4_6, 5_6);
+let (reg, l2, l3) = (sched.avx512.reg, sched.avx512.l2, sched.avx512.l3);
+let at_core = sched.view (sched.avx512.core, 1);
+let vfmadd231ps = sched.avx512.vfmadd231ps;
+
+let micro: S = sched.over (sched.tiles (sched.list (sched.tile (n, sched.hole 3), sched.tile (m, sched.hole 4))), sched.seq, sched.block (sched.list (
+    sched.carry (sched.one c, reg, k),
+    sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (vfmadd231ps, c)))));
+let per_core: S = sched.over (sched.tiles (sched.one (sched.tile (m, sched.hole 2))), sched.par (at_core, sched.auto),
+    sched.block (sched.list (sched.keep (sched.one a1, l2, S#Hole), micro)));
+let gemm_prologue: S =
+    sched.over (sched.tiles (sched.one (sched.tile (n, sched.hole 0))), sched.seq,
+    sched.over (sched.tiles (sched.one (sched.tile (k, sched.hole 1))), sched.seq,
+    sched.block (sched.list (sched.keep (sched.one b, l3, S#Hole), per_core))));
+
+// CHECK: extern fun holes
+// CHECK-NEXT: return 5;
+extern fun holes (): Nat = return (sched.holes gemm_prologue);
+// CHECK: extern fun nodes
+// CHECK-NEXT: return 9;
+extern fun nodes (): Nat = return (sched.nodes gemm_prologue);
