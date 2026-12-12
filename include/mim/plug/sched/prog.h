@@ -46,6 +46,8 @@ struct Stmt {
     Ex lo, hi;
     Int step = 1;
     bool par = false, vec = false;
+    /// The depth of the pipeline the loop is, if it is one.
+    u64 ahead = 0;
     u64 at = 0, at_n = 0;
     std::vector<size_t> allocs;
     std::vector<Stmt> body;

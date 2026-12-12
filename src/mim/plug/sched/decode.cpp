@@ -142,11 +142,14 @@ NodeP node(const Def* d) {
             break;
         }
         case Sched_ctor::Pipeline: {
-            res->axis  = nat(f(7, 0));
-            res->ts    = size(f(7, 1));
+            res->kind  = Sched_ctor::Over;
             res->depth = size(f(7, 2));
+            res->tiles.push_back({nat(f(7, 0)), size(f(7, 1))});
+            auto block  = std::make_unique<Node>();
+            block->kind = Sched_ctor::Block;
             for (auto s : elems(f(7, 4), nat(f(7, 3))))
-                res->kids.push_back(node(s));
+                block->kids.push_back(node(s));
+            res->kids.push_back(std::move(block));
             break;
         }
         case Sched_ctor::Either: {

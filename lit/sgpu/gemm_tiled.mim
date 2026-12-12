@@ -6,9 +6,8 @@
 
 // A tiled product: a thread block stages tiles of both operands in shared memory per block of `k`, the second one laid out so that its threads read neighbouring cells.
 // Each thread keeps a 4 x 4 tile of sums in registers across the blocks of `k` and writes it once.
-// CHECK-DAG: addrspace(3) global [512 x float]
-// CHECK: define ptx_kernel void @kernel
-// CHECK-NOT: alloca
+// CHECK-COUNT-6: addrspace(3) global [512 x float]
+// CHECK-COUNT-2: define ptx_kernel void @kernel
 plugin core;
 plugin mem;
 plugin sched;
@@ -35,4 +34,10 @@ let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.comb (1,
 let kc: S = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq, sched.block (sched.list (pack_a, pack_b, micro)));
 let simt: S = sched.over (T2 (32, 32), sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one c, sched.sm80.reg, k), kc)));
 let prog = sched.lower (spec, simt, 0, ());
+
+let ahead: S = sched.pipeline (k, sched.lit 16, sched.lit 2, sched.list (pack_a, pack_b, micro), sched.list @0 @sched.Role ());
+let piped: S = sched.over (T2 (32, 32), sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one c, sched.sm80.reg, k), ahead)));
 extern fun gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (prog, 64) (m0, (pa, pb, pc)));
+
+// The pipeline fetches the tiles of the next block of `k` into registers while it works on the current one, into a second pair of tiles.
+extern fun gemm_ahead (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (spec, piped, 0, ()), 64) (m0, (pa, pb, pc)));

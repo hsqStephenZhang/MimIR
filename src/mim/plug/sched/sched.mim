@@ -607,6 +607,7 @@ end
 ///
 /// ### Ex, Sc, Bufs, Stmts
 ///
+/// A loop with `ahead` of 2 or more is a pipeline: what the head of its body stages for a step may be fetched while earlier steps run.
 /// A buffer with `own` other than 0 is dealt out among the executors of the parallel loops inside its scope: each of them reads and writes only `own` contiguous cells of its own.
 /// An index expression, a scalar, the buffers a scope allocates, and a statement followed by the rest of its block.
 /// `Shr` and `Mod` take a literal; `Op` applies an operator of `ops` to up to three scalars.
@@ -638,7 +639,7 @@ anx nom Bufs =
 
 anx nom Stmts =
     | Nil:   []
-    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, at units: Nat, allocs: Bufs, body next: Stmts]
+    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, at units ahead: Nat, allocs: Bufs, body next: Stmts]
     | When:  [len: Ex, body next: Stmts]
     | Init:  [buf cells comb: Nat, next: Stmts]
     | Store: [buf: Nat, idx: Ex, val: Sc, next: Stmts]
@@ -820,7 +821,7 @@ anx lam Launcher (sp nv nb: Nat): * = [mem.M sp, «nv; I64», «nb; FlatIn sp»,
 lam run {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launcher (sp, nv, nb)) (m: mem.M sp, vars: «nv; I64», bufs: «nb; FlatIn sp», s: Stmts)@(core.pe.is_closed s): mem.M sp =
     match s with
         | Nil => m
-        | For (v, lo, len, step, par, simd, _, _, allocs, body, next) =>
+        | For (v, lo, len, step, par, simd, _, _, _, allocs, body, next) =>
             let base = ex_eval @nv vars lo;
             let range = λ (from to: I64, m: mem.M sp): mem.M sp =
                 let (m, bufs) = allocate @(sp, nb) (m, bufs, allocs);
@@ -879,7 +880,7 @@ anx lam parts (p: Prog): [Nat, Nat, Nat, Bufs, Bufs, Stmts] = (p#nv, p#nb, p#np,
 /// The loop that heads the statements `s`: its variable, start, length, step and body, and what follows it.
 anx lam head (s: Stmts)@(core.pe.is_closed s): [v: Nat, lo len: Ex, step: I64, body next: Stmts] =
     match s with
-        | For (v, lo, len, step, _, _, _, _, _, body, next) => (v, lo, len, step, body, next)
+        | For (v, lo, len, step, _, _, _, _, _, _, body, next) => (v, lo, len, step, body, next)
         | Nil => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | When (_, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Init (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)

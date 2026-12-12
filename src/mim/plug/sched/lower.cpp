@@ -682,6 +682,7 @@ private:
             f.step = ts;
             f.par  = par;
             if (n.par) f.at = n.at, f.at_n = n.at_n;
+            if (n.depth.kind == Size_ctor::Lit) f.ahead = size_of(n.depth, holes_, {0, 1});
             out_.push_back(&f.body);
             if (par) alloc_.push_back(&f.allocs);
             steps_.push_back({t.d, ts, x.lo, par});
