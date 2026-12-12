@@ -21,7 +21,12 @@ enum class MathSpec : u64 {
     Fast   = 2,
 };
 
-inline constexpr u64 num_ops = 17;
+inline constexpr u64 op_select_nz = 17;
+inline constexpr u64 num_ops      = 18;
+
+/// Compares `got` against `want` under `spec`: matching NaNs and signed infinities agree, and signed zeros are
+/// distinguished only under `MathSpec::Strict`.
+bool math_spec_close(double got, double want, double tol, MathSpec spec);
 
 /// Parses `-X sched:math=torch|strict|fast`; defaults to `MathSpec::Torch`.
 MathSpec math_spec(const Driver& driver);
@@ -32,7 +37,7 @@ std::optional<MathSpec> math_spec_from_nat(nat_t n);
 math::Mode arith_mode(MathSpec spec);
 math::Mode trans_mode(MathSpec spec);
 math::Mode extrema_mode(MathSpec spec);
-bool       propagates_nan(MathSpec spec);
+bool propagates_nan(MathSpec spec);
 
 /// Thread-local active spec used by `ir::apply`, `ir::call`, and `ir::combine` during `evaluate`/`replay`.
 MathSpec active_math_spec();
@@ -46,7 +51,7 @@ struct ScopedMathSpec {
 };
 
 /// Single-definition evaluation and Mim emission of numbered operators (`sched.ops`).
-double     eval_op(u64 op, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
+double eval_op(u64 op, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
 const Def* emit_op(World& w, u64 op, MathSpec spec = MathSpec::Torch);
 
 /// Single-definition evaluation of reduction combiners (`sched.combs`).
@@ -54,7 +59,7 @@ double eval_identity(u64 comb);
 double eval_comb(u64 comb, double a, double b, MathSpec spec = MathSpec::Torch);
 
 /// Evaluates and rewrites `Call` function operators (`«3; F32» → F32`) under `spec`.
-double     eval_scalar(const Def* fn, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
+double eval_scalar(const Def* fn, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
 const Def* rewrite_fn(World& w, const Def* fn, MathSpec spec = MathSpec::Torch);
 
 } // namespace mim::plug::sched

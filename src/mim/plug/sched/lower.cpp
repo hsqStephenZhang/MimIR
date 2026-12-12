@@ -4,6 +4,7 @@
 #include <limits>
 #include <numeric>
 
+#include "mim/plug/sched/math_spec.h"
 #include "mim/plug/sched/prog.h"
 
 namespace mim::plug::sched::ir {
@@ -177,9 +178,11 @@ struct Bind {
     size_t lanes = 1, lane_axis = 0;
     mutable bool written = false;
     std::optional<size_t> ring;
-    Int ring_cap = 1;
-    bool raw     = false;
-    size_t sum   = 0;
+    Int ring_cap  = 1;
+    bool raw      = false;
+    bool centered = false;
+    size_t sum    = 0;
+    std::optional<size_t> cnt_buf;
     Ex count;
     /// The axis stored as panels of `panel_w`, the offset within a panel innermost; the other axes hold `panel_rest`
     /// cells.
@@ -384,9 +387,8 @@ private:
         auto mu = shift(u, q);
         auto n  = count(cst(Int(facts_.need[u])));
         auto s  = read(b->sum, q, false);
-        return op(ScK::Op, 2,
-                  {op(ScK::Op, 8, {x, op(ScK::Op, 1, {op(ScK::Op, 2, {mu, mu}), s})}),
-                   op(ScK::Op, 1, {n, op(ScK::Op, 1, {mu, mu})})});
+        auto mt = op(ScK::Op, 6, {s, n});
+        return op(ScK::Op, 2, {x, op(ScK::Op, 1, {n, op(ScK::Op, 11, {mt, mu})})});
     }
 
     Sc shift(size_t v, const std::vector<Ex>& q) {
@@ -409,45 +411,84 @@ private:
         auto b2 = std::ranges::find(group, rule.vs[1], &Bind::v);
         if (b1 == group.end() || b2 == group.end())
             throw Violation{std::format("the lifted v{} and v{} do not end together", rule.vs[0], rule.vs[1])};
-        auto& s1   = **b1;
-        auto& s2   = **b2;
+        auto& s1 = **b1;
+        auto& s2 = **b2;
+        if (!s1.written && !s2.written) return;
         auto& low1 = *bound_[s1.v][bound_[s1.v].size() - 2];
         auto& low2 = *bound_[s2.v][bound_[s2.v].size() - 2];
+        if (!low2.cnt_buf) {
+            size_t cb = prog_.bufs.size();
+            prog_.bufs.push_back({std::max<Int>(1, low2.cells), std::nullopt});
+            prog_.allocs.push_back(cb);
+            touched_.push_back(true);
+            Stmt init_cnt;
+            init_cnt.k    = StK::Init;
+            init_cnt.buf  = cb;
+            init_cnt.comb = 0;
+            prog_.body.insert(prog_.body.begin(), std::move(init_cnt));
+            low2.cnt_buf = cb;
+        }
+        touched_[*low2.cnt_buf] = true;
         std::vector<Ex> q(s2.box.size());
         nest(s2.box, 0, q, [&] {
-            auto sum = value(s1, cell(s1, q)), sq = value(s2, cell(s2, q));
-            if (!s2.raw) {
-                auto m = shift(s2.v, q);
+            auto c1 = cell(s1, q), c2 = cell(s2, q), l1 = cell(low1, q), l2 = cell(low2, q);
+            auto sb = value(s1, c1), m2b = value(s2, c2);
+            Sc nb;
+            if (s2.raw && s2.cnt_buf) {
+                nb = load(*s2.cnt_buf, c2);
+            } else {
                 if (!s2.count) throw Violation{"`welford` over several axes of unknown size is not lowered yet"};
-                auto n = count(s2.count);
-                sq     = op(ScK::Op, 8,
-                            {op(ScK::Op, 2, {sq, op(ScK::Op, 1, {op(ScK::Op, 2, {m, m}), sum})}),
-                             op(ScK::Op, 1, {n, op(ScK::Op, 1, {m, m})})});
+                nb = count(s2.count);
             }
-            store(low2, cell(low2, q), sq, true);
-            store(low1, cell(low1, q), sum, true);
+            auto mub = op(ScK::Op, 6, {sb, nb});
+            if (!s2.raw && !s2.centered) {
+                auto m = shift(s2.v, q);
+                m2b    = op(ScK::Op, 8,
+                            {m2b, op(ScK::Op, op_select_nz, {nb, op(ScK::Op, 1, {nb, op(ScK::Op, 11, {mub, m})})})});
+            }
+            auto sa   = value(low1, l1);
+            auto m2a  = value(low2, l2);
+            auto na   = load(*low2.cnt_buf, l2);
+            auto mua  = op(ScK::Op, 6, {sa, na});
+            auto p    = op(ScK::Op, 1, {na, nb});
+            auto w    = op(ScK::Op, 6, {p, op(ScK::Op, 2, {na, nb})});
+            auto corr = op(ScK::Op, op_select_nz, {p, op(ScK::Op, 1, {op(ScK::Op, 11, {mub, mua}), w})});
+            auto m2   = op(ScK::Op, 2, {op(ScK::Op, 2, {m2a, m2b}), corr});
+            store(low2, l2, m2, false);
+            store(low1, l1, sb, true);
+            Stmt cs;
+            cs.k    = StK::Store;
+            cs.buf  = *low2.cnt_buf;
+            cs.idx  = l2;
+            cs.val  = nb;
+            cs.acc  = true;
+            cs.comb = 0;
+            emit(std::move(cs));
         });
         low2.raw = true;
         low2.sum = s1.v;
     }
 
+    Sc eval_read(const Access& a, const std::vector<Ex>& p) {
+        std::vector<Ex> q;
+        for (size_t i = 0; i != a.idx.size(); ++i) {
+            const auto& c = a.idx[i];
+            Ex num        = cst(Int(c.shift));
+            for (auto t : c.terms)
+                num = add(num, mul(p[t.d], Int(t.c)));
+            q.push_back(sub(div(num, Int(c.den)), cst(a.pad ? Int(a.off[i]) : 0)));
+        }
+        auto x = read(a.v, q, a.pad, &a);
+        if (a.pad)
+            for (size_t i = 0; i != q.size(); ++i)
+                if (!within(a, i)) x = guard(q[i], spec_.ext[spec_.vals[a.v].dims[i]], std::move(x));
+        return x;
+    }
+
     Sc eval(size_t w, const std::vector<Ex>& p) {
         std::vector<Sc> args;
-        for (const auto& a : spec_.vals[w].reads) {
-            std::vector<Ex> q;
-            for (size_t i = 0; i != a.idx.size(); ++i) {
-                const auto& c = a.idx[i];
-                Ex num        = cst(Int(c.shift));
-                for (auto t : c.terms)
-                    num = add(num, mul(p[t.d], Int(t.c)));
-                q.push_back(sub(div(num, Int(c.den)), cst(a.pad ? Int(a.off[i]) : 0)));
-            }
-            auto x = read(a.v, q, a.pad, &a);
-            if (a.pad)
-                for (size_t i = 0; i != q.size(); ++i)
-                    if (!within(a, i)) x = guard(q[i], spec_.ext[spec_.vals[a.v].dims[i]], std::move(x));
-            args.push_back(std::move(x));
-        }
+        for (const auto& a : spec_.vals[w].reads)
+            args.push_back(eval_read(a, p));
         if (!spec_.vals[w].fn) return op(ScK::Op, spec_.vals[w].op, std::move(args));
         auto s  = std::make_shared<ScNode>();
         s->k    = ScK::Op;
@@ -483,7 +524,19 @@ private:
             throw Violation{std::format("an `atom` copies the input v{} where no `keep` holds it", w)};
         auto axes = val.dims;
         axes.insert(axes.end(), val.red.begin(), val.red.end());
-        const auto& b = *bound_[w].back();
+        auto& b                 = *bound_[w].back();
+        const Bind* welford_sum = nullptr;
+        if (b.kind == Kind::Carry && bound_[w].size() > 1 && b.count)
+            if (auto rule = lifted(w); rule && rule->law == 4 && rule->vs[1] == w) {
+                Ex ac = cst(1);
+                for (auto d : val.red)
+                    if (ac) ac = is_cst(ac) ? mul(sub(r[d].hi, r[d].lo), ac->c) : Ex{};
+                const auto* b1 = bound_[rule->vs[0]].back();
+                if (b1->written && same(ac, b.count) && same(b1->count, b.count)) {
+                    welford_sum = b1;
+                    b.centered  = true;
+                }
+            }
         SRs rs;
         for (auto d : axes)
             rs.push_back(r[d]);
@@ -494,7 +547,14 @@ private:
                 p[axes[i]] = ps[i];
             std::vector<Ex> q(ps.begin(), ps.begin() + val.dims.size());
             auto c = cell(b, q);
-            auto x = val.input ? input(w, q) : eval(w, p);
+            Sc x;
+            if (val.input)
+                x = input(w, q);
+            else if (welford_sum) {
+                auto mu = op(ScK::Op, 6, {value(*welford_sum, cell(*welford_sum, q)), count(b.count)});
+                x       = op(ScK::Op, 11, {eval_read(val.reads[0], p), std::move(mu)});
+            } else
+                x = eval(w, p);
             if (val.red.empty()) return store(b, c, x, false);
             if (b.lanes > 1) c = add(c, mul(mod(p[b.lane_axis], Int(b.lanes)), b.cells));
             store(b, c, x, true);
@@ -672,6 +732,10 @@ private:
             merge(*rule, group);
         for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
             auto& b = **it;
+            if (b.cnt_buf && !touched_[*b.cnt_buf]) {
+                std::erase(*alloc_.back(), *b.cnt_buf);
+                std::erase_if(*out_.back(), [&](const Stmt& s) { return s.k == StK::Init && s.buf == *b.cnt_buf; });
+            }
             bound_[b.v].pop_back();
             if (bound_[b.v].empty()) continue;
             if (b.kind == Kind::Carry && lifted(b.v)) continue;
@@ -706,7 +770,8 @@ private:
 
     void keep(const Node& n, std::span<const NodeP> rest, const SRs& r) {
         if (n.pre) {
-            if (n.lay.value_or(0) != 0) throw Violation{"`prepacked` in a layout is not lowered: a kernel takes its inputs in row-major order"};
+            if (n.lay.value_or(0) != 0)
+                throw Violation{"`prepacked` in a layout is not lowered: a kernel takes its inputs in row-major order"};
             return;
         }
         auto inner = keep_ranges(n, rest, r);
@@ -795,12 +860,21 @@ private:
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
             scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis));
-            bound_[v].push_back(scopes_.back().back().get());
-            init(*scopes_.back().back());
+            auto& b = *scopes_.back().back();
+            bound_[v].push_back(&b);
+            init(b);
+            if (auto rule = lifted(v); rule && rule->law == 4 && rule->vs[1] == v) {
+                b.cnt_buf = scratch(b.cells);
+                Stmt init_cnt;
+                init_cnt.k    = StK::Init;
+                init_cnt.buf  = *b.cnt_buf;
+                init_cnt.comb = 0;
+                emit(std::move(init_cnt));
+            }
             Ex points = cst(1);
             for (auto d : val.red)
                 if (points) points = is_cst(points) ? mul(sub(r[d].hi, r[d].lo), points->c) : Ex{};
-            scopes_.back().back()->count = points;
+            b.count = points;
         }
     }
 
@@ -935,7 +1009,10 @@ struct Machine {
         switch (s->k) {
             case ScK::Load: return at(s->buf, s->idx);
             case ScK::Ident: return identity(s->op);
-            case ScK::Count: return double(ex(s->idx));
+            case ScK::Count: {
+                auto n = ex(s->idx);
+                return active_math_spec() == MathSpec::Strict ? double(float(n)) : double(n);
+            }
             case ScK::Guard: {
                 auto x = sc(s->args[0]);
                 auto i = ex(s->idx);

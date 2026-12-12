@@ -1,11 +1,11 @@
 #include "mim/plug/sched/math_spec.h"
 
-#include <bit>
 #include <cmath>
+
+#include <bit>
 #include <format>
 #include <limits>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 
 #include <mim/driver.h>
@@ -52,15 +52,11 @@ double fast_min(double a, double b) {
 }
 
 // PyTorch's CPU kernels propagate NaN and leave the order of -0 and +0 open, which is `nsz`.
-double spec_max(double a, double b, MathSpec spec) {
-    return propagates_nan(spec) ? ieee754_max(a, b) : fast_max(a, b);
-}
+double spec_max(double a, double b, MathSpec spec) { return propagates_nan(spec) ? ieee754_max(a, b) : fast_max(a, b); }
 
-double spec_min(double a, double b, MathSpec spec) {
-    return propagates_nan(spec) ? ieee754_min(a, b) : fast_min(a, b);
-}
+double spec_min(double a, double b, MathSpec spec) { return propagates_nan(spec) ? ieee754_min(a, b) : fast_min(a, b); }
 
-enum class ExprK { Arg, Const, Add, Sub, Mul, Div, Max, Min, Exp, Tanh, Sqrt, Erf };
+enum class ExprK { Arg, Const, Add, Sub, Mul, Div, Max, Min, Exp, Tanh, Sqrt, Erf, Eq, Sel };
 
 struct Expr {
     ExprK k;
@@ -68,25 +64,26 @@ struct Expr {
     float val  = 0.0f;
     int a      = -1;
     int b      = -1;
+    int c      = -1;
 };
 
 struct OpTree {
     std::vector<Expr> nodes;
 
     int arg(size_t i) {
-        nodes.push_back({ExprK::Arg, i, 0.0f, -1, -1});
+        nodes.push_back({ExprK::Arg, i, 0.0f, -1, -1, -1});
         return int(nodes.size()) - 1;
     }
     int lit(float v) {
-        nodes.push_back({ExprK::Const, 0, v, -1, -1});
+        nodes.push_back({ExprK::Const, 0, v, -1, -1, -1});
         return int(nodes.size()) - 1;
     }
     int bin(ExprK k, int a, int b) {
-        nodes.push_back({k, 0, 0.0f, a, b});
+        nodes.push_back({k, 0, 0.0f, a, b, -1});
         return int(nodes.size()) - 1;
     }
     int un(ExprK k, int a) {
-        nodes.push_back({k, 0, 0.0f, a, -1});
+        nodes.push_back({k, 0, 0.0f, a, -1, -1});
         return int(nodes.size()) - 1;
     }
     int add(int a, int b) { return bin(ExprK::Add, a, b); }
@@ -94,6 +91,11 @@ struct OpTree {
     int mul(int a, int b) { return bin(ExprK::Mul, a, b); }
     int div(int a, int b) { return bin(ExprK::Div, a, b); }
     int max(int a, int b) { return bin(ExprK::Max, a, b); }
+    int eq(int a, int b) { return bin(ExprK::Eq, a, b); }
+    int sel(int cond, int t, int f) {
+        nodes.push_back({ExprK::Sel, 0, 0.0f, cond, t, f});
+        return int(nodes.size()) - 1;
+    }
     int exp(int a) { return un(ExprK::Exp, a); }
     int tanh(int a) { return un(ExprK::Tanh, a); }
     int sqrt(int a) { return un(ExprK::Sqrt, a); }
@@ -109,23 +111,31 @@ OpTree build_op(u64 op) {
 
     OpTree t;
     switch (op) {
-        case 0: t.arg(0); break; // copy
-        case 1: t.mul(t.arg(0), t.arg(1)); break; // mul
-        case 2: t.add(t.arg(0), t.arg(1)); break; // add
+        case 0: t.arg(0); break;                     // copy
+        case 1: t.mul(t.arg(0), t.arg(1)); break;    // mul
+        case 2: t.add(t.arg(0), t.arg(1)); break;    // add
         case 3: t.max(t.arg(0), t.lit(0.0f)); break; // relu
-        case 4: { // gelu_add: PyTorch default exact erf form
+        case 4: {                                    // gelu_add: PyTorch default exact erf form
             int v = t.add(t.arg(0), t.arg(1));
             int e = t.erf(t.mul(v, t.lit(kSqrt1_2)));
             t.mul(t.mul(t.lit(0.5f), v), t.add(t.lit(1.0f), e));
             break;
         }
-        case 5: t.exp(t.sub(t.arg(0), t.arg(1))); break; // exp_sub
-        case 6: t.div(t.arg(0), t.arg(1)); break; // div
+        case 5: { // exp_sub: (-inf, -inf) maps to +0.0 so fully masked online-softmax tiles do not produce NaN.
+            int x  = t.arg(0);
+            int y  = t.arg(1);
+            int e  = t.exp(t.sub(x, y));
+            int ni = t.lit(-std::numeric_limits<float>::infinity());
+            int in = t.sel(t.eq(y, ni), t.lit(0.0f), e);
+            t.sel(t.eq(x, ni), in, e);
+            break;
+        }
+        case 6: t.div(t.arg(0), t.arg(1)); break;                                      // div
         case 7: t.max(t.add(t.mul(t.arg(0), t.arg(1)), t.arg(2)), t.lit(0.0f)); break; // relu_fma
-        case 8: t.sub(t.arg(0), t.arg(1)); break; // sub
-        case 9: t.max(t.add(t.arg(0), t.arg(1)), t.lit(0.0f)); break; // relu_add
-        case 10: t.add(t.mul(t.arg(0), t.arg(1)), t.arg(2)); break; // fma
-        case 11: { // sq_sub
+        case 8: t.sub(t.arg(0), t.arg(1)); break;                                      // sub
+        case 9: t.max(t.add(t.arg(0), t.arg(1)), t.lit(0.0f)); break;                  // relu_add
+        case 10: t.add(t.mul(t.arg(0), t.arg(1)), t.arg(2)); break;                    // fma
+        case 11: {                                                                     // sq_sub
             int d = t.sub(t.arg(0), t.arg(1));
             t.mul(d, d);
             break;
@@ -135,9 +145,9 @@ OpTree build_op(u64 op) {
             t.div(t.lit(1.0f), t.sqrt(t.add(t.mul(x, x), t.lit(kEps))));
             break;
         }
-        case 13: t.mul(t.sub(t.arg(0), t.arg(1)), t.arg(2)); break; // sub_mul
+        case 13: t.mul(t.sub(t.arg(0), t.arg(1)), t.arg(2)); break;               // sub_mul
         case 14: t.div(t.lit(1.0f), t.sqrt(t.add(t.arg(0), t.lit(kEps)))); break; // rsqrt_eps
-        case 15: t.div(t.lit(1.0f), t.sqrt(t.add(t.arg(0), t.arg(1)))); break; // rsqrt_add
+        case 15: t.div(t.lit(1.0f), t.sqrt(t.add(t.arg(0), t.arg(1)))); break;    // rsqrt_add
         case 16: { // gelu_tanh_add: PyTorch approximate="tanh"
             int v    = t.add(t.arg(0), t.arg(1));
             int cube = t.mul(v, t.mul(v, v));
@@ -145,21 +155,51 @@ OpTree build_op(u64 op) {
             t.mul(t.mul(t.lit(0.5f), v), t.add(t.lit(1.0f), t.tanh(arg)));
             break;
         }
+        case op_select_nz: // (r0 == 0) ? +0.0 : r1, used to guard Chan et al. merge on empty counts.
+            t.sel(t.eq(t.arg(0), t.lit(0.0f)), t.lit(0.0f), t.arg(1));
+            break;
         default: throw ir::Violation{std::format("unknown operator {}", op)};
     }
     return t;
 }
 
+double eval_scalar_impl(const Def* d, Lam* lam, const std::vector<double>& r, MathSpec spec);
+
+bool eval_cond(const Def* d, Lam* lam, const std::vector<double>& r, MathSpec spec) {
+    if (auto l = Lit::isa(d)) return *l != 0;
+    if (auto c = Axm::isa<math::cmp>(d)) {
+        auto [x, y] = c->args<2>([&](const Def* o) { return eval_scalar_impl(o, lam, r, spec); });
+        auto bits   = fe::to_underlying(c.id());
+        if (std::isnan(x) || std::isnan(y)) return (bits & 8) != 0;
+        if (x > y) return (bits & 4) != 0;
+        if (x < y) return (bits & 2) != 0;
+        return (bits & 1) != 0;
+    }
+    throw ir::Violation{std::format("the reference interpreter cannot evaluate condition `{}`", d)};
+}
+
 double eval_scalar_impl(const Def* d, Lam* lam, const std::vector<double>& r, MathSpec spec) {
+    bool f32 = spec == MathSpec::Strict && math::isa_f(d->type()) == 32;
+    auto rnd = [&](double x) { return f32 ? double(float(x)) : x; };
+
     if (d == lam->var()) {
-        if (r.size() == 1) return r[0];
+        if (r.size() == 1) return rnd(r[0]);
     } else if (auto l = d->isa<Lit>()) {
         auto w = math::isa_f(l->type());
         if (w == 32) return double(std::bit_cast<float>(u32(l->get<u64>())));
         if (w == 64) return std::bit_cast<double>(l->get<u64>());
     } else if (auto ex = d->isa<Extract>(); ex && ex->tuple() == lam->var()) {
-        if (auto i = Lit::isa(ex->index()); i && *i < r.size()) return r[*i];
-    } else if (auto app = d->isa<App>(); app && app->callee()->isa_mut<Lam>() && app->callee()->as_mut<Lam>()->is_set()) {
+        if (auto i = Lit::isa(ex->index()); i && *i < r.size()) return rnd(r[*i]);
+    } else if (auto ex = d->isa<Extract>(); ex && ex->tuple()->isa<Tuple>()) {
+        auto tup = ex->tuple()->as<Tuple>();
+        if (auto i = Lit::isa(ex->index()); i && *i < tup->num_ops())
+            return eval_scalar_impl(tup->op(*i), lam, r, spec);
+        if (tup->num_ops() == 2) {
+            bool cond = eval_cond(ex->index(), lam, r, spec);
+            return eval_scalar_impl(tup->op(cond ? 1 : 0), lam, r, spec);
+        }
+    } else if (auto app = d->isa<App>();
+               app && app->callee()->isa_mut<Lam>() && app->callee()->as_mut<Lam>()->is_set()) {
         auto f = app->callee()->as_mut<Lam>();
         std::vector<double> args;
         for (auto a : app->args())
@@ -167,6 +207,16 @@ double eval_scalar_impl(const Def* d, Lam* lam, const std::vector<double>& r, Ma
         return eval_scalar_impl(f->body(), f, args, spec);
     } else if (auto a = Axm::isa<math::arith>(d)) {
         auto [x, y] = a->args<2>([&](const Def* o) { return eval_scalar_impl(o, lam, r, spec); });
+        if (f32) {
+            float fx = float(x), fy = float(y);
+            switch (a.id()) {
+                case math::arith::add: return double(fx + fy);
+                case math::arith::sub: return double(fx - fy);
+                case math::arith::mul: return double(fx * fy);
+                case math::arith::div: return double(fx / fy);
+                case math::arith::rem: return double(std::fmodf(fx, fy));
+            }
+        }
         switch (a.id()) {
             case math::arith::add: return x + y;
             case math::arith::sub: return x - y;
@@ -177,42 +227,40 @@ double eval_scalar_impl(const Def* d, Lam* lam, const std::vector<double>& r, Ma
     } else if (auto e = Axm::isa<math::extrema>(d)) {
         auto [x, y] = e->args<2>([&](const Def* o) { return eval_scalar_impl(o, lam, r, spec); });
         bool is_min = e.id() == math::extrema::fmin || e.id() == math::extrema::ieee754min;
-        return is_min ? spec_min(x, y, spec) : spec_max(x, y, spec);
+        return rnd(is_min ? spec_min(rnd(x), rnd(y), spec) : spec_max(rnd(x), rnd(y), spec));
     } else if (auto e = Axm::isa<math::exp>(d)) {
         auto x = eval_scalar_impl(e->arg(), lam, r, spec);
         switch (e.id()) {
-            case math::exp::exp: return std::exp(x);
-            case math::exp::exp2: return std::exp2(x);
-            case math::exp::log: return std::log(x);
-            case math::exp::log2: return std::log2(x);
+            case math::exp::exp: return f32 ? double(std::expf(float(x))) : std::exp(x);
+            case math::exp::exp2: return f32 ? double(std::exp2f(float(x))) : std::exp2(x);
+            case math::exp::log: return f32 ? double(std::logf(float(x))) : std::log(x);
+            case math::exp::log2: return f32 ? double(std::log2f(float(x))) : std::log2(x);
             default: break;
         }
     } else if (auto t = Axm::isa<math::tri>(d)) {
         auto x = eval_scalar_impl(t->arg(), lam, r, spec);
         switch (t.id()) {
-            case math::tri::tanh: return std::tanh(x);
-            case math::tri::sin: return std::sin(x);
-            case math::tri::cos: return std::cos(x);
+            case math::tri::tanh: return f32 ? double(std::tanhf(float(x))) : std::tanh(x);
+            case math::tri::sin: return f32 ? double(std::sinf(float(x))) : std::sin(x);
+            case math::tri::cos: return f32 ? double(std::cosf(float(x))) : std::cos(x);
             default: break;
         }
     } else if (auto q = Axm::isa<math::rt>(d)) {
         auto x = eval_scalar_impl(q->arg(), lam, r, spec);
-        return q.id() == math::rt::sq ? std::sqrt(x) : std::cbrt(x);
+        if (q.id() == math::rt::sq) return f32 ? double(std::sqrtf(float(x))) : std::sqrt(x);
+        return f32 ? double(std::cbrtf(float(x))) : std::cbrt(x);
     } else if (auto f = Axm::isa<math::er>(d)) {
         auto x = eval_scalar_impl(f->arg(), lam, r, spec);
-        return f.id() == math::er::f ? std::erf(x) : std::erfc(x);
+        if (f.id() == math::er::f) return f32 ? double(std::erff(float(x))) : std::erf(x);
+        return f32 ? double(std::erfcf(float(x))) : std::erfc(x);
     } else if (auto b = Axm::isa<math::abs>(d)) {
-        return std::abs(eval_scalar_impl(b->arg(), lam, r, spec));
+        auto x = eval_scalar_impl(b->arg(), lam, r, spec);
+        return f32 ? double(std::fabsf(float(x))) : std::abs(x);
     }
     throw ir::Violation{std::format("the reference interpreter cannot evaluate `{}` in an operator", d)};
 }
 
-const Def* rewrite_expr(World& w,
-                        const Def* d,
-                        Lam* lam,
-                        const Def* cur_arg,
-                        MathSpec spec,
-                        std::unordered_map<const Def*, const Def*>& memo) {
+const Def* rewrite_expr(World& w, const Def* d, Lam* lam, const Def* cur_arg, MathSpec spec, DefMap<const Def*>& memo) {
     if (d == lam->var()) return cur_arg;
     if (auto it = memo.find(d); it != memo.end()) return it->second;
 
@@ -225,7 +273,7 @@ const Def* rewrite_expr(World& w,
                app && app->callee()->isa_mut<Lam>() && app->callee()->as_mut<Lam>()->is_set()) {
         auto f     = app->callee()->as_mut<Lam>();
         auto f_arg = rw(app->arg());
-        std::unordered_map<const Def*, const Def*> inner;
+        DefMap<const Def*> inner;
         res = rewrite_expr(w, f->body(), f, f_arg, spec, inner);
     } else if (auto a = Axm::isa<math::arith>(d)) {
         auto [x, y] = a->args<2>(rw);
@@ -236,6 +284,9 @@ const Def* rewrite_expr(World& w,
         auto id     = propagates_nan(spec) ? (is_min ? math::extrema::ieee754min : math::extrema::ieee754max)
                                            : (is_min ? math::extrema::fmin : math::extrema::fmax);
         res         = w.call(id, math::mode(w, extrema_mode(spec)), Defs{x, y});
+    } else if (auto c = Axm::isa<math::cmp>(d)) {
+        auto [x, y] = c->args<2>(rw);
+        res         = w.call(c.id(), math::mode(w, math::Mode::none), Defs{x, y});
     } else if (auto e = Axm::isa<math::exp>(d)) {
         res = w.call(e.id(), math::mode(w, trans_mode(spec)), rw(e->arg()));
     } else if (auto f = Axm::isa<math::er>(d)) {
@@ -325,8 +376,18 @@ ScopedMathSpec::ScopedMathSpec(MathSpec ms)
 
 ScopedMathSpec::~ScopedMathSpec() { tls_math_spec = prev; }
 
+bool math_spec_close(double got, double want, double tol, MathSpec spec) {
+    if (std::isnan(want)) return std::isnan(got);
+    if (std::isnan(got)) return false;
+    if (std::isinf(want) || std::isinf(got))
+        return std::isinf(want) && std::isinf(got) && std::signbit(got) == std::signbit(want);
+    if (want == 0.0 && got == 0.0) return spec != MathSpec::Strict || std::signbit(got) == std::signbit(want);
+    return std::abs(got - want) <= tol;
+}
+
 double eval_op(u64 op, const std::vector<double>& r, MathSpec spec) {
     auto tree = build_op(op);
+    bool f32  = spec == MathSpec::Strict;
     std::vector<double> vals(tree.nodes.size());
     for (size_t i = 0; i != tree.nodes.size(); ++i) {
         const auto& n = tree.nodes[i];
@@ -334,31 +395,34 @@ double eval_op(u64 op, const std::vector<double>& r, MathSpec spec) {
             case ExprK::Arg:
                 if (n.idx >= r.size())
                     throw ir::Violation{std::format("operator {} reads more operands than the value has", op)};
-                vals[i] = r[n.idx];
+                vals[i] = f32 ? double(float(r[n.idx])) : r[n.idx];
                 break;
             case ExprK::Const: vals[i] = double(n.val); break;
-            case ExprK::Add: vals[i] = vals[n.a] + vals[n.b]; break;
-            case ExprK::Sub: vals[i] = vals[n.a] - vals[n.b]; break;
-            case ExprK::Mul: vals[i] = vals[n.a] * vals[n.b]; break;
-            case ExprK::Div: vals[i] = vals[n.a] / vals[n.b]; break;
+            case ExprK::Add: vals[i] = f32 ? double(float(vals[n.a]) + float(vals[n.b])) : vals[n.a] + vals[n.b]; break;
+            case ExprK::Sub: vals[i] = f32 ? double(float(vals[n.a]) - float(vals[n.b])) : vals[n.a] - vals[n.b]; break;
+            case ExprK::Mul: vals[i] = f32 ? double(float(vals[n.a]) * float(vals[n.b])) : vals[n.a] * vals[n.b]; break;
+            case ExprK::Div: vals[i] = f32 ? double(float(vals[n.a]) / float(vals[n.b])) : vals[n.a] / vals[n.b]; break;
             case ExprK::Max: vals[i] = spec_max(vals[n.a], vals[n.b], spec); break;
             case ExprK::Min: vals[i] = spec_min(vals[n.a], vals[n.b], spec); break;
-            case ExprK::Exp: vals[i] = std::exp(vals[n.a]); break;
-            case ExprK::Tanh: vals[i] = std::tanh(vals[n.a]); break;
-            case ExprK::Sqrt: vals[i] = std::sqrt(vals[n.a]); break;
-            case ExprK::Erf: vals[i] = std::erf(vals[n.a]); break;
+            case ExprK::Exp: vals[i] = f32 ? double(std::expf(float(vals[n.a]))) : std::exp(vals[n.a]); break;
+            case ExprK::Tanh: vals[i] = f32 ? double(std::tanhf(float(vals[n.a]))) : std::tanh(vals[n.a]); break;
+            case ExprK::Sqrt: vals[i] = f32 ? double(std::sqrtf(float(vals[n.a]))) : std::sqrt(vals[n.a]); break;
+            case ExprK::Erf: vals[i] = f32 ? double(std::erff(float(vals[n.a]))) : std::erf(vals[n.a]); break;
+            case ExprK::Eq: vals[i] = (vals[n.a] == vals[n.b]) ? 1.0 : 0.0; break;
+            case ExprK::Sel: vals[i] = vals[n.a] != 0.0 ? vals[n.b] : vals[n.c]; break;
         }
     }
     return vals.back();
 }
 
 const Def* emit_op(World& w, u64 op, MathSpec spec) {
-    auto tree = build_op(op);
-    auto f32  = w.annex<math::F32>();
-    auto lam  = w.mut_lam(w.arr(3, f32), f32);
-    auto am   = math::mode(w, arith_mode(spec));
-    auto tm   = math::mode(w, trans_mode(spec));
-    auto em   = math::mode(w, extrema_mode(spec));
+    auto tree   = build_op(op);
+    auto f32    = w.annex<math::F32>();
+    auto lam    = w.mut_lam(w.arr(3, f32), f32);
+    auto am     = math::mode(w, arith_mode(spec));
+    auto tm     = math::mode(w, trans_mode(spec));
+    auto em     = math::mode(w, extrema_mode(spec));
+    auto cm     = math::mode(w, math::Mode::none);
     auto max_id = propagates_nan(spec) ? math::extrema::ieee754max : math::extrema::fmax;
     auto min_id = propagates_nan(spec) ? math::extrema::ieee754min : math::extrema::fmin;
 
@@ -378,6 +442,8 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
             case ExprK::Tanh: vals[i] = w.call(math::tri::tanh, tm, vals[n.a]); break;
             case ExprK::Sqrt: vals[i] = w.call(math::rt::sq, tm, vals[n.a]); break;
             case ExprK::Erf: vals[i] = w.call(math::er::f, tm, vals[n.a]); break;
+            case ExprK::Eq: vals[i] = w.call(math::cmp::e, cm, Defs{vals[n.a], vals[n.b]}); break;
+            case ExprK::Sel: vals[i] = w.extract(w.tuple({vals[n.c], vals[n.b]}), vals[n.a]); break;
         }
     }
     lam->set(true, vals.back());
@@ -386,7 +452,13 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
 
 double eval_identity(u64 comb) { return comb == 1 ? -std::numeric_limits<double>::infinity() : 0.0; }
 
-double eval_comb(u64 comb, double a, double b, MathSpec spec) { return comb == 1 ? spec_max(a, b, spec) : a + b; }
+double eval_comb(u64 comb, double a, double b, MathSpec spec) {
+    if (spec == MathSpec::Strict) {
+        float fa = float(a), fb = float(b);
+        return comb == 1 ? double(ieee754_max(fa, fb)) : double(fa + fb);
+    }
+    return comb == 1 ? spec_max(a, b, spec) : a + b;
+}
 
 double eval_scalar(const Def* fn, const std::vector<double>& r, MathSpec spec) {
     auto lam = fn->isa_mut<Lam>();
@@ -399,7 +471,7 @@ const Def* rewrite_fn(World& w, const Def* fn, MathSpec spec) {
     if (!lam || !lam->is_set()) return fn;
     auto f32 = w.annex<math::F32>();
     auto out = w.mut_lam(w.arr(3, f32), f32);
-    std::unordered_map<const Def*, const Def*> memo;
+    DefMap<const Def*> memo;
     out->set(true, rewrite_expr(w, lam->body(), lam, out->var(), spec, memo));
     return out;
 }

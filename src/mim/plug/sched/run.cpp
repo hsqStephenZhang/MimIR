@@ -86,9 +86,10 @@ struct Binding {
     std::vector<u64> cnt, owner;
     std::vector<char> done;
     u64 need = 1;
-    /// A Welford sum of squares holds `Σ x²` until it is read; `sum` is the value of its `Σ x`.
-    bool raw   = false;
-    size_t sum = 0;
+    /// A Welford sum of squares holds centered `M2 = Σ (x − μ_true)²`; `sum` is the value of its `Σ x`.
+    bool raw      = false;
+    bool centered = false;
+    size_t sum    = 0;
 };
 
 /// The values a `Lift` rewrites: the first is the running maximum, the others are sums weighted by `exp(x - max)`.
@@ -158,8 +159,8 @@ public:
                 break;
             case Sched_ctor::Lift:
                 if (n.law != 3 && n.law != 4 && n.law != 5)
-                    throw Violation{
-                        std::format("`lift` by law {} is not executed yet; only `online_softmax` and `welford`", n.law)};
+                    throw Violation{std::format(
+                        "`lift` by law {} is not executed yet; only `online_softmax` and `welford`", n.law)};
                 if (n.law == 4) moments(n.vs);
                 lifts_.back().push_back({n.vs, n.law});
                 break;
@@ -169,16 +170,17 @@ public:
     }
 
     void check() const {
+        auto spec = active_math_spec();
         for (auto o : spec_.outs) {
             const auto& b = *globals_[global_index(o)];
             double scale  = 1;
             for (auto x : ref_[o])
-                scale = std::max(scale, std::abs(x));
+                if (std::isfinite(x)) scale = std::max(scale, std::abs(x));
             for (size_t c = 0; c != b.cells.size(); ++c) {
                 if (!complete(b, c))
                     throw Violation{std::format("output v{} at {} is never completed", o, show(b.cells.coord(c)))};
                 auto got = value(b, c), want = ref_[o][c];
-                if (!(std::abs(got - want) <= 1e-9 * scale))
+                if (!math_spec_close(got, want, 1e-9 * scale, spec))
                     throw Violation{std::format("output v{} at {} is {} where the specification gives {}", o,
                                                 show(b.cells.coord(c)), got, want)};
             }
@@ -237,8 +239,7 @@ private:
         auto& slot = b.val[lane * b.cells.size() + c];
         slot       = combine(spec_.vals[b.v].comb, slot, x);
         b.cnt[c] += count;
-        if (b.cnt[c] > b.need)
-            throw Violation{std::format("v{} at {} receives a contribution twice", b.v, show(q))};
+        if (b.cnt[c] > b.need) throw Violation{std::format("v{} at {} receives a contribution twice", b.v, show(q))};
     }
 
     double read(size_t u, const Point& q) {
@@ -269,17 +270,20 @@ private:
         return ref_[u][c];
     }
 
+    double eval_read(const Access& a, const Point& p) {
+        Point q;
+        bool in = true;
+        for (size_t i = 0; i != a.idx.size(); ++i) {
+            q.push_back(index(a.idx[i], p) - (a.pad ? Int(a.off[i]) : 0));
+            in &= q[i] >= 0 && q[i] < Int(spec_.ext[spec_.vals[a.v].dims[i]]);
+        }
+        return a.pad && !in ? 0.0 : read(a.v, q);
+    }
+
     double eval(size_t w, const Point& p) {
         std::vector<double> r;
-        for (const auto& a : spec_.vals[w].reads) {
-            Point q;
-            bool in = true;
-            for (size_t i = 0; i != a.idx.size(); ++i) {
-                q.push_back(index(a.idx[i], p) - (a.pad ? Int(a.off[i]) : 0));
-                in &= q[i] >= 0 && q[i] < Int(spec_.ext[spec_.vals[a.v].dims[i]]);
-            }
-            r.push_back(a.pad && !in ? 0.0 : read(a.v, q));
-        }
+        for (const auto& a : spec_.vals[w].reads)
+            r.push_back(eval_read(a, p));
         return spec_.vals[w].fn ? call(spec_.vals[w].fn, r) : apply(spec_.vals[w].op, r);
     }
 
@@ -291,7 +295,14 @@ private:
         axes.insert(axes.end(), val.red.begin(), val.red.end());
         for (auto d : axes)
             if (r[d].empty()) return;
-        auto& b = *bound_[w].back();
+        auto& b                    = *bound_[w].back();
+        const Binding* welford_sum = nullptr;
+        u64 tile_n                 = 1;
+        for (auto d : val.red)
+            tile_n *= u64(r[d].hi - r[d].lo);
+        if (b.kind == Kind::Carry && bound_[w].size() > 1)
+            if (auto rule = lifted(w); rule && rule->law == 4 && rule->vs[1] == w)
+                welford_sum = bound_[rule->vs[0]].back();
         Point p(r.size(), 0);
         for (auto d : axes)
             p[d] = r[d].lo;
@@ -303,7 +314,16 @@ private:
                 throw Violation{
                     std::format("v{} is computed at {} outside the box its `{}` holds", w, show(q), name(b.kind))};
             auto c = b.cells.at(q);
-            auto x = val.input ? input(w, q) : eval(w, p);
+            double x;
+            if (val.input)
+                x = input(w, q);
+            else if (welford_sum && welford_sum->cells.contains(q)
+                     && welford_sum->cnt[welford_sum->cells.at(q)] == tile_n) {
+                auto mu    = apply(6, {value(*welford_sum, welford_sum->cells.at(q)), double(tile_n)});
+                x          = apply(11, {eval_read(val.reads[0], p), mu});
+                b.centered = true;
+            } else
+                x = eval(w, p);
             if (val.red.empty()) {
                 stamp(b, c, q);
                 b.val[c]  = x;
@@ -359,8 +379,8 @@ private:
         if (vs.size() != 2) throw Violation{"`lift` by `welford` takes the sum and the sum of squared deviations"};
         const auto& s1 = spec_.vals[vs[0]];
         const auto& s2 = spec_.vals[vs[1]];
-        if (s1.input || s2.input || s1.fn || s2.fn || s1.op != 0 || s2.op != 11 || s1.comb != 0 || s2.comb != 0 || s1.dims != s2.dims
-            || s1.red != s2.red || s1.reads[0].v != s2.reads[0].v)
+        if (s1.input || s2.input || s1.fn || s2.fn || s1.op != 0 || s2.op != 11 || s1.comb != 0 || s2.comb != 0
+            || s1.dims != s2.dims || s1.red != s2.red || s1.reads[0].v != s2.reads[0].v)
             throw Violation{std::format("`welford` does not match v{} and v{}", vs[0], vs[1])};
     }
 
@@ -376,13 +396,15 @@ private:
         return read(val.reads[1].v, at);
     }
 
-    /// `Σ (x − μ)² = Σ x² − 2μ·Σ x + n·μ²`.
+    /// `Σ (x − μ)² = M2 + n·(μ_true − μ)²`, adding only a non-negative shift correction.
     double settled(const Binding& b, size_t c, const Point& q) {
         auto mu = shift(b.v, q);
-        return value(b, c) - 2 * mu * read(b.sum, q) + double(b.cnt[c]) * mu * mu;
+        auto n  = double(b.cnt[c]);
+        auto mt = apply(6, {read(b.sum, q), n});
+        return apply(2, {value(b, c), apply(1, {n, apply(11, {mt, mu})})});
     }
 
-    /// A tile's `Σ (x − m)²` around its own `m` enters the state below as `Σ x²`.
+    /// Merges centered tile moments via Chan et al.: `M2 = M2_a + M2_b + δ²·n_a·n_b/(n_a + n_b)`.
     void merge_moments(const LiftRule& rule, const std::vector<Binding*>& group) {
         auto b1 = std::ranges::find(group, rule.vs[0], &Binding::v);
         auto b2 = std::ranges::find(group, rule.vs[1], &Binding::v);
@@ -397,14 +419,23 @@ private:
             auto q = s2.cells.coord(c);
             if (!low1.cells.contains(q) || !low2.cells.contains(q))
                 throw Violation{std::format("the lifted v{} leaves {} outside the box below it", s2.v, show(q))};
-            auto n = double(s2.cnt[c]), sum = value(s1, c), sq = value(s2, c);
-            if (!s2.raw) {
+            auto nb = double(s2.cnt[c]);
+            auto sb = value(s1, c), m2b = value(s2, c);
+            auto mub = apply(6, {sb, nb});
+            if (!s2.raw && !s2.centered) {
                 auto m = shift(s2.v, q);
-                sq += 2 * m * sum - n * m * m;
+                m2b    = apply(8, {m2b, apply(op_select_nz, {nb, apply(1, {nb, apply(11, {mub, m})})})});
             }
-            auto lc = low2.cells.at(q);
+            auto lc   = low2.cells.at(q);
+            auto na   = double(low2.cnt[lc]);
+            auto sa   = value(low1, low1.cells.at(q));
+            auto m2a  = value(low2, lc);
+            auto mua  = apply(6, {sa, na});
+            auto p    = apply(1, {na, nb});
+            auto w    = apply(6, {p, apply(2, {na, nb})});
+            auto corr = apply(op_select_nz, {p, apply(1, {apply(11, {mub, mua}), w})});
             stamp(low2, lc, q);
-            low2.val[lc] += sq;
+            low2.val[lc] = apply(2, {apply(2, {m2a, m2b}), corr});
             low2.cnt[lc] += s2.cnt[c];
             low2.raw = true;
             low2.sum = s1.v;
@@ -447,9 +478,10 @@ private:
                 if (!low.cells.contains(q) || !lm.cells.contains(qm))
                     throw Violation{std::format("the lifted v{} leaves {} outside the box below it", b->v, show(q))};
                 auto lc = low.cells.at(q), mc = lm.cells.at(qm);
-                auto m_old = value(lm, mc), m_loc = value(bm, bm.cells.at(qm)), m_new = std::max(m_old, m_loc);
+                auto m_old = value(lm, mc), m_loc = value(bm, bm.cells.at(qm)), m_new = combine(1, m_old, m_loc);
+                auto keep = apply(5, {m_old, m_new}), join = apply(5, {m_loc, m_new});
                 stamp(low, lc, q);
-                low.val[lc] = low.val[lc] * std::exp(m_old - m_new) + value(*b, c) * std::exp(m_loc - m_new);
+                low.val[lc] = apply(10, {value(low, lc), keep, apply(1, {value(*b, c), join})});
                 low.cnt[lc] += b->cnt[c];
             }
         }
@@ -511,7 +543,8 @@ private:
         close();
     }
 
-    /// Where the cells a ring already holds end along its axis: the previous step held a box that differs along that axis only.
+    /// Where the cells a ring already holds end along its axis: the previous step held a box that differs along that
+    /// axis only.
     std::optional<Int> retained(const Node& n, std::span<const NodeP> rest, const Ranges& inner) {
         auto s = size_t(*n.slide);
         for (auto v : n.vs)
@@ -637,6 +670,7 @@ std::vector<std::vector<double>> evaluate(const Spec& spec, MathSpec ms) {
             for (auto& x : out) {
                 seed = seed * 6364136223846793005ull + 1442695040888963407ull;
                 x    = double(seed >> 11) / double(1ull << 53) * 2 - 1;
+                if (ms == MathSpec::Strict) x = double(float(x));
             }
             res.push_back(std::move(out));
             continue;
@@ -684,14 +718,16 @@ std::vector<std::vector<double>> evaluate(const Spec& spec, MathSpec ms) {
 namespace {
 
 void agree(const Spec& spec, const std::vector<std::vector<double>>& ref, const std::vector<std::vector<double>>& got) {
+    auto ms = active_math_spec();
     for (auto o : spec.outs) {
         double scale = 1;
         for (auto x : ref[o])
-            scale = std::max(scale, std::abs(x));
+            if (std::isfinite(x)) scale = std::max(scale, std::abs(x));
         for (size_t c = 0; c != ref[o].size(); ++c)
-            if (!(std::abs(got[o][c] - ref[o][c]) <= 1e-9 * scale))
+            if (!math_spec_close(got[o][c], ref[o][c], 1e-9 * scale, ms))
                 throw Violation{std::format("the loop program gives output v{} cell {} as {} where the specification "
-                                            "gives {}", o, c, got[o][c], ref[o][c])};
+                                            "gives {}",
+                                            o, c, got[o][c], ref[o][c])};
     }
 }
 

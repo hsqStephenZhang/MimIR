@@ -1,5 +1,6 @@
-#include <algorithm>
 #include <cmath>
+
+#include <algorithm>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -8,10 +9,12 @@
 
 #include <mim/driver.h>
 #include <mim/lam.h>
+
 #include <mim/ast/parser.h>
 
 #include <mim/plug/math/math.h>
 #include <mim/plug/sched/math_spec.h>
+#include <mim/plug/sched/prog.h>
 #include <mim/plug/sched/run.h>
 
 using namespace mim::plug::sched::ir;
@@ -37,9 +40,19 @@ NodeP atom(size_t v) {
     return n;
 }
 
-NodeP carry(size_t v, size_t axis) {
+NodeP carry(std::vector<size_t> vs, size_t axis) {
     auto n  = node(sched::Sched_ctor::Carry);
-    n->vs   = {v};
+    n->vs   = std::move(vs);
+    n->axis = axis;
+    return n;
+}
+
+NodeP carry(size_t v, size_t axis) { return carry(std::vector<size_t>{v}, axis); }
+
+NodeP lift(std::vector<size_t> vs, u64 law, size_t axis) {
+    auto n  = node(sched::Sched_ctor::Lift);
+    n->vs   = std::move(vs);
+    n->law  = law;
     n->axis = axis;
     return n;
 }
@@ -249,7 +262,8 @@ TEST_CASE("sched R: rejections") {
     CHECK(rejection(spec, *hollow) == "the producer of the `keep` of v2 leaves (0, 0) incomplete");
 
     CHECK(rejection(spec, *block()) == "output v3 at (0, 0) is never completed");
-    CHECK(rejection(spec, *node(sched::Sched_ctor::Lift)) == "`lift` by law 0 is not executed yet; only `online_softmax` and `welford`");
+    CHECK(rejection(spec, *node(sched::Sched_ctor::Lift))
+          == "`lift` by law 0 is not executed yet; only `online_softmax` and `welford`");
 
     // The race needs two tiles: a `par` over one tile of k is fine.
     auto one = over({{0, lit(4)}, {1, lit(4)}}, block(over({{2, lit(4)}}, atom(2), true), relu()));
@@ -285,13 +299,12 @@ TEST_CASE("sched math_spec: single definition agrees between eval_op, emit_op, a
     load_math_plugin(driver);
     auto& w = driver.world();
 
-    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double qnan                             = std::numeric_limits<double>::quiet_NaN();
+    const double ninf                             = -std::numeric_limits<double>::infinity();
+    const double pinf                             = std::numeric_limits<double>::infinity();
     const std::vector<std::vector<double>> inputs = {
-        {0.7, 0.3, -0.4},
-        {4.0, 0.25, 1.5},
-        {-0.0, 0.0, 0.5},
-        {qnan, 0.5, 1.0},
-        {0.5, qnan, 1.0},
+        {0.7, 0.3, -0.4}, {4.0, 0.25, 1.5}, {-0.0, 0.0, 0.5},  {0.0, qnan, 1.0},
+        {qnan, 0.5, 1.0}, {0.5, qnan, 1.0}, {ninf, ninf, 0.0}, {pinf, pinf, 0.0},
     };
 
     for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict, sched::MathSpec::Fast}) {
@@ -316,8 +329,10 @@ TEST_CASE("sched math_spec: single definition agrees between eval_op, emit_op, a
     CHECK(std::abs(ref_erf - ref_tanh) > 1e-4);
 
     // True LayerNorm rsqrt(var + 1e-5) (op 14) on var = 4 gives ~0.5, not rsqrt_sq's ~0.25.
-    CHECK(sched::eval_op(14, {4.0, 0.0, 0.0}, sched::MathSpec::Torch) == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-5)).epsilon(1e-6));
-    CHECK(sched::eval_op(15, {4.0, 1e-3, 0.0}, sched::MathSpec::Torch) == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-3)).epsilon(1e-6));
+    CHECK(sched::eval_op(14, {4.0, 0.0, 0.0}, sched::MathSpec::Torch)
+          == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-5)).epsilon(1e-6));
+    CHECK(sched::eval_op(15, {4.0, 1e-3, 0.0}, sched::MathSpec::Torch)
+          == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-3)).epsilon(1e-6));
 }
 
 TEST_CASE("sched math_spec: NaN, signed zero, CLI parsing, and Call rewriting per spec") {
@@ -384,5 +399,217 @@ TEST_CASE("sched math_spec: NaN, signed zero, CLI parsing, and Call rewriting pe
 
         for (const auto& r : std::vector<std::vector<double>>{{0.25, -0.5, 0.0}, {qnan, 0.0, 0.0}})
             CHECK(same_double(sched::eval_scalar(fn, r, spec), sched::eval_scalar(rw, r, spec)));
+    }
+}
+
+TEST_CASE("sched math_spec: online softmax masked tile, Welford F32 merge, comparison, and strict F32 rounding") {
+    using namespace mim::plug;
+    const double ninf = -std::numeric_limits<double>::infinity();
+    const double pinf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+    // 1. exp_sub(-inf, -inf) == +0.0 across all specs; (+inf, +inf) and NaN remain NaN.
+    for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict, sched::MathSpec::Fast}) {
+        double z = sched::eval_op(5, {ninf, ninf}, spec);
+        CHECK(z == 0.0);
+        CHECK(!std::signbit(z));
+        CHECK(sched::eval_op(5, {ninf, 0.0}, spec) == 0.0);
+        CHECK(std::isinf(sched::eval_op(5, {0.0, ninf}, spec)));
+        CHECK(std::isnan(sched::eval_op(5, {pinf, pinf}, spec)));
+        CHECK(std::isnan(sched::eval_op(5, {qnan, ninf}, spec)));
+        CHECK(std::isnan(sched::eval_op(5, {ninf, qnan}, spec)));
+    }
+
+    // Online softmax with fully masked tiles: [-inf, -inf, 0, 1], [0, 1, -inf, -inf], and all -inf.
+    {
+        // Axes: (0: R=3, 1: C=4). Values: 0=x, 1=m, 2=p=exp_sub(x, m), 3=l=sum(p), 4=y=p/l.
+        // We compute o[r, c] = p[r, c] / l[r] where m and l are lifted across tiles of C=2,
+        // and also check a weighted sum o = sum_c p[r, c] * v[r, c] / l[r] with v = identity columns.
+        Spec s{
+            {3, 4, 4},
+            {
+                input({0, 1}),                                                          // 0: x[r, c]
+                input({1, 2}),                                                          // 1: v[c, d]
+                compute({0}, 0, {{0, {ax(0), ax(1)}}}, {1}, 1),                         // 2: m[r]
+                compute({0, 1}, 5, {{0, {ax(0), ax(1)}}, {2, {ax(0)}}}),                // 3: p[r, c]
+                compute({0}, 0, {{3, {ax(0), ax(1)}}}, {1}, 0),                         // 4: l[r]
+                compute({0, 2}, 1, {{3, {ax(0), ax(1)}}, {1, {ax(1), ax(2)}}}, {1}, 0), // 5: pv[r, d]
+                compute({0, 2}, 6, {{5, {ax(0), ax(2)}}, {4, {ax(0)}}}),                // 6: y[r, d]
+            },
+            {6},
+        };
+        auto tile = block(carry({2, 4, 5}, 1), atom(2), atom(4), atom(5));
+        auto row  = block(carry({2, 4, 5}, 1), over({{1, lit(2)}}, std::move(tile)), atom(6));
+        auto root = block(lift({2, 4, 5}, 3, 1), over({{0, lit(1)}}, std::move(row)));
+        auto prog = lower(s, *root, {});
+
+        std::vector<std::vector<double>> vals(s.vals.size());
+        vals[0] = {ninf, ninf, 0.0, 1.0, 0.0, 1.0, ninf, ninf, ninf, ninf, ninf, ninf};
+        vals[1] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        sched::ScopedMathSpec guard(sched::MathSpec::Strict);
+        auto got  = run(s, prog, vals)[6];
+        double e0 = std::exp(-1.0) / (std::exp(-1.0) + 1.0);
+        double e1 = 1.0 / (std::exp(-1.0) + 1.0);
+        // Row 0: [-inf, -inf, 0, 1]
+        CHECK(got[0] == 0.0);
+        CHECK(got[1] == 0.0);
+        CHECK(got[2] == doctest::Approx(e0).epsilon(1e-6));
+        CHECK(got[3] == doctest::Approx(e1).epsilon(1e-6));
+        // Row 1: [0, 1, -inf, -inf]
+        CHECK(got[4] == doctest::Approx(e0).epsilon(1e-6));
+        CHECK(got[5] == doctest::Approx(e1).epsilon(1e-6));
+        CHECK(got[6] == 0.0);
+        CHECK(got[7] == 0.0);
+        // Row 2: all -inf -> NaN
+        for (size_t i = 8; i != 12; ++i)
+            CHECK(std::isnan(got[i]));
+    }
+
+    // 2. Welford Chan et al. merge in F32: [10000, 10002] in two tiles of 1 gives variance 1, not 0.
+    {
+        auto check_welford = [](u64 C, u64 tc, std::vector<double> xs, double inv) {
+            // Axes: (0: R=1, 1: C). Values: 0=x, 1=inv, 2=s1, 3=mean, 4=s2, 5=var.
+            Spec s{
+                {1, C},
+                {
+                    input({0, 1}),                                                 // 0: x[r, c]
+                    input({}),                                                     // 1: inv
+                    compute({0}, 0, {{0, {ax(0), ax(1)}}}, {1}, 0),                // 2: s1[r]
+                    compute({0}, 1, {{2, {ax(0)}}, {1, {}}}),                      // 3: mean[r]
+                    compute({0}, 11, {{0, {ax(0), ax(1)}}, {3, {ax(0)}}}, {1}, 0), // 4: s2[r]
+                    compute({0}, 1, {{4, {ax(0)}}, {1, {}}}),                      // 5: var[r]
+                },
+                {5},
+            };
+            auto tile = block(carry({2, 4}, 1), atom(2), atom(4));
+            auto row  = block(carry({2, 4}, 1), over({{1, lit(tc)}}, std::move(tile)), atom(5));
+            auto root = block(lift({2, 4}, 4, 1), over({{0, lit(1)}}, std::move(row)));
+            auto prog = lower(s, *root, {});
+
+            std::vector<std::vector<double>> vals(s.vals.size());
+            vals[0] = std::move(xs);
+            vals[1] = {inv};
+            sched::ScopedMathSpec guard(sched::MathSpec::Strict);
+            auto got = run(s, prog, vals)[5];
+            CHECK(got[0] == doctest::Approx(1.0).epsilon(1e-6));
+        };
+        check_welford(2, 1, {10000.0, 10002.0}, 0.5);
+        check_welford(4, 2, {100000.0, 100002.0, 100000.0, 100002.0}, 0.25);
+
+        // Two-level nested Welford carry: 8 elements [100000, 100002, ...] split 4 -> 2.
+        {
+            Spec s{
+                {1, 8},
+                {
+                    input({0, 1}),
+                    input({}),
+                    compute({0}, 0, {{0, {ax(0), ax(1)}}}, {1}, 0),
+                    compute({0}, 1, {{2, {ax(0)}}, {1, {}}}),
+                    compute({0}, 11, {{0, {ax(0), ax(1)}}, {3, {ax(0)}}}, {1}, 0),
+                    compute({0}, 1, {{4, {ax(0)}}, {1, {}}}),
+                },
+                {5},
+            };
+            auto inner = block(carry({2, 4}, 1), atom(2), atom(4));
+            auto outer = block(carry({2, 4}, 1), over({{1, lit(2)}}, std::move(inner)));
+            auto row   = block(carry({2, 4}, 1), over({{1, lit(4)}}, std::move(outer)), atom(5));
+            auto root  = block(lift({2, 4}, 4, 1), over({{0, lit(1)}}, std::move(row)));
+            auto prog  = lower(s, *root, {});
+
+            std::vector<std::vector<double>> vals(s.vals.size());
+            vals[0] = {100000.0, 100002.0, 100000.0, 100002.0, 100000.0, 100002.0, 100000.0, 100002.0};
+            vals[1] = {0.125};
+            for (auto ms : {sched::MathSpec::Strict, sched::MathSpec::Torch}) {
+                sched::ScopedMathSpec guard(ms);
+                auto got = run(s, prog, vals)[5];
+                CHECK(got[0] == doctest::Approx(1.0).epsilon(1e-6));
+            }
+        }
+    }
+
+    // 3. Reference comparison accepts matching NaN and matching +/-inf, and distinguishes signed zeros only under
+    // Strict.
+    {
+        CHECK(sched::math_spec_close(qnan, qnan, 1e-9, sched::MathSpec::Strict));
+        CHECK(sched::math_spec_close(qnan, qnan, 1e-9, sched::MathSpec::Torch));
+        CHECK(!sched::math_spec_close(qnan, 0.0, 1e-9, sched::MathSpec::Torch));
+        CHECK(sched::math_spec_close(pinf, pinf, 1e-9, sched::MathSpec::Strict));
+        CHECK(sched::math_spec_close(ninf, ninf, 1e-9, sched::MathSpec::Strict));
+        CHECK(!sched::math_spec_close(pinf, ninf, 1e-9, sched::MathSpec::Strict));
+        CHECK(!sched::math_spec_close(0.0, -0.0, 1e-9, sched::MathSpec::Strict));
+        CHECK(sched::math_spec_close(-0.0, -0.0, 1e-9, sched::MathSpec::Strict));
+        CHECK(sched::math_spec_close(0.0, -0.0, 1e-9, sched::MathSpec::Torch));
+        CHECK(sched::math_spec_close(0.0, -0.0, 1e-9, sched::MathSpec::Fast));
+        Spec nan_spec{
+            {4},
+            {
+                input({0}),                                    // 0: x
+                compute({0}, 8, {{0, {ax(0)}}, {0, {ax(0)}}}), // 1: x - x = 0
+                compute({0}, 6, {{1, {ax(0)}}, {1, {ax(0)}}}), // 2: 0 / 0 = NaN
+            },
+            {2},
+        };
+        CHECK(replay(nan_spec, *atom(2), {}, sched::MathSpec::Torch) == 1);
+        CHECK(replay(nan_spec, *atom(2), {}, sched::MathSpec::Strict) == 1);
+
+        Spec inf_spec{
+            {4},
+            {
+                input({0}),                                    // 0: x
+                compute({0}, 8, {{0, {ax(0)}}, {0, {ax(0)}}}), // 1: 0
+                compute({0}, 5, {{1, {ax(0)}}, {1, {ax(0)}}}), // 2: exp(0 - 0) = 1
+                compute({0}, 6, {{2, {ax(0)}}, {1, {ax(0)}}}), // 3: +inf
+                compute({0}, 8, {{1, {ax(0)}}, {3, {ax(0)}}}), // 4: -inf
+            },
+            {3, 4},
+        };
+        CHECK(replay(inf_spec, *block(atom(3), atom(4)), {}, sched::MathSpec::Torch) == 1);
+        CHECK(replay(inf_spec, *block(atom(3), atom(4)), {}, sched::MathSpec::Strict) == 1);
+    }
+
+    // 4. Strict reference rounds F32 after every operation (catches FMA contraction on (1+2^-23)*(1-2^-23)-1).
+    {
+        double a = double(1.0f + 0x1p-23f);
+        double b = double(1.0f - 0x1p-23f);
+        double c = -1.0;
+        CHECK(sched::eval_op(10, {a, b, c}, sched::MathSpec::Strict) == 0.0);
+
+        mim::Driver driver;
+        load_math_plugin(driver);
+        auto& w    = driver.world();
+        auto* fn32 = sched::emit_op(w, 10, sched::MathSpec::Strict);
+        CHECK(sched::eval_scalar(fn32, {a, b, c}, sched::MathSpec::Strict) == 0.0);
+
+        // An explicit F64 Call operator stays in double even under Strict.
+        auto* f64  = w.annex<math::F64>();
+        auto* fn64 = w.mut_lam(w.arr(3, f64), f64);
+        auto* m0   = math::mode(w, math::Mode::none);
+        auto* prod = w.call(math::arith::mul, m0, mim::Defs{fn64->var(3, 0), fn64->var(3, 1)});
+        auto* sum  = w.call(math::arith::add, m0, mim::Defs{prod, fn64->var(3, 2)});
+        fn64->set(true, sum);
+        CHECK(sched::eval_scalar(fn64, {a, b, c}, sched::MathSpec::Strict) == doctest::Approx(-0x1p-46));
+    }
+
+    // 5. Lifted maximum in replay follows the active math spec (including NaN tiles).
+    {
+        // Scores contain NaN on cells where input < 0 (via rsqrt_add(x, 0) = 1 / sqrt(x)).
+        Spec s{
+            {1, 4},
+            {
+                input({0, 1}),                                                   // 0: x
+                compute({0, 1}, 8, {{0, {ax(0), ax(1)}}, {0, {ax(0), ax(1)}}}),  // 1: 0
+                compute({0, 1}, 15, {{0, {ax(0), ax(1)}}, {1, {ax(0), ax(1)}}}), // 2: 1/sqrt(x) (NaN where x < 0)
+                compute({0}, 0, {{2, {ax(0), ax(1)}}}, {1}, 1),                  // 3: m
+                compute({0, 1}, 5, {{2, {ax(0), ax(1)}}, {3, {ax(0)}}}),         // 4: p
+                compute({0}, 0, {{4, {ax(0), ax(1)}}}, {1}, 0),                  // 5: l
+                compute({0, 1}, 6, {{4, {ax(0), ax(1)}}, {5, {ax(0)}}}),         // 6: y
+            },
+            {3, 6},
+        };
+        auto tile = block(carry({3, 5}, 1), atom(3), atom(5));
+        auto row  = block(carry({3, 5}, 1), over({{1, lit(2)}}, std::move(tile)), atom(6));
+        auto root = block(lift({3, 5}, 3, 1), over({{0, lit(1)}}, std::move(row)));
+        for (auto ms : {sched::MathSpec::Torch, sched::MathSpec::Strict, sched::MathSpec::Fast})
+            CHECK(replay(s, *root, {}, ms) == 1);
     }
 }

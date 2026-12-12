@@ -160,7 +160,103 @@ extern con fma_strict (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
 extern con fma_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
     return (sched.exec_arena (sched.naive_with (sched.math_spec.torch, fma_spec)) (mm, base));
 
-// 7. CLI selector `-X sched:math=strict|fast` governs plain `sched.naive`.
+// 7. Tiled online softmax (`sched.laws.online_softmax`) over 3x4 with tile size 2 (masked `-inf` tiles).
+let online_sm_spec: sched.Spec (7, 3) =
+    let (vx, vv, vm, vp, vl, vo, vy) = (0_7, 1_7, 2_7, 3_7, 4_7, 5_7, 6_7);
+    let (r, c, d) = (0_3, 1_3, 2_3);
+    let none3 = sched.list @0 @(Idx 3) ();
+    let rx: sched.Access (7, 3) = sched.access (vx, sched.list (sched.ax @3 r, sched.ax @3 c));
+    let rv: sched.Access (7, 3) = sched.access (vv, sched.list (sched.ax @3 c, sched.ax @3 d));
+    let rm: sched.Access (7, 3) = sched.access (vm, sched.one (sched.ax @3 r));
+    let rp: sched.Access (7, 3) = sched.access (vp, sched.list (sched.ax @3 r, sched.ax @3 c));
+    let al: sched.Access (7, 3) = sched.access (vl, sched.one (sched.ax @3 r));
+    let ro: sched.Access (7, 3) = sched.access (vo, sched.list (sched.ax @3 r, sched.ax @3 d));
+    let x_in: sched.Val (7, 3) = sched.input (sched.list (r, c));
+    let v_in: sched.Val (7, 3) = sched.input (sched.list (c, d));
+    let m_v: sched.Val (7, 3) = sched.compute (sched.one r, sched.ops.id, sched.one rx, sched.one c, sched.combs.max);
+    let p_v: sched.Val (7, 3) = sched.compute (sched.list (r, c), sched.ops.exp_sub, sched.list (rx, rm), none3, sched.combs.sum);
+    let l_v: sched.Val (7, 3) = sched.compute (sched.one r, sched.ops.id, sched.one rp, sched.one c, sched.combs.sum);
+    let o_v: sched.Val (7, 3) = sched.compute (sched.list (r, d), sched.ops.mul, sched.list (rp, rv), sched.one c, sched.combs.sum);
+    let y_v: sched.Val (7, 3) = sched.compute (sched.list (r, d), sched.ops.div, sched.list (ro, al), none3, sched.combs.sum);
+    sched.spec (sched.list (3, 4, 4), sched.list (x_in, v_in, m_v, p_v, l_v, o_v, y_v), sched.one vy);
+
+let online_sm_sched: sched.Sched (7, 3) =
+    let S = sched.Sched (7, 3);
+    let (vm, vl, vo, vy) = (2_7, 4_7, 5_7, 6_7);
+    let (r, c) = (0_3, 1_3);
+    let reg = sched.avx512.reg;
+    let fma = sched.avx512.vfmadd231ps;
+    let store = sched.avx512.vmovups_store;
+    let state: S = sched.carry (sched.list (vm, vl, vo), reg, c);
+    let am: S    = sched.atom (fma, vm);
+    let al: S    = sched.atom (fma, vl);
+    let ao: S    = sched.atom (fma, vo);
+    let ay: S    = sched.atom (store, vy);
+    let tile: S  = sched.block (sched.list (state, am, al, ao));
+    let keys: S  = sched.over (sched.tiles (sched.one (sched.tile (c, sched.lit 2))), sched.seq, tile);
+    let row: S   = sched.block (sched.list (state, keys, ay));
+    let lift_s: S = sched.lift (sched.list (vm, vl, vo), sched.laws.online_softmax, c);
+    let rows: S  = sched.over (sched.tiles (sched.one (sched.tile (r, sched.lit 1))), sched.seq, row);
+    sched.block (sched.list (lift_s, rows));
+
+extern con online_softmax_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.lower_with (sched.math_spec.torch, online_sm_spec, online_sm_sched, 0, ())) (mm, base));
+
+extern con online_softmax_strict (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.lower_with (sched.math_spec.strict, online_sm_spec, online_sm_sched, 0, ())) (mm, base));
+
+// 8. Tiled Welford LayerNorm (`sched.laws.welford`) over large-mean F32 rows.
+lam ln_welford_spec (nr nc: Nat): sched.Spec (8, 2) =
+    let (vx, vinv, vsum, vmean, vsq, vvar, vrstd, vout) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+    let (r, c) = (0_2, 1_2);
+    let rx: sched.Access (8, 2) = sched.access (vx, sched.list (sched.ax @2 r, sched.ax @2 c));
+    let rinv: sched.Access (8, 2) = sched.access (vinv, none_cut2);
+    let rsum: sched.Access (8, 2) = sched.access (vsum, sched.one (sched.ax @2 r));
+    let rmean: sched.Access (8, 2) = sched.access (vmean, sched.one (sched.ax @2 r));
+    let rsq: sched.Access (8, 2) = sched.access (vsq, sched.one (sched.ax @2 r));
+    let rvar: sched.Access (8, 2) = sched.access (vvar, sched.one (sched.ax @2 r));
+    let rrstd: sched.Access (8, 2) = sched.access (vrstd, sched.one (sched.ax @2 r));
+    let x_in: sched.Val (8, 2) = sched.input (sched.list (r, c));
+    let inv_in: sched.Val (8, 2) = sched.input none2;
+    let sum_v: sched.Val (8, 2) = sched.compute (sched.one r, sched.ops.id, sched.one rx, sched.one c, sched.combs.sum);
+    let mean_v: sched.Val (8, 2) = sched.compute (sched.one r, sched.ops.mul, sched.list (rsum, rinv), none2, sched.combs.sum);
+    let sq_v: sched.Val (8, 2) = sched.compute (sched.one r, sched.ops.sq_sub, sched.list (rx, rmean), sched.one c, sched.combs.sum);
+    let var_v: sched.Val (8, 2) = sched.compute (sched.one r, sched.ops.mul, sched.list (rsq, rinv), none2, sched.combs.sum);
+    let rstd_v: sched.Val (8, 2) = sched.compute (sched.one r, sched.ops.rsqrt_eps, sched.one rvar, none2, sched.combs.sum);
+    let out_v: sched.Val (8, 2) = sched.compute (sched.list (r, c), sched.ops.sub_mul, sched.list (rx, rmean, rrstd), none2, sched.combs.sum);
+    sched.spec (sched.list (nr, nc), sched.list (x_in, inv_in, sum_v, mean_v, sq_v, var_v, rstd_v, out_v), sched.one vout);
+
+lam ln_welford_sched (tc: Nat): sched.Sched (8, 2) =
+    let S = sched.Sched (8, 2);
+    let (vsum, vmean, vsq, vvar, vrstd, vout) = (2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+    let (r, c) = (0_2, 1_2);
+    let reg = sched.avx512.reg;
+    let fma = sched.avx512.vfmadd231ps;
+    let store = sched.avx512.vmovups_store;
+    let stats: S = sched.carry (sched.list (vsum, vsq), reg, c);
+    let asum: S  = sched.atom (fma, vsum);
+    let asq: S   = sched.atom (fma, vsq);
+    let amean: S = sched.atom (fma, vmean);
+    let avar: S  = sched.atom (fma, vvar);
+    let arstd: S = sched.atom (fma, vrstd);
+    let aout: S  = sched.atom (store, vout);
+    let tile: S  = sched.block (sched.list (stats, asum, asq));
+    let cols: S  = sched.over (sched.tiles (sched.one (sched.tile (c, sched.lit tc))), sched.seq, tile);
+    let row: S   = sched.block (sched.list (stats, cols, amean, avar, arstd, aout));
+    let lift_w: S = sched.lift (sched.list (vsum, vsq), sched.laws.welford, c);
+    let rows: S  = sched.over (sched.tiles (sched.one (sched.tile (r, sched.lit 1))), sched.seq, row);
+    sched.block (sched.list (lift_w, rows));
+
+extern con welford_ln_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.lower_with (sched.math_spec.torch, ln_welford_spec (2, 4), ln_welford_sched 2, 0, ())) (mm, base));
+
+extern con welford_ln_strict (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.lower_with (sched.math_spec.strict, ln_welford_spec (2, 4), ln_welford_sched 2, 0, ())) (mm, base));
+
+extern con welford_ln_tile1_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.lower_with (sched.math_spec.torch, ln_welford_spec (1, 2), ln_welford_sched 1, 0, ())) (mm, base));
+
+// 9. CLI selector `-X sched:math=strict|fast` governs plain `sched.naive`.
 extern con cli_default (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
     return (sched.exec_arena (sched.naive softmax_spec) (mm, base));
 
