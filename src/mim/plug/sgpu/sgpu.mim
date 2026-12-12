@@ -311,8 +311,9 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             let block = core.select (core.ncmp.e (at, sched.sm80.cta), shared, ff);
             let within = (split, tt)#alone;
             let (all_blocks, all_threads) = (cta, thread);
-            let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, vars, body);
             let (n, id) = (cta, thread)#split;
+            let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, vars, body);
+            let below = (1, below)#(core.ncmp.e (core.nat.rem (n, below), 0));
             let (g, s, regs) = st;
             let (g, mine) = core.div.udiv (g, (id, core.bitcast I64 below));
             let rest = (below, core.wrap.sub 0 (id, core.wrap.mul 0 (mine, core.bitcast I64 below)));
