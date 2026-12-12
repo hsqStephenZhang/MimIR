@@ -324,18 +324,22 @@ TEST_CASE("sched math_spec: NaN, signed zero, CLI parsing, and Call rewriting pe
     using namespace mim::plug;
     const double qnan = std::numeric_limits<double>::quiet_NaN();
 
-    // max combiner: NaN propagates in torch/strict and -0.0 < +0.0; fast uses maxnum.
+    // max combiner & relu: NaN propagates in torch/strict; strict orders -0.0 < +0.0 while torch relaxes signed zero
+    // (`nsz`, matching PyTorch CPU kernels); fast uses maxnum (drops NaN).
     for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict}) {
         CHECK(std::isnan(sched::eval_comb(1, qnan, 1.0, spec)));
         CHECK(std::isnan(sched::eval_comb(1, 1.0, qnan, spec)));
-        double z = sched::eval_comb(1, -0.0, +0.0, spec);
-        CHECK(z == 0.0);
-        CHECK(!std::signbit(z));
+        CHECK(sched::eval_comb(1, -0.0, +0.0, spec) == 0.0);
+        CHECK(sched::eval_comb(1, +0.0, -0.0, spec) == 0.0);
         CHECK(std::isnan(sched::eval_op(3, {qnan, 0.0, 0.0}, spec)));
-        double rz = sched::eval_op(3, {-0.0, 0.0, 0.0}, spec);
-        CHECK(rz == 0.0);
-        CHECK(!std::signbit(rz));
+        CHECK(sched::eval_op(3, {-0.0, 0.0, 0.0}, spec) == 0.0);
     }
+    CHECK(!std::signbit(sched::eval_comb(1, -0.0, +0.0, sched::MathSpec::Strict)));
+    CHECK(!std::signbit(sched::eval_comb(1, +0.0, -0.0, sched::MathSpec::Strict)));
+    CHECK(!std::signbit(sched::eval_op(3, {-0.0, 0.0, 0.0}, sched::MathSpec::Strict)));
+    CHECK(sched::extrema_mode(sched::MathSpec::Torch) == math::Mode::nsz);
+    CHECK(sched::extrema_mode(sched::MathSpec::Strict) == math::Mode::none);
+    CHECK(sched::extrema_mode(sched::MathSpec::Fast) == math::Mode::none);
     CHECK(sched::eval_comb(1, qnan, 1.0, sched::MathSpec::Fast) == 1.0);
     CHECK(sched::eval_comb(1, 1.0, qnan, sched::MathSpec::Fast) == 1.0);
     CHECK(sched::eval_op(3, {qnan, 0.0, 0.0}, sched::MathSpec::Fast) == 0.0);
@@ -366,6 +370,8 @@ TEST_CASE("sched math_spec: NaN, signed zero, CLI parsing, and Call rewriting pe
         auto ext  = mim::Axm::isa<math::extrema>(bod);
         REQUIRE(ext);
         CHECK(ext.id() == (sched::propagates_nan(spec) ? math::extrema::ieee754max : math::extrema::fmax));
+        auto ext_mode = mim::Lit::isa(ext->uncurry_args<3>()[0]);
+        CHECK(ext_mode == std::to_underlying(sched::extrema_mode(spec)));
         auto exp_ax = mim::Axm::isa<math::exp>(ext->arg(2, 0));
         if (!exp_ax) exp_ax = mim::Axm::isa<math::exp>(ext->arg(2, 1));
         REQUIRE(exp_ax);

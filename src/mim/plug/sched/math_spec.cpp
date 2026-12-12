@@ -51,6 +51,7 @@ double fast_min(double a, double b) {
     return a < b ? a : b;
 }
 
+// PyTorch's CPU kernels propagate NaN and leave the order of -0 and +0 open, which is `nsz`.
 double spec_max(double a, double b, MathSpec spec) {
     return propagates_nan(spec) ? ieee754_max(a, b) : fast_max(a, b);
 }
@@ -234,7 +235,7 @@ const Def* rewrite_expr(World& w,
         bool is_min = e.id() == math::extrema::fmin || e.id() == math::extrema::ieee754min;
         auto id     = propagates_nan(spec) ? (is_min ? math::extrema::ieee754min : math::extrema::ieee754max)
                                            : (is_min ? math::extrema::fmin : math::extrema::fmax);
-        res         = w.call(id, math::mode(w, math::Mode::none), Defs{x, y});
+        res         = w.call(id, math::mode(w, extrema_mode(spec)), Defs{x, y});
     } else if (auto e = Axm::isa<math::exp>(d)) {
         res = w.call(e.id(), math::mode(w, trans_mode(spec)), rw(e->arg()));
     } else if (auto f = Axm::isa<math::er>(d)) {
@@ -304,6 +305,15 @@ math::Mode trans_mode(MathSpec spec) {
     std::unreachable();
 }
 
+math::Mode extrema_mode(MathSpec spec) {
+    switch (spec) {
+        case MathSpec::Torch: return math::Mode::nsz;
+        case MathSpec::Strict: return math::Mode::none;
+        case MathSpec::Fast: return math::Mode::none;
+    }
+    std::unreachable();
+}
+
 bool propagates_nan(MathSpec spec) { return spec != MathSpec::Fast; }
 
 MathSpec active_math_spec() { return tls_math_spec; }
@@ -348,7 +358,7 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
     auto lam  = w.mut_lam(w.arr(3, f32), f32);
     auto am   = math::mode(w, arith_mode(spec));
     auto tm   = math::mode(w, trans_mode(spec));
-    auto zero = math::mode(w, math::Mode::none);
+    auto em   = math::mode(w, extrema_mode(spec));
     auto max_id = propagates_nan(spec) ? math::extrema::ieee754max : math::extrema::fmax;
     auto min_id = propagates_nan(spec) ? math::extrema::ieee754min : math::extrema::fmin;
 
@@ -362,8 +372,8 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
             case ExprK::Sub: vals[i] = w.call(math::arith::sub, am, Defs{vals[n.a], vals[n.b]}); break;
             case ExprK::Mul: vals[i] = w.call(math::arith::mul, am, Defs{vals[n.a], vals[n.b]}); break;
             case ExprK::Div: vals[i] = w.call(math::arith::div, am, Defs{vals[n.a], vals[n.b]}); break;
-            case ExprK::Max: vals[i] = w.call(max_id, zero, Defs{vals[n.a], vals[n.b]}); break;
-            case ExprK::Min: vals[i] = w.call(min_id, zero, Defs{vals[n.a], vals[n.b]}); break;
+            case ExprK::Max: vals[i] = w.call(max_id, em, Defs{vals[n.a], vals[n.b]}); break;
+            case ExprK::Min: vals[i] = w.call(min_id, em, Defs{vals[n.a], vals[n.b]}); break;
             case ExprK::Exp: vals[i] = w.call(math::exp::exp, tm, vals[n.a]); break;
             case ExprK::Tanh: vals[i] = w.call(math::tri::tanh, tm, vals[n.a]); break;
             case ExprK::Sqrt: vals[i] = w.call(math::rt::sq, tm, vals[n.a]); break;

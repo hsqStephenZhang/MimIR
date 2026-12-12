@@ -31,6 +31,7 @@ std::optional<MathSpec> math_spec_from_nat(nat_t n);
 
 math::Mode arith_mode(MathSpec spec);
 math::Mode trans_mode(MathSpec spec);
+math::Mode extrema_mode(MathSpec spec);
 bool       propagates_nan(MathSpec spec);
 
 /// Thread-local active spec used by `ir::apply`, `ir::call`, and `ir::combine` during `evaluate`/`replay`.

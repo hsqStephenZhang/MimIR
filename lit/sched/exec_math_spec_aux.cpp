@@ -139,7 +139,7 @@ void check_softmax(const char* name, void (*fn)(float*), double rtol, double ato
     }
 }
 
-void check_relu_nan(const char* name, void (*fn)(float*), bool expect_nan) {
+void check_relu_nan(const char* name, void (*fn)(float*), bool expect_nan, bool strict_sz) {
     constexpr int N = 6;
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     std::vector<float> buf(2 * N, 0.0f);
@@ -153,7 +153,7 @@ void check_relu_nan(const char* name, void (*fn)(float*), bool expect_nan) {
     const float* out = buf.data() + N;
     check_close(name, 0, out[0], 0.0, 0.0, 0.0);
     check_close(name, 1, out[1], 0.0, 0.0, 0.0);
-    if (expect_nan && std::signbit(out[1])) {
+    if (strict_sz && std::signbit(out[1])) {
         std::printf("FAIL %s[1]: relu(-0.0) preserved negative zero\n", name);
         ++fail;
     }
@@ -168,7 +168,7 @@ void check_relu_nan(const char* name, void (*fn)(float*), bool expect_nan) {
     }
 }
 
-void check_rowmax_nan(const char* name, void (*fn)(float*), bool expect_nan) {
+void check_rowmax_nan(const char* name, void (*fn)(float*), bool expect_nan, bool strict_sz) {
     constexpr int R = 4, C = 3;
     const float qnan = std::numeric_limits<float>::quiet_NaN();
     // Row 0: normal; Row 1: NaN first; Row 2: NaN middle; Row 3: -0.0 and +0.0.
@@ -189,8 +189,8 @@ void check_rowmax_nan(const char* name, void (*fn)(float*), bool expect_nan) {
             std::printf("FAIL %s: expected NaN propagation, got (%g, %g)\n", name, out[1], out[2]);
             ++fail;
         }
-        if (out[3] != 0.0f || std::signbit(out[3])) {
-            std::printf("FAIL %s[3]: max(-0.0, +0.0) gave -0.0\n", name);
+        if (out[3] != 0.0f || (strict_sz && std::signbit(out[3]))) {
+            std::printf("FAIL %s[3]: max(-0.0, +0.0) gave unexpected zero\n", name);
             ++fail;
         }
     } else {
@@ -265,13 +265,13 @@ int main() {
     check_softmax("softmax_strict", softmax_strict, 1e-4, 1e-5);
     check_softmax("softmax_fast", softmax_fast, 1e-3, 1e-4);
 
-    check_relu_nan("relu_torch", relu_torch, true);
-    check_relu_nan("relu_strict", relu_strict, true);
-    check_relu_nan("relu_fast", relu_fast, false);
+    check_relu_nan("relu_torch", relu_torch, true, false);
+    check_relu_nan("relu_strict", relu_strict, true, true);
+    check_relu_nan("relu_fast", relu_fast, false, false);
 
-    check_rowmax_nan("rowmax_torch", rowmax_torch, true);
-    check_rowmax_nan("rowmax_strict", rowmax_strict, true);
-    check_rowmax_nan("rowmax_fast", rowmax_fast, false);
+    check_rowmax_nan("rowmax_torch", rowmax_torch, true, false);
+    check_rowmax_nan("rowmax_strict", rowmax_strict, true, true);
+    check_rowmax_nan("rowmax_fast", rowmax_fast, false, false);
 
     check_call("call_torch", call_torch, true, 1.3e-6, 1e-5);
     check_call("call_strict", call_strict, true, 1e-6, 1e-6);

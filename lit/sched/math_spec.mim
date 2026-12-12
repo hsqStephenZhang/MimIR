@@ -182,7 +182,7 @@ extern con cli_default (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
 // IR-LABEL: define void @call_torch(
 // IR: fadd contract float
 // IR: call double @llvm.rint.f64(
-// IR: call float @llvm.maximum.f32(
+// IR: call nsz float @llvm.maximum.f32(
 // IR: ret void
 //
 // IR-LABEL: define void @fma_strict(
@@ -229,7 +229,7 @@ extern con cli_default (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
 // IR: ret void
 //
 // IR-LABEL: define void @softmax_torch(
-// IR: call float @llvm.maximum.f32(
+// IR: call nsz float @llvm.maximum.f32(
 // IR: call double @llvm.rint.f64(
 // IR: fadd contract float
 // IR: ret void

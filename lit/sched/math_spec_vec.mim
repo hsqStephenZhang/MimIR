@@ -1,0 +1,93 @@
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ %FileCheck %s --check-prefix=IR < %t.ll %}
+// RUN: %if omp && x86_64-linux %{ clang -O3 -mavx2 -Wno-override-module -S %t.ll -o %t.s %}
+// RUN: %if omp && x86_64-linux %{ %FileCheck %s --check-prefix=ASM < %t.s %}
+
+// Verifies that `torch` max/min (ReLU, ReLU6/clamp, and max reductions) emit `nsz` IEEE 754 extrema
+// and lower under AVX2 `-O3` to vector `vmaxps`/`vminps` without signed-zero `vcmpunord`/`vblendvps`
+// overhead on constant-bound ReLU/ReLU6, while `strict` keeps exact IEEE 754-2019 extrema.
+
+plugin core;
+plugin mem;
+plugin math;
+plugin sched;
+
+let none1 = sched.list @0 @(Idx 1) ();
+let none2 = sched.list @0 @(Idx 2) ();
+
+let relu_spec: sched.Spec (2, 1) =
+    let i = 0_1;
+    let x_in: sched.Val (2, 1) = sched.input (sched.one i);
+    let rx: sched.Access (2, 1) = sched.access (0_2, sched.one (sched.ax @1 i));
+    let y_v: sched.Val (2, 1) = sched.compute (sched.one i, sched.ops.relu, sched.one rx, none1, sched.combs.sum);
+    sched.spec (sched.one 64, sched.list (x_in, y_v), sched.one 1_2);
+
+let relu6_fn = λ (v: «3; math.F32»): math.F32 =
+    math.extrema.fmin 0 (6.0:math.F32, math.extrema.fmax 0 (0.0:math.F32, v#0_3));
+
+let relu6_spec: sched.Spec (2, 1) =
+    let i = 0_1;
+    let x_in: sched.Val (2, 1) = sched.input (sched.one i);
+    let rx: sched.Access (2, 1) = sched.access (0_2, sched.one (sched.ax @1 i));
+    let y_v: sched.Val (2, 1) = sched.call (sched.one i, relu6_fn, sched.one rx, none1, sched.combs.sum);
+    sched.spec (sched.one 64, sched.list (x_in, y_v), sched.one 1_2);
+
+let rowmax_spec: sched.Spec (2, 2) =
+    let (r, c) = (0_2, 1_2);
+    let x_in: sched.Val (2, 2) = sched.input (sched.list (r, c));
+    let rx: sched.Access (2, 2) = sched.access (0_2, sched.list (sched.ax @2 r, sched.ax @2 c));
+    let y_v: sched.Val (2, 2) = sched.compute (sched.one r, sched.ops.id, sched.one rx, sched.one c, sched.combs.max);
+    sched.spec (sched.list (4, 64), sched.list (x_in, y_v), sched.one 1_2);
+
+extern con relu_vec_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.naive_with (sched.math_spec.torch, relu_spec)) (mm, base));
+
+extern con relu6_vec_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.naive_with (sched.math_spec.torch, relu6_spec)) (mm, base));
+
+extern con relu6_vec_strict (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.naive_with (sched.math_spec.strict, relu6_spec)) (mm, base));
+
+extern con rowmax_vec_torch (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.naive_with (sched.math_spec.torch, rowmax_spec)) (mm, base));
+
+// IR-LABEL: define void @relu6_vec_strict(
+// IR: call float @llvm.maximum.f32(
+// IR: call float @llvm.minimum.f32(
+// IR: ret void
+//
+// IR-LABEL: define void @relu6_vec_torch(
+// IR: call nsz float @llvm.maximum.f32(
+// IR: call nsz float @llvm.minimum.f32(
+// IR: ret void
+//
+// IR-LABEL: define void @relu_vec_torch(
+// IR: call nsz float @llvm.maximum.f32(
+// IR: ret void
+//
+// IR-LABEL: define void @rowmax_vec_torch(
+// IR: call nsz float @llvm.maximum.f32(
+// IR: ret void
+
+// ASM-LABEL: relu6_vec_torch:
+// ASM-NOT: vcmpunord
+// ASM-NOT: vblendvps
+// ASM: vmaxps
+// ASM-NOT: vcmpunord
+// ASM-NOT: vblendvps
+// ASM: vminps
+// ASM-NOT: vcmpunord
+// ASM-NOT: vblendvps
+// ASM: retq
+//
+// ASM-LABEL: relu_vec_torch:
+// ASM-NOT: vcmpunord
+// ASM-NOT: vblendvps
+// ASM: vmaxps
+// ASM-NOT: vcmpunord
+// ASM-NOT: vblendvps
+// ASM: retq
+//
+// ASM-LABEL: rowmax_vec_torch:
+// ASM: vmaxps
+// ASM: retq

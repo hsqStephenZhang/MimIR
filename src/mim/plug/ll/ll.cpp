@@ -1069,9 +1069,11 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         declare("{} @{}({})", t, f, t);
         return bb.assign(name, "tail call {} @{}({} {})", t, f, t, a);
     } else if (auto extrema = Axm::isa<math::extrema>(def)) {
-        auto [a, b]   = extrema->args<2>([this](auto def) { return emit(def); });
-        auto t        = convert(extrema->type());
-        std::string f = "llvm.";
+        auto [mode, _, ab] = extrema->uncurry_args<3>();
+        auto [a, b]        = ab->projs<2>([this](auto def) { return emit(def); });
+        auto t             = convert(extrema->type());
+        auto lmode         = static_cast<math::Mode>(Lit::expect(mode, "a `math.extrema` mode"));
+        std::string f      = "llvm.";
         switch (extrema.id()) {
             case math::extrema::fmin: f += "minnum"; break;
             case math::extrema::fmax: f += "maxnum"; break;
@@ -1081,7 +1083,7 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         f += detail::llvm_suffix(extrema->type());
 
         declare("{} @{}({}, {})", t, f, t, t);
-        return bb.assign(name, "tail call {} @{}({} {}, {} {})", t, f, t, a, t, b);
+        return bb.assign(name, "tail call{} {} @{}({} {}, {} {})", fmath_flags(lmode), t, f, t, a, t, b);
     } else if (auto pow = Axm::isa<math::pow>(def)) {
         auto [a, b]   = pow->args<2>([this](auto def) { return emit(def); });
         auto t        = convert(pow->type());
