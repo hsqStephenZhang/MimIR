@@ -267,13 +267,31 @@ public:
         exec(root, full);
         close();
         std::erase_if(prog_.allocs, [&](size_t b) { return !touched_[b]; });
-        std::erase_if(prog_.body, [&](const Stmt& s) { return s.k == StK::Init && !touched_[s.buf]; });
+        std::vector<bool> plain(prog_.bufs.size(), true);
+        mark(prog_.body, plain);
+        std::erase_if(prog_.body, [&](const Stmt& s) { return s.k == StK::Init && (!touched_[s.buf] || plain[s.buf]); });
         prog_.vars = vars_;
         return std::move(prog_);
     }
 
 private:
     void emit(Stmt s) { out_.back()->push_back(std::move(s)); }
+
+    /// Clears `plain` for every buffer that `ss` does more to than store to it.
+    static void mark(const std::vector<Stmt>& ss, std::vector<bool>& plain) {
+        for (const auto& s : ss) {
+            if (s.k == StK::Store && s.acc) plain[s.buf] = false;
+            if (s.k == StK::Store) unmark(s.val, plain);
+            mark(s.body, plain);
+        }
+    }
+
+    static void unmark(const Sc& sc, std::vector<bool>& plain) {
+        if (!sc) return;
+        if (sc->k == ScK::Load) plain[sc->buf] = false;
+        for (const auto& a : sc->args)
+            unmark(a, plain);
+    }
 
     size_t scratch(Int cells) {
         prog_.bufs.push_back({std::max<Int>(1, cells), std::nullopt});
@@ -847,6 +865,15 @@ private:
         return true;
     }
 
+    /// Whether `b` carries the whole reduction of its value, so that it is the value.
+    bool complete(const Bind& b) const {
+        if (b.lanes != 1 || lifted(b.v) || !b.count || !is_cst(b.count)) return false;
+        Int all = 1;
+        for (auto d : spec_.vals[b.v].red)
+            all *= Int(spec_.ext[d]);
+        return b.count->c == all;
+    }
+
     void close() {
         auto& scope = scopes_.back();
         std::vector<std::pair<const LiftRule*, std::vector<Bind*>>> groups;
@@ -880,7 +907,8 @@ private:
                     rs[i].size = std::nullopt;
                 }
             std::vector<Ex> q(rs.size());
-            auto flush = [&] { store(below, cell(below, q), value(b, cell(b, q)), b.kind == Kind::Carry); };
+            bool acc   = b.kind == Kind::Carry && !(below.kind == Kind::Global && complete(b));
+            auto flush = [&] { store(below, cell(below, q), value(b, cell(b, q)), acc); };
             if (!b.part.empty() && below.kind == Kind::Global)
                 part_nest(b, rs, 0, q, flush);
             else
