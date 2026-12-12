@@ -234,6 +234,8 @@ public:
         , param_(spec.vals.size()) {}
 
     Prog go(const Node& root) {
+        root_ = &root;
+        blocks_.emplace_back();
         out_.push_back(&prog_.body);
         alloc_.push_back(&prog_.allocs);
         SRs full;
@@ -668,7 +670,7 @@ private:
         auto x        = r[t.d];
         if (t.ts.kind == Size_ctor::Auto) return tiles(n, i + 1, r);
         auto ts = Int(size_of(t.ts, holes_, {0, 1}));
-        if (x.size && *x.size <= ts) return tiles(n, i + 1, r);
+        if (x.size && *x.size <= ts && !(n.par && n.at_n)) return tiles(n, i + 1, r);
         auto body = [&](Ex lo, Ex hi, Int cap, std::optional<Int> size) {
             r[t.d] = {std::move(lo), std::move(hi), cap, size, x.bound};
             tiles(n, i + 1, r);
@@ -748,9 +750,11 @@ private:
             case Sched_ctor::Over: tiles(n, 0, r); break;
             case Sched_ctor::Peel: peel(n, r); break;
             case Sched_ctor::Keep:
+                blocks_.emplace_back();
                 open();
                 keep(n, {}, r);
                 close();
+                blocks_.pop_back();
                 break;
             case Sched_ctor::Carry: carry(n, r); break;
             case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
@@ -822,6 +826,27 @@ private:
         nest(bm.box, 0, q, [&] { store(lm, cell(lm, q), value(bm, cell(bm, q)), true); });
     }
 
+    /// How many nodes below `n` name `v`.
+    size_t names(size_t v, const Node& n) const {
+        size_t res = std::ranges::find(n.vs, v) != n.vs.end();
+        for (const auto& k : n.kids)
+            res += names(v, *k);
+        return res;
+    }
+
+    /// Whether every value that reads `v` is scheduled in the block being closed only.
+    bool local(size_t v) const {
+        for (size_t w = 0; w != spec_.vals.size(); ++w) {
+            const auto& reads = spec_.vals[w].reads;
+            if (std::ranges::none_of(reads, [&](const Access& a) { return a.v == v; })) continue;
+            size_t in = 0;
+            for (const auto& k : blocks_.back())
+                in += names(w, *k);
+            if (in == 0 || in != names(w, *root_)) return false;
+        }
+        return true;
+    }
+
     void close() {
         auto& scope = scopes_.back();
         std::vector<std::pair<const LiftRule*, std::vector<Bind*>>> groups;
@@ -846,6 +871,7 @@ private:
             bool out    = std::ranges::find(spec_.outs, b.v) != spec_.outs.end();
             if (b.kind != Kind::Carry && !(b.kind == Kind::Keep && out)) continue;
             if (b.kind == Kind::Carry && !b.written) continue;
+            if (b.kind == Kind::Carry && !out && below.kind == Kind::Global && local(b.v)) continue;
             auto rs = b.box;
             if (below.kind != Kind::Global)
                 for (size_t i = 0; i != rs.size(); ++i) {
@@ -866,6 +892,7 @@ private:
     }
 
     void block(std::span<const NodeP> kids, const SRs& r) {
+        blocks_.push_back(kids);
         open();
         for (size_t i = 0; i != kids.size(); ++i)
             if (kids[i]->kind == Sched_ctor::Keep)
@@ -875,6 +902,7 @@ private:
             else
                 exec(*kids[i], r);
         close();
+        blocks_.pop_back();
     }
 
     void keep(const Node& n, std::span<const NodeP> rest, const SRs& r) {
@@ -1081,6 +1109,8 @@ private:
     std::vector<std::optional<size_t>> param_;
     std::vector<std::unique_ptr<Bind>> globals_;
     std::vector<std::vector<std::unique_ptr<Bind>>> scopes_;
+    std::vector<std::span<const NodeP>> blocks_;
+    const Node* root_ = nullptr;
     std::vector<std::vector<SplitRule>> splits_;
     std::vector<std::vector<LiftRule>> lifts_;
     std::vector<Step> steps_;
