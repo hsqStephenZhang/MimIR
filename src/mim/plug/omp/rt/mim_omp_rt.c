@@ -3,9 +3,27 @@
 #include <omp.h>
 #include <stdint.h>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
+/// Keeps freed buffers in the heap: a kernel allocates its scratch on every call, and by default glibc maps
+/// and faults in every large one anew.
+static void mim_keep_heap(void) {
+#ifdef __GLIBC__
+    static int done;
+    if (done) return;
+    done = 1;
+    mallopt(M_MMAP_THRESHOLD, 1 << 30);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+    mallopt(M_TOP_PAD, 1 << 28);
+#endif
+}
+
 /// Runs `body` over `[begin, end)` with stride `step`, handing every thread one contiguous chunk `[lo, hi)`.
 /// Each thread's chunk holds the same number of iterations (up to one), so a uniform loop nest stays balanced.
 void mim_par_for(int64_t begin, int64_t end, int64_t step, void (*body)(void*, int64_t, int64_t), void* env) {
+    mim_keep_heap();
     if (step <= 0 || begin >= end) return;
     int64_t n = 1 + (end - begin - 1) / step;
     if (n == 1 || omp_get_max_threads() == 1 || omp_in_parallel()) {
