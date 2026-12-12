@@ -175,6 +175,7 @@ struct Bind {
     Int cells    = 1;
     size_t buf   = 0;
     size_t lanes = 1, lane_axis = 0;
+    mutable bool written = false;
     std::optional<size_t> ring;
     Int ring_cap = 1;
     bool raw     = false;
@@ -312,6 +313,7 @@ private:
 
     void store(const Bind& b, Ex idx, Sc val, bool acc) {
         touched_[b.buf] = true;
+        b.written       = true;
         Stmt s;
         s.k    = StK::Store;
         s.buf  = b.buf;
@@ -676,6 +678,7 @@ private:
             auto& below = *bound_[b.v].back();
             bool out    = std::ranges::find(spec_.outs, b.v) != spec_.outs.end();
             if (b.kind != Kind::Carry && !(b.kind == Kind::Keep && out)) continue;
+            if (b.kind == Kind::Carry && !b.written) continue;
             auto rs = b.box;
             if (below.kind != Kind::Global)
                 for (size_t i = 0; i != rs.size(); ++i) {
@@ -702,7 +705,10 @@ private:
     }
 
     void keep(const Node& n, std::span<const NodeP> rest, const SRs& r) {
-        if (n.pre) return;
+        if (n.pre) {
+            if (n.lay.value_or(0) != 0) throw Violation{"`prepacked` in a layout is not lowered: a kernel takes its inputs in row-major order"};
+            return;
+        }
         auto inner = keep_ranges(n, rest, r);
         auto fresh = inner;
         bool held  = n.slide.has_value();
