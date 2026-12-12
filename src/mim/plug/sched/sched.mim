@@ -666,6 +666,8 @@ axm spec_of: {V X: Nat} → {T: *} → T → Spec (V, X), normalize_spec_of;
 /// The loop program that computes every value of the specification in full, one after the other: the reference a schedule's program is compared with.
 ///
 axm naive: {V X: Nat} → Spec (V, X) → Prog, normalize_naive;
+/// The loop program that only sets every cell of the outputs to -∞: it tells a test where in the arena the outputs are.
+axm outputs: {V X: Nat} → Spec (V, X) → Prog, normalize_outputs;
 /// Like `naive`, using the math specification `ms` (`sched.math_spec`).
 axm naive_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X)] → Prog, normalize_naive_with;
 ///

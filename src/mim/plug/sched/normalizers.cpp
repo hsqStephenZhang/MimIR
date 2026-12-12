@@ -89,8 +89,15 @@ const Def* normalize_mark(const Def* type, const Def*, const Def* arg) {
 
 namespace {
 
-const Def* lower_impl(const Def* type, const Def* c, const Def* arg, const Def* spec_def, const Def* s, const Def* h,
-                      const Def* holes, MathSpec ms, std::string_view axm) {
+const Def* lower_impl(const Def* type,
+                      const Def* c,
+                      const Def* arg,
+                      const Def* spec_def,
+                      const Def* s,
+                      const Def* h,
+                      const Def* holes,
+                      MathSpec ms,
+                      std::string_view axm) {
     auto in = gather(c, spec_def, s, h, holes);
     if (!in) return nullptr;
     try {
@@ -101,7 +108,8 @@ const Def* lower_impl(const Def* type, const Def* c, const Def* arg, const Def* 
     }
 }
 
-const Def* naive_impl(const Def* type, const Def* c, const Def* arg, const Def* spec, MathSpec ms, std::string_view axm) {
+const Def*
+naive_impl(const Def* type, const Def* c, const Def* arg, const Def* spec, MathSpec ms, std::string_view axm) {
     auto [V, X] = c->as<App>()->arg()->projs<2>([](const Def* d) { return Lit::isa(d); });
     if (!V || !X) return nullptr;
     auto sp = ir::decode_spec(spec, *V, *X);
@@ -153,6 +161,30 @@ const Def* normalize_naive(const Def* type, const Def* c, const Def* spec) {
         reject(spec, "sched.naive", v);
         return nullptr;
     }
+}
+
+const Def* normalize_outputs(const Def* type, const Def* c, const Def* spec) {
+    auto [V, X] = c->as<App>()->arg()->projs<2>([](const Def* d) { return Lit::isa(d); });
+    if (!V || !X) return nullptr;
+    auto sp = ir::decode_spec(spec, *V, *X);
+    if (!sp) return nullptr;
+    ir::Prog prog;
+    for (size_t v = 0; v != sp->vals.size(); ++v) {
+        bool out = std::ranges::find(sp->outs, v) != sp->outs.end();
+        if (!sp->vals[v].input && !out) continue;
+        ir::Int cells = 1;
+        for (auto d : sp->vals[v].dims)
+            cells *= ir::Int(sp->ext[d]);
+        if (out) {
+            ir::Stmt init;
+            init.k    = ir::StK::Init;
+            init.buf  = prog.bufs.size();
+            init.comb = 1;
+            prog.body.push_back(std::move(init));
+        }
+        prog.bufs.push_back({cells, v});
+    }
+    return encode(type->world(), type, prog, MathSpec::Torch);
 }
 
 const Def* normalize_naive_with(const Def* type, const Def* c, const Def* arg) {

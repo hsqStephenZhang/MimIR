@@ -61,6 +61,7 @@ let fused: S = sched.block (sched.list (scale_e, scale_d, scale_p, pack_we, pack
 extern fun runs (): Nat = return (sched.replay (net, fused, 3, (2, 4, 2)));
 extern con e_block (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (net, fused, 3, (2, 4, 2))) (mm, base));
 extern fun e_block_cells (): Nat = return (sched.arena (sched.naive net));
+extern con e_block_outs (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.outputs net) (mm, base));
 extern fun old_block (x: tensor.Tensor 4 (1, 8, 12, 12) F32, we: tensor.Tensor 4 (24, 8, 1, 1) F32, me: tensor.Tensor 1 24 F32, ve: tensor.Tensor 1 24 F32, ge: tensor.Tensor 1 24 F32, be: tensor.Tensor 1 24 F32, wd: tensor.Tensor 4 (24, 1, 5, 5) F32, md: tensor.Tensor 1 24 F32, vd: tensor.Tensor 1 24 F32, gd: tensor.Tensor 1 24 F32, bd: tensor.Tensor 1 24 F32, wp: tensor.Tensor 4 (6, 24, 1, 1) F32, mp: tensor.Tensor 1 6 F32, vp: tensor.Tensor 1 6 F32, gp: tensor.Tensor 1 6 F32, bp: tensor.Tensor 1 6 F32): tensor.Tensor 4 (1, 6, 6, 6) F32 = return (mbconv (x, we, me, ve, ge, be, wd, md, vd, gd, bd, wp, mp, vp, gp, bp));
 extern con e_block_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive net) (mm, base));
 
