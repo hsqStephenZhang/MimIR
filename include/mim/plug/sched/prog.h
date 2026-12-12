@@ -26,8 +26,8 @@ enum class ScK { Load, Op, Comb, Ident, Guard, Count };
 struct ScNode;
 using Sc = std::shared_ptr<const ScNode>;
 struct ScNode {
-    ScK k   = ScK::Ident;
-    u64 op  = 0;
+    ScK k      = ScK::Ident;
+    u64 op     = 0;
     size_t buf = 0;
     Ex idx;
     std::vector<Sc> args;
@@ -41,7 +41,7 @@ enum class StK { For, When, Init, Store };
 /// - `Init`: all cells of `buf` become the identity of `comb`.
 /// - `Store`: `buf[idx] = val`, or `comb(buf[idx], val)` if `acc`.
 struct Stmt {
-    StK k = StK::Store;
+    StK k      = StK::Store;
     size_t var = 0;
     Ex lo, hi;
     Int step = 1;

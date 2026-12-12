@@ -39,7 +39,8 @@ int main() {
     bad |= same("old_bias", one, old_bias(a, a + 37 * 53, a + 37 * 53 + 53 * 29), 37 * 29);
     auto net = filled(e_mlp_cells());
     e_mlp(net.data());
-    auto x = net.data(), w0 = x + 24 * 40, b0 = w0 + 36 * 40, w1 = b0 + 36, b1 = w1 + 28 * 36, w2 = b1 + 28, b2 = w2 + 12 * 28;
+    auto x = net.data(), w0 = x + 24 * 40, b0 = w0 + 36 * 40, w1 = b0 + 36, b1 = w1 + 28 * 36, w2 = b1 + 28,
+         b2 = w2 + 12 * 28;
     bad |= same("old_mlp", net, old_mlp(x, w0, b0, w1, b1, w2, b2), 24 * 12);
     auto rows = filled(e_soft_cells());
     e_soft(rows.data());

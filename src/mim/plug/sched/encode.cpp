@@ -60,7 +60,8 @@ public:
         switch (s->k) {
             case ScK::Load: return w_.inj(sc_, Sc_ctor::Load, w_.tuple({w_.lit_nat(s->buf), ex(s->idx)}));
             case ScK::Comb:
-                return w_.inj(sc_, Sc_ctor::Comb, w_.tuple({w_.lit_nat(comb_tag(s->op)), sc(s->args[0]), sc(s->args[1])}));
+                return w_.inj(sc_, Sc_ctor::Comb,
+                              w_.tuple({w_.lit_nat(comb_tag(s->op)), sc(s->args[0]), sc(s->args[1])}));
             case ScK::Op: {
                 if (s->args.size() > 3) throw Violation{"an operator with more than three operands"};
                 DefVec ops{s->fn ? rewrite_fn(w_, s->fn, spec_) : op_fn(s->op)};
@@ -70,7 +71,8 @@ public:
             }
             case ScK::Ident: return w_.inj(sc_, Sc_ctor::Unit, w_.lit_nat(s->op));
             case ScK::Count: return w_.inj(sc_, Sc_ctor::Count, ex(s->idx));
-            case ScK::Guard: return w_.inj(sc_, Sc_ctor::Guard, w_.tuple({ex(s->idx), w_.lit_idx(u64(s->op)), sc(s->args[0])}));
+            case ScK::Guard:
+                return w_.inj(sc_, Sc_ctor::Guard, w_.tuple({ex(s->idx), w_.lit_idx(u64(s->op)), sc(s->args[0])}));
         }
         std::unreachable();
     }
@@ -92,11 +94,14 @@ public:
             auto buf = w_.lit_nat(s.buf);
             switch (s.k) {
                 case StK::For:
-                    res = w_.inj(stmts_, Stmts_ctor::For,
-                                 w_.tuple({w_.lit_nat(s.var), ex(s.lo), ex(span(s.lo, s.hi)), i64(s.step), w_.lit_bool(s.par),
-                                           w_.lit_bool(innermost(s.body)), bufs(s.allocs), stmts(s.body), res}));
+                    res = w_.inj(
+                        stmts_, Stmts_ctor::For,
+                        w_.tuple({w_.lit_nat(s.var), ex(s.lo), ex(span(s.lo, s.hi)), i64(s.step), w_.lit_bool(s.par),
+                                  w_.lit_bool(innermost(s.body)), bufs(s.allocs), stmts(s.body), res}));
                     break;
-                case StK::When: res = w_.inj(stmts_, Stmts_ctor::When, w_.tuple({ex(span(s.lo, s.hi)), stmts(s.body), res})); break;
+                case StK::When:
+                    res = w_.inj(stmts_, Stmts_ctor::When, w_.tuple({ex(span(s.lo, s.hi)), stmts(s.body), res}));
+                    break;
                 case StK::Init:
                     res = w_.inj(stmts_, Stmts_ctor::Init,
                                  w_.tuple({buf, w_.lit_nat(nat_t(prog_.bufs[s.buf].cells)), w_.lit_nat(s.comb), res}));
