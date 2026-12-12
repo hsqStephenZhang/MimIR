@@ -634,7 +634,7 @@ anx nom Bufs =
 
 anx nom Stmts =
     | Nil:   []
-    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, allocs: Bufs, body next: Stmts]
+    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, at units: Nat, allocs: Bufs, body next: Stmts]
     | When:  [len: Ex, body next: Stmts]
     | Init:  [buf cells comb: Nat, next: Stmts]
     | Store: [buf: Nat, idx: Ex, val: Sc, next: Stmts]
@@ -811,12 +811,12 @@ lam cells_of (n: Nat, ps: Bufs)@(core.pe.is_closed ps): Nat =
         | End => n
         | Buf (_, cells, next) => cells_of (core.nat.add (n, cells), next);
 
-/// Runs a parallel loop of the host as a kernel: the loop's variable, start, length, step and body.
-anx lam Launcher (sp nv nb: Nat): * = [mem.M sp, «nv; I64», «nb; FlatIn sp», Nat, I64, I64, I64, Stmts] → mem.M sp;
+/// Runs a parallel loop of the host as a kernel: the loop's variable, start, length and step, the buffers each step owns, and the body.
+anx lam Launcher (sp nv nb: Nat): * = [mem.M sp, «nv; I64», «nb; FlatIn sp», Nat, I64, I64, I64, Bufs, Stmts] → mem.M sp;
 lam run {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launcher (sp, nv, nb)) (m: mem.M sp, vars: «nv; I64», bufs: «nb; FlatIn sp», s: Stmts)@(core.pe.is_closed s): mem.M sp =
     match s with
         | Nil => m
-        | For (v, lo, len, step, par, simd, allocs, body, next) =>
+        | For (v, lo, len, step, par, simd, _, _, allocs, body, next) =>
             let base = ex_eval @nv vars lo;
             let range = λ (from to: I64, m: mem.M sp): mem.M sp =
                 let (m, bufs) = allocate @(sp, nb) (m, bufs, allocs);
@@ -825,7 +825,7 @@ lam run {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launcher (sp, 
                 release @(sp, nb) (m, bufs, allocs);
             let count = imax (ex_eval @nv vars len, 0I64);
             let host = (seq_range @sp, par_range)#par (0I64, count, step, m) range;
-            let m = (host, (host, launch (m, vars, bufs, v, base, count, step, body))#par)#dev;
+            let m = (host, (host, launch (m, vars, bufs, v, base, count, step, allocs, body))#par)#dev;
             run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next)
         | When (len, body, next) =>
             let m = loop @sp 0 (0I64, imax (ex_eval @nv vars len, 0I64), 0x4000000000000000I64, m) (λ (_: I64, m: mem.M sp): mem.M sp =
@@ -863,7 +863,7 @@ anx lam parts (p: Prog): [Nat, Nat, Nat, Bufs, Bufs, Stmts] = (p#nv, p#nb, p#np,
 /// The loop that heads the statements `s`: its variable, start, length, step and body, and what follows it.
 anx lam head (s: Stmts)@(core.pe.is_closed s): [v: Nat, lo len: Ex, step: I64, body next: Stmts] =
     match s with
-        | For (v, lo, len, step, _, _, _, body, next) => (v, lo, len, step, body, next)
+        | For (v, lo, len, step, _, _, _, _, _, body, next) => (v, lo, len, step, body, next)
         | Nil => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | When (_, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Init (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
@@ -878,7 +878,7 @@ anx lam exec {np: Nat} (p: Prog) (m: mem.M 0, ps: «np; Flat»): mem.M 0 =
     let nil = core.bitcast Flat 0I64;
     let bufs = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), nil)›;
     let (m, bufs) = allocate @(0, nb) (m, bufs, allocs);
-    let m = run @(0, nv, nb) (par_range, ff, λ (m: mem.M 0, _: «nv; I64», _: «nb; Flat», _: Nat, _ _ _: I64, _: Stmts): mem.M 0 = m) (m, ‹nv; 0I64›, bufs, body);
+    let m = run @(0, nv, nb) (par_range, ff, λ (m: mem.M 0, _: «nv; I64», _: «nb; Flat», _: Nat, _ _ _: I64, _: Bufs, _: Stmts): mem.M 0 = m) (m, ‹nv; 0I64›, bufs, body);
     release @(0, nb) (m, bufs, allocs);
 ///
 /// ### exec_by
@@ -910,7 +910,7 @@ anx lam exec_arena (p: Prog) (m: mem.M 0, base: Flat): mem.M 0 =
     let (allocs, body) = (p#allocs, p#body);
     let bufs = place @nb (base, ‹nb; core.bitcast Flat 0I64›, 0, p#params);
     let (m, bufs) = allocate @(0, nb) (m, bufs, allocs);
-    let m = run @(0, nv, nb) (par_range, ff, λ (m: mem.M 0, _: «nv; I64», _: «nb; Flat», _: Nat, _ _ _: I64, _: Stmts): mem.M 0 = m) (m, ‹nv; 0I64›, bufs, body);
+    let m = run @(0, nv, nb) (par_range, ff, λ (m: mem.M 0, _: «nv; I64», _: «nb; Flat», _: Nat, _ _ _: I64, _: Bufs, _: Stmts): mem.M 0 = m) (m, ‹nv; 0I64›, bufs, body);
     release @(0, nb) (m, bufs, allocs);
 ///
 /// ### arena

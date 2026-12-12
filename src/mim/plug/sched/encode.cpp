@@ -97,7 +97,7 @@ public:
                     res = w_.inj(
                         stmts_, Stmts_ctor::For,
                         w_.tuple({w_.lit_nat(s.var), ex(s.lo), ex(span(s.lo, s.hi)), i64(s.step), w_.lit_bool(s.par),
-                                  w_.lit_bool(innermost(s.body)), bufs(s.allocs), stmts(s.body), res}));
+                                  w_.lit_bool(innermost(s.body)), w_.lit_nat(s.at), w_.lit_nat(s.at_n), bufs(s.allocs), stmts(s.body), res}));
                     break;
                 case StK::When:
                     res = w_.inj(stmts_, Stmts_ctor::When, w_.tuple({ex(span(s.lo, s.hi)), stmts(s.body), res}));

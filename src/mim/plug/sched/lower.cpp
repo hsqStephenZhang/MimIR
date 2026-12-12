@@ -580,6 +580,7 @@ private:
             f.hi   = hi;
             f.step = ts;
             f.par  = par;
+            if (par) f.at = n.at, f.at_n = n.at_n;
             out_.push_back(&f.body);
             if (par) alloc_.push_back(&f.allocs);
             steps_.push_back({t.d, ts, x.lo, par});

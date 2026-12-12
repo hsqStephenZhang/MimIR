@@ -90,7 +90,13 @@ NodeP node(const Def* d) {
                 if (ctor(field(t, 3, 2)).first != Dist_ctor::Block) throw Fail{};
                 res->tiles.push_back({nat(field(t, 3, 0)), size(field(t, 3, 1))});
             }
-            res->par      = ctor(f(4, 1)).first == Mode_ctor::Par;
+            auto [mk, mv] = ctor(f(4, 1));
+            res->par      = mk == Mode_ctor::Par;
+            if (res->par) {
+                auto view = mv->proj(2, 0);
+                res->at   = nat(field(view, 2, 0));
+                res->at_n = nat(field(view, 2, 1));
+            }
             auto [ok, ov] = ctor(f(4, 2));
             res->order    = ok;
             if (ok == Order_ctor::Swizzle) res->order_d = nat(ov->proj(2, 0)), res->group = size(ov->proj(2, 1));

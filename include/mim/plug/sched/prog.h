@@ -46,6 +46,7 @@ struct Stmt {
     Ex lo, hi;
     Int step = 1;
     bool par = false, vec = false;
+    u64 at = 0, at_n = 0;
     std::vector<size_t> allocs;
     std::vector<Stmt> body;
     size_t buf = 0;
