@@ -121,6 +121,13 @@ public:
 
     ir::Spec spec;
 
+    void all_read() const {
+        for (size_t i = 0; i != fn_->num_vars(); ++i)
+            if (fresh_[i])
+                throw Violation{
+                    std::format("the parameter {} is never read, so the specification cannot give it its shape", i)};
+    }
+
     size_t value(const Def* t) {
         if (auto i = memo_.find(t); i != memo_.end()) return i->second;
         if (auto cast = Axm::isa<core::bitcast>(t)) return memo_[t] = value(cast->arg());
@@ -519,6 +526,7 @@ const Def* bridge(World& w, const Def* fn, size_t V, size_t X) {
     auto out = b.value(lam->body());
     if (b.spec.vals[out].input) throw Violation{"the function returns one of its parameters"};
     b.spec.outs = {out};
+    b.all_read();
     if (b.spec.vals.size() != V || b.spec.ext.size() != X)
         throw Violation{std::format("the tensor program has {}, not {} values over {} axes", describe(b.spec), V, X)};
     return Encode(w, V, X).spec(b.spec);
