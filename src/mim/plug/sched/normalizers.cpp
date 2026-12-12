@@ -1,10 +1,17 @@
 #include <mim/driver.h>
 #include <mim/world.h>
 
+#include <mim/plug/ll/ll.h>
+
+#include "mim/plug/sched/math_spec.h"
+#include "mim/plug/sched/prog.h"
 #include "mim/plug/sched/run.h"
 #include "mim/plug/sched/sched.h"
 
 namespace mim::plug::sched {
+
+const Def* encode(World& w, const Def* type, const ir::Prog& prog, MathSpec spec = MathSpec::Torch);
+const Def* bridge(World& w, const Def* fn, size_t V, size_t X);
 
 namespace {
 
@@ -38,7 +45,7 @@ const Def* normalize_replay(const Def* type, const Def* c, const Def* arg) {
     auto in                  = gather(c, spec, s, h, holes);
     if (!in) return nullptr;
     try {
-        return w.lit_nat(ir::replay(in->spec, *in->root, in->holes));
+        return w.lit_nat(ir::replay(in->spec, *in->root, in->holes, math_spec(w.driver())));
     } catch (const ir::Violation& v) {
         reject(arg, "sched.replay", v);
         return nullptr;
@@ -57,6 +64,107 @@ const Def* normalize_peak(const Def* type, const Def* c, const Def* arg) {
         reject(arg, "sched.peak", v);
         return nullptr;
     }
+}
+
+const Def* normalize_spec_of(const Def* type, const Def* c, const Def* arg) {
+    auto [V, X] = c->as<App>()->callee()->as<App>()->args<2>([](const Def* d) { return Lit::isa(d); });
+    if (!V || !X || !arg->is_closed()) return nullptr;
+    try {
+        return bridge(type->world(), arg, *V, *X);
+    } catch (const ir::Violation& v) {
+        reject(arg, "sched.spec_of", v);
+        return nullptr;
+    }
+}
+
+const Def* normalize_mark(const Def* type, const Def*, const Def* arg) {
+    auto& w        = type->world();
+    auto [hint, c] = arg->projs<2>();
+    if (auto h = Lit::isa(hint)) {
+        if (*h == 0 || !w.driver().is_loaded("ll")) return c;
+        return w.app(w.app(*h == 1 ? w.annex<ll::vec>() : w.annex<ll::novec>(), type), c);
+    }
+    return nullptr;
+}
+
+namespace {
+
+const Def* lower_impl(const Def* type, const Def* c, const Def* arg, const Def* spec_def, const Def* s, const Def* h,
+                      const Def* holes, MathSpec ms, std::string_view axm) {
+    auto in = gather(c, spec_def, s, h, holes);
+    if (!in) return nullptr;
+    try {
+        return encode(type->world(), type, ir::lower(in->spec, *in->root, in->holes), ms);
+    } catch (const ir::Violation& v) {
+        reject(arg, axm, v);
+        return nullptr;
+    }
+}
+
+const Def* naive_impl(const Def* type, const Def* c, const Def* arg, const Def* spec, MathSpec ms, std::string_view axm) {
+    auto [V, X] = c->as<App>()->arg()->projs<2>([](const Def* d) { return Lit::isa(d); });
+    if (!V || !X) return nullptr;
+    auto sp = ir::decode_spec(spec, *V, *X);
+    if (!sp) return nullptr;
+    ir::Node root;
+    root.kind = Sched_ctor::Block;
+    for (size_t v = 0; v != sp->vals.size(); ++v)
+        if (!sp->vals[v].input) {
+            root.kids.push_back(std::make_unique<ir::Node>());
+            root.kids.back()->kind = Sched_ctor::Atom;
+            root.kids.back()->vs   = {v};
+        }
+    try {
+        return encode(type->world(), type, ir::lower(*sp, root, {}), ms);
+    } catch (const ir::Violation& v) {
+        reject(arg, axm, v);
+        return nullptr;
+    }
+}
+
+} // namespace
+
+const Def* normalize_lower(const Def* type, const Def* c, const Def* arg) {
+    auto [spec, s, h, holes] = arg->projs<4>();
+    try {
+        return lower_impl(type, c, arg, spec, s, h, holes, math_spec(type->world().driver()), "sched.lower");
+    } catch (const ir::Violation& v) {
+        reject(arg, "sched.lower", v);
+        return nullptr;
+    }
+}
+
+const Def* normalize_lower_with(const Def* type, const Def* c, const Def* arg) {
+    auto [ms_def, spec, s, h, holes] = arg->projs<5>();
+    auto ms_nat                      = Lit::isa(ms_def);
+    if (!ms_nat) return nullptr;
+    auto ms = math_spec_from_nat(*ms_nat);
+    if (!ms) {
+        reject(arg, "sched.lower_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
+        return nullptr;
+    }
+    return lower_impl(type, c, arg, spec, s, h, holes, *ms, "sched.lower_with");
+}
+
+const Def* normalize_naive(const Def* type, const Def* c, const Def* spec) {
+    try {
+        return naive_impl(type, c, spec, spec, math_spec(type->world().driver()), "sched.naive");
+    } catch (const ir::Violation& v) {
+        reject(spec, "sched.naive", v);
+        return nullptr;
+    }
+}
+
+const Def* normalize_naive_with(const Def* type, const Def* c, const Def* arg) {
+    auto [ms_def, spec] = arg->projs<2>();
+    auto ms_nat         = Lit::isa(ms_def);
+    if (!ms_nat) return nullptr;
+    auto ms = math_spec_from_nat(*ms_nat);
+    if (!ms) {
+        reject(arg, "sched.naive_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
+        return nullptr;
+    }
+    return naive_impl(type, c, arg, spec, *ms, "sched.naive_with");
 }
 
 MIM_sched_NORMALIZER_IMPL

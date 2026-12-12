@@ -13,6 +13,11 @@
 plugin core;
 plugin option;
 plugin vec;
+plugin mem;
+plugin math;
+plugin affine;
+plugin cps;
+plugin omp;
 ///
 /// ## Types
 ///
@@ -102,8 +107,9 @@ anx nom Role = [ns: Nat, stages: List ns Nat, copies: Size, regs: Size, nt: Nat,
 /// - `Lift vs law axis`: rewrite the reductions of `vs` by a law of the contract, along `axis` if given.
 /// - `Split vs r u`: split the reductions of `vs` (all reductions along `r` if none) into `u` independent accumulators, folded where they leave their scope.
 /// - `Peel d cuts body`: run `body` on each of the consecutive segments of axis `d` that the affine `cuts` of the other coordinates delimit (causal bands, tails).
-/// - `Keep vs mem lay pre body`: the values `vs` live in `mem` as `lay` within the enclosing scope, filled by the producer's schedule `body`; `pre` says a read-only input already arrives laid out so.
-/// - `Carry vs mem axis`: the state `vs` is carried in `mem` across the steps of `axis`; each `Carry` is a channel of its own.
+/// - `Keep vs lvl lay pre body slide`: the values `vs` live in `lvl` as `lay` within the enclosing scope, filled by the producer's schedule `body`; `pre` says a read-only input already arrives laid out so.
+///   With `slide`, the box is a ring along that axis: what the previous step of the enclosing loop holds stays, and `body` only produces what is new.
+/// - `Carry vs lvl axis`: the state `vs` is carried in `lvl` across the steps of `axis`; each `Carry` is a channel of its own.
 /// - `Atom k v`: the leaf computing `v` is the target's atom `k`.
 /// - `Pipeline d ts depth stages roles`: the steps of `d` in tiles of `ts` flow through `stages` with `depth` buffers, mapped to `roles`.
 /// - `Either a b`: a choice for search; `Hole`: a sub-schedule for search, or the inline fill of a pointwise producer.
@@ -114,8 +120,8 @@ anx nom Sched (V X: Nat) =
     | Lift:     [n: Nat, vs: List n (Idx V), law: Nat, axis: option.Opt@(Idx X)]
     | Split:    [n: Nat, vs: List n (Idx V), r: Idx X, u: Size]
     | Peel:     [d: Idx X, n: Nat, cuts: List n (Cut X), body: Sched (V, X)]
-    | Keep:     [n: Nat, vs: List n (Idx V), mem: option.Opt@Nat, lay: option.Opt@Nat, pre: Bool, body: Sched (V, X)]
-    | Carry:    [n: Nat, vs: List n (Idx V), mem: option.Opt@Nat, axis: Idx X]
+    | Keep:     [n: Nat, vs: List n (Idx V), lvl: option.Opt@Nat, lay: option.Opt@Nat, pre: Bool, body: Sched (V, X), slide: option.Opt@(Idx X)]
+    | Carry:    [n: Nat, vs: List n (Idx V), lvl: option.Opt@Nat, axis: Idx X]
     | Atom:     [k: Nat, v: Idx V]
     | Pipeline: [d: Idx X, ts depth: Size, n: Nat, stages: List n (Sched (V, X)), g: Nat, roles: List g Role]
     | Either:   [a b: Sched (V, X)]
@@ -138,14 +144,20 @@ anx lam block {V X: Nat} {n: Nat} (ss: List n (Sched (V, X))): Sched (V, X) = (S
 anx lam over {V X: Nat} (p: Part X, mode: Mode, body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Over (p, mode, (Order X)#Lex, body);
 anx lam over_in {V X: Nat} (p: Part X, mode: Mode, order: Order X, body: Sched (V, X)): Sched (V, X) = (Sched (V, X))#Over (p, mode, order, body);
 anx lam swizzle {X: Nat} (d: Idx X, group: Size): Order X = (Order X)#Swizzle (d, group);
-anx lam keep {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, body: Sched (V, X)): Sched (V, X) =
-    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#None, ff, body);
-anx lam keep_as {V X: Nat} {n: Nat} (vs: List n (Idx V), mem lay: Nat, body: Sched (V, X)): Sched (V, X) =
-    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#Some lay, ff, body);
-anx lam prepacked {V X: Nat} {n: Nat} (vs: List n (Idx V), mem lay: Nat): Sched (V, X) =
-    (Sched (V, X))#Keep (n, vs, option.Opt#Some mem, option.Opt#Some lay, tt, (Sched (V, X))#Hole);
-anx lam carry {V X: Nat} {n: Nat} (vs: List n (Idx V), mem: Nat, axis: Idx X): Sched (V, X) =
-    (Sched (V, X))#Carry (n, vs, option.Opt#Some mem, axis);
+anx lam keep {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl: Nat, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#None, ff, body, option.Opt#None);
+anx lam keep_as {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl lay: Nat, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#Some lay, ff, body, option.Opt#None);
+anx lam prepacked {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl lay: Nat): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#Some lay, tt, (Sched (V, X))#Hole, option.Opt#None);
+/// A `keep` whose box slides along `axis` as a ring: a line buffer.
+anx lam ring {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl: Nat, axis: Idx X, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#None, ff, body, option.Opt#Some axis);
+/// A `ring` stored in the layout `lay`.
+anx lam ring_as {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl lay: Nat, axis: Idx X, body: Sched (V, X)): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#Some lay, ff, body, option.Opt#Some axis);
+anx lam carry {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl: Nat, axis: Idx X): Sched (V, X) =
+    (Sched (V, X))#Carry (n, vs, option.Opt#Some lvl, axis);
 anx lam atom {V X: Nat} (k: Nat, v: Idx V): Sched (V, X) = (Sched (V, X))#Atom (k, v);
 anx lam skip {V X: Nat}: Sched (V, X) = (Sched (V, X))#Block (0, list @0 @(Sched (V, X)) ());
 anx lam lift {V X: Nat} {n: Nat} (vs: List n (Idx V), law: Nat, axis: Idx X): Sched (V, X) = (Sched (V, X))#Lift (n, vs, law, option.Opt#Some axis);
@@ -183,8 +195,8 @@ anx nom Hold =
     | Issue:  []
     | Retire: [];
 
-anx nom Operand = [mem: Nat, by: View, lay: Nat, align: Nat, written: Bool, hold: Hold];
-anx lam operand (mem: Nat, by: View, lay align: Nat, written: Bool, hold: Hold): Operand = (mem, by, lay, align, written, hold) inj Operand;
+anx nom Operand = [lvl: Nat, by: View, lay: Nat, align: Nat, written: Bool, hold: Hold];
+anx lam operand (lvl: Nat, by: View, lay align: Nat, written: Bool, hold: Hold): Operand = (lvl, by, lay, align, written, hold) inj Operand;
 
 anx nom AtomSig = [n: Nat, ops: List n Operand, async: Bool, pipe: Nat, exec: View, tput lat: Nat];
 anx lam sync_atom {n: Nat} (ops: List n Operand, pipe: Nat, exec: View, tput lat: Nat): AtomSig = (n, ops, ff, pipe, exec, tput, lat) inj AtomSig;
@@ -240,7 +252,7 @@ anx lam nodes {V X: Nat} (s: Sched (V, X))@(core.pe.is_closed s): Nat =
         | Lift _                          => 1
         | Split _                         => 1
         | Peel (_, _, _, b)               => core.nat.add (1, nodes @(V, X) b)
-        | Keep (_, _, _, _, _, b)         => core.nat.add (1, nodes @(V, X) b)
+        | Keep (_, _, _, _, _, b, _)      => core.nat.add (1, nodes @(V, X) b)
         | Carry _                         => 1
         | Atom _                          => 1
         | Pipeline (_, _, _, n, ss, _, _) => core.nat.add (1, sum @n ss)
@@ -255,7 +267,7 @@ anx lam holes {V X: Nat} (s: Sched (V, X))@(core.pe.is_closed s): Nat =
         | Lift _                                => 0
         | Split (_, _, _, u)                    => size_holes u
         | Peel (_, _, _, b)                     => holes @(V, X) b
-        | Keep (_, _, _, _, _, b)               => holes @(V, X) b
+        | Keep (_, _, _, _, _, b, _)            => holes @(V, X) b
         | Carry _                               => 0
         | Atom _                                => 0
         | Pipeline (_, ts, depth, n, ss, g, rs) =>
@@ -282,9 +294,9 @@ anx lam view_units (v: View): Nat = v#n;
 ///
 /// Each expands to the constructors above, so E and R see only those.
 ///
-/// Accumulates the reduction `v` in `mem` over `axis`, one `atom k` per step of `step`.
-anx lam reduce {V X: Nat} (v: Idx V, mem: Nat, axis: Idx X, step: Size, k: Nat): Sched (V, X) =
-    let acc: Sched (V, X)   = carry @(V, X) @1 (one v, mem, axis);
+/// Accumulates the reduction `v` in `lvl` over `axis`, one `atom k` per step of `step`.
+anx lam reduce {V X: Nat} (v: Idx V, lvl: Nat, axis: Idx X, step: Size, k: Nat): Sched (V, X) =
+    let acc: Sched (V, X)   = carry @(V, X) @1 (one v, lvl, axis);
     let steps: Sched (V, X) = over @(V, X) (tiles @X @1 (one (tile @X (axis, step))), seq, atom @(V, X) (k, v));
     block @(V, X) @2 (list (acc, steps));
 /// One `atom k` for `v` per step of `step` along `axis`.
@@ -346,22 +358,38 @@ anx lam blis {V X: Nat} (c a b: Idx V, m n k: Idx X, fma: Nat, reg l2 l3: Nat, a
     let panel: Sched (V, X)  = block @(V, X) @2 (list (pack_b, per_core));
     let kc: Sched (V, X)     = over @(V, X) (tiles @X @1 (one (tile @X (k, hole (core.nat.add (h, 1))))), seq, panel);
     over @(V, X) (tiles @X @1 (one (tile @X (n, hole h))), seq, kc);
+/// `blis` with `a` packed as the layout `la` and `b` as `lb`.
+anx lam blis_as {V X: Nat} (c a b: Idx V, m n k: Idx X, fma: Nat, reg l2 l3: Nat, la lb: Nat, at: View, h: Nat): Sched (V, X) =
+    let micro: Sched (V, X) = over @(V, X) (tiles @X @2 (list (tile @X (n, hole (core.nat.add (h, 3))), tile @X (m, hole (core.nat.add (h, 4))))), seq,
+        reduce @(V, X) (c, reg, k, lit 1, fma));
+    let pack_a: Sched (V, X) = keep_as @(V, X) @1 (one a, l2, la, (Sched (V, X))#Hole);
+    let per_core: Sched (V, X) = over @(V, X) (tiles @X @1 (one (tile @X (m, hole (core.nat.add (h, 2))))), par (at, auto), block @(V, X) @2 (list (pack_a, micro)));
+    let pack_b: Sched (V, X) = keep_as @(V, X) @1 (one b, l3, lb, (Sched (V, X))#Hole);
+    let panel: Sched (V, X)  = block @(V, X) @2 (list (pack_b, per_core));
+    let kc: Sched (V, X)     = over @(V, X) (tiles @X @1 (one (tile @X (k, hole (core.nat.add (h, 1))))), seq, panel);
+    over @(V, X) (tiles @X @1 (one (tile @X (n, hole h))), seq, kc);
 ///
 /// The tensor equations a schedule implements: value `v` is an input or computed over the axes `dims`, from the values it reads at affine indices, reduced over `red` with `comb`.
 /// A value reads only values with smaller ids; `ops` and `combs` name the operators.
+/// `Call` is `Compute` with the operator given as a function of up to three operands, as a tensor program has it.
 ///
-anx nom Access (V X: Nat) = [v: Idx V, n: Nat, idx: List n (Cut X)];
+anx nom Access (V X: Nat) = [v: Idx V, n: Nat, idx: List n (Cut X), off: List n Nat, pad: Bool];
 anx nom Val (V X: Nat) =
     | Input:   [n: Nat, dims: List n (Idx X)]
-    | Compute: [n: Nat, dims: List n (Idx X), op: Nat, nr: Nat, reads: List nr (Access (V, X)), nk: Nat, red: List nk (Idx X), comb: Nat];
+    | Compute: [n: Nat, dims: List n (Idx X), op: Nat, nr: Nat, reads: List nr (Access (V, X)), nk: Nat, red: List nk (Idx X), comb: Nat]
+    | Call:    [n: Nat, dims: List n (Idx X), f: «3; math.F32» → math.F32, nr: Nat, reads: List nr (Access (V, X)), nk: Nat, red: List nk (Idx X), comb: Nat];
 anx nom Spec (V X: Nat) = [ext: List X Nat, vals: List V (Val (V, X)), no: Nat, outs: List no (Idx V)];
 
 anx lam ax {X: Nat} (d: Idx X): Cut X = cut @X @1 (one (term @X (d, 1)), 0, 1);
 anx lam ax_sum {X: Nat} (d e: Idx X): Cut X = cut @X @2 (list (term @X (d, 1), term @X (e, 1)), 0, 1);
-anx lam access {V X: Nat} {n: Nat} (v: Idx V, idx: List n (Cut X)): Access (V, X) = (v, n, idx) inj Access (V, X);
+anx lam access {V X: Nat} {n: Nat} (v: Idx V, idx: List n (Cut X)): Access (V, X) = (v, n, idx, list @n @Nat ‹n; 0›, ff) inj Access (V, X);
+/// Reads `v` at `idx − off`, which is zero outside the extents of `v`: a zero-padded read.
+anx lam padded {V X: Nat} {n: Nat} (v: Idx V, idx: List n (Cut X), off: List n Nat): Access (V, X) = (v, n, idx, off, tt) inj Access (V, X);
 anx lam input {V X: Nat} {n: Nat} (dims: List n (Idx X)): Val (V, X) = (Val (V, X))#Input (n, dims);
 anx lam compute {V X: Nat} {n nr nk: Nat} (dims: List n (Idx X), op: Nat, reads: List nr (Access (V, X)), red: List nk (Idx X), comb: Nat): Val (V, X) =
     (Val (V, X))#Compute (n, dims, op, nr, reads, nk, red, comb);
+anx lam call {V X: Nat} {n nr nk: Nat} (dims: List n (Idx X), f: «3; math.F32» → math.F32, reads: List nr (Access (V, X)), red: List nk (Idx X), comb: Nat): Val (V, X) =
+    (Val (V, X))#Call (n, dims, f, nr, reads, nk, red, comb);
 anx lam spec {V X: Nat} {no: Nat} (ext: List X Nat, vals: List V (Val (V, X)), outs: List no (Idx V)): Spec (V, X) = (ext, vals, no, outs) inj Spec (V, X);
 
 /// The pointwise operator of a value over its reads `r0`, `r1`, `r2`.
@@ -381,20 +409,33 @@ pub mod ops
     /// `1/sqrt(r0² + 1e-5)`, defined for every `r0`.
     pub let rsqrt_sq = 12;
     pub let sub_mul = 13;
+    /// `1/sqrt(r0 + 1e-5)`, PyTorch LayerNorm inverse standard deviation with default `eps = 1e-5`.
+    pub let rsqrt_eps = 14;
+    /// `1/sqrt(r0 + r1)`, inverse standard deviation with explicit `eps` in `r1`.
+    pub let rsqrt_add = 15;
+    /// PyTorch `gelu(r0 + r1, approximate="tanh")`.
+    pub let gelu_tanh_add = 16;
 end
 
 pub mod combs
     pub let sum = 0;
     pub let max = 1;
 end
+
+/// Selectable math specifications for `sched.lower_with` and `sched.naive_with`.
+pub mod math_spec
+    pub let torch = 0;
+    pub let strict = 1;
+    pub let fast = 2;
+end
 ///
 /// ### replay, peak
 ///
 /// `replay` runs a schedule whose holes are `holes` on fixed pseudo-random inputs with the reference interpreter, once per choice of its `Either`s, and compares the outputs with the specification's; it yields the number of runs and reports the first violation as an error.
-/// `peak` is the most bytes of storage level `mem` that the `Keep`s of the schedule hold at once.
+/// `peak` is the most bytes of storage level `lvl` that the `Keep`s of the schedule hold at once.
 ///
 axm replay: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Nat, normalize_replay;
-axm peak: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat», mem: Nat] → Nat, normalize_peak;
+axm peak: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat», lvl: Nat] → Nat, normalize_peak;
 ///
 /// ## Laws
 ///
@@ -411,6 +452,16 @@ pub mod laws
     pub let linear_attn_chunk_scan = 7;
     pub let split_lanes = 8;
     pub let distrib = 9;
+end
+///
+/// ## Layouts
+///
+/// How a `keep` stores its box: `rows` is row-major in the order of the value's axes.
+/// `panel (i, w)` splits the `i`-th axis into panels of `w` and stores panel, the other axes, then the offset within the panel: with `w = mr` it is the packed `[Mc/Mr, Kc, Mr]` of a BLIS micro-kernel.
+///
+pub mod lays
+    pub let rows = 0;
+    pub lam panel (i w: Nat): Nat = core.nat.add (1, core.nat.add (i, core.nat.mul (8, w)));
 end
 ///
 /// ## Target Data
@@ -545,3 +596,277 @@ pub mod sm90
                              alu, warp, 200, 25)),
             3, option.Opt#Some warpgroup);
 end
+
+///
+/// ## Loop Programs
+///
+/// L, the lowering of design 09: `lower` turns a schedule into a deterministic loop program over flat buffers, and `exec` interprets that program, so partial evaluation leaves the loops.
+///
+/// ### Ex, Sc, Bufs, Stmts
+///
+/// An index expression, a scalar, the buffers a scope allocates, and a statement followed by the rest of its block.
+/// `Shr` and `Mod` take a literal; `Op` applies an operator of `ops` to up to three scalars.
+///
+anx nom Ex =
+    | Const: I64
+    | Var:   Nat
+    | Add:   [a b: Ex]
+    | Sub:   [a b: Ex]
+    | Mul:   [a: Ex, c: I64]
+    | Shr:   [a: Ex, c: I64]
+    | Mod:   [a: Ex, c: Nat]
+    | Min:   [a b: Ex]
+    | Max:   [a b: Ex];
+
+anx nom Sc =
+    | Load: [buf: Nat, idx: Ex]
+    | Op:   [op: Nat, a b c: Sc]
+    | Call: [f: «3; math.F32» → math.F32, a b c: Sc]
+    | Comb: [comb: Nat, a b: Sc]
+    | Unit: Nat
+    | Guard: [e: Ex, n: I64, a: Sc]
+    | Count: Ex
+    | None: [];
+
+anx nom Bufs =
+    | End: []
+    | Buf: [buf cells: Nat, next: Bufs];
+
+anx nom Stmts =
+    | Nil:   []
+    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, allocs: Bufs, body next: Stmts]
+    | When:  [len: Ex, body next: Stmts]
+    | Init:  [buf cells comb: Nat, next: Stmts]
+    | Store: [buf: Nat, idx: Ex, val: Sc, next: Stmts]
+    | Accum: [buf: Nat, idx: Ex, val: Sc, comb: Nat, next: Stmts];
+///
+/// ### Prog
+///
+/// A loop program over `nv` loop variables and `nb` buffers, the first `np` of which are the inputs and outputs of the specification in the order of their ids, listed with their sizes in `params`.
+///
+anx nom Prog = [nv nb np: Nat, params allocs: Bufs, body: Stmts];
+///
+/// ### lower
+///
+/// The loop program of schedule `s` with the holes `holes`, taking the first alternative of every `Either`.
+///
+axm lower: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower;
+/// Like `lower`, using the math specification `ms` (`sched.math_spec`).
+axm lower_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower_with;
+///
+/// ### spec_of
+///
+/// The specification of the tensor program `f`, a function from tensors to a tensor: its parameters are the inputs, in order, and every operation is one computed value.
+/// `V` and `X` have to be given; a mismatch is reported together with the values and axes found.
+///
+axm spec_of: {V X: Nat} → {T: *} → T → Spec (V, X), normalize_spec_of;
+///
+/// ### naive
+///
+/// The loop program that computes every value of the specification in full, one after the other: the reference a schedule's program is compared with.
+///
+axm naive: {V X: Nat} → Spec (V, X) → Prog, normalize_naive;
+/// Like `naive`, using the math specification `ms` (`sched.math_spec`).
+axm naive_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X)] → Prog, normalize_naive_with;
+///
+/// ### exec
+///
+/// Runs a loop program on the buffers `ps` of its inputs and outputs, each a row-major array of `F32`.
+///
+let Big = 1099511627776;
+anx let Flat = mem.Ptr0 «1099511627776; math.F32»;
+let F = math.F32;
+let fm = math.mode.contract;
+
+lam imin (a b: I64): I64 = (b, a)#(core.icmp.sl (a, b));
+lam imax (a b: I64): I64 = (a, b)#(core.icmp.sl (a, b));
+
+lam ex_eval {nv: Nat} (vars: «nv; I64») (e: Ex)@(core.pe.is_closed e): I64 =
+    match e with
+        | Const c    => c
+        | Var i      => vars#(core.idx 0 nv i)
+        | Add (a, b) => core.wrap.add 0 (ex_eval @nv vars a, ex_eval @nv vars b)
+        | Sub (a, b) => core.wrap.sub 0 (ex_eval @nv vars a, ex_eval @nv vars b)
+        | Mul (a, c) => core.wrap.mul 0 (ex_eval @nv vars a, c)
+        | Shr (a, c) => core.shr.l (ex_eval @nv vars a, c)
+        | Mod (a, c) => core.rem c (ex_eval @nv vars a)
+        | Min (a, b) => imin (ex_eval @nv vars a, ex_eval @nv vars b)
+        | Max (a, b) => imax (ex_eval @nv vars a, ex_eval @nv vars b);
+
+lam cell {nv nb: Nat} (vars: «nv; I64», bufs: «nb; Flat») (buf: Nat, idx: Ex): mem.Ptr0 F =
+    let bytes = core.bitcast (mem.Ptr0 I8) (bufs#(core.idx 0 nb buf));
+    core.bitcast (mem.Ptr0 F) (mem.ptradd (bytes, core.wrap.mul 0 (ex_eval @nv vars idx, 4I64)));
+
+lam apply (op: Nat, x y z: F): F =
+    let v = math.arith.add fm (x, y);
+    let d = math.arith.sub fm (x, y);
+    let gelu = math.arith.mul fm (math.arith.mul fm (0.5:F, v),
+        math.arith.add fm (1.0:F, math.er.f 0 (math.arith.mul fm (v, 0.70710678118654752440:F))));
+    let cube = math.arith.mul fm (v, math.arith.mul fm (v, v));
+    let gelu_tanh = math.arith.mul fm (math.arith.mul fm (0.5:F, v),
+        math.arith.add fm (1.0:F, math.tri.tanh 0 (math.arith.mul fm (0.7978845608028654:F, math.arith.add fm (v, math.arith.mul fm (0.044715:F, cube))))));
+    let fma = math.arith.add fm (math.arith.mul fm (x, y), z);
+    (x,
+     math.arith.mul fm (x, y),
+     v,
+     math.extrema.ieee754max 0 (x, 0.0:F),
+     gelu,
+     math.exp.exp 0 d,
+     math.arith.div fm (x, y),
+     math.extrema.ieee754max 0 (fma, 0.0:F),
+     d,
+     math.extrema.ieee754max 0 (v, 0.0:F),
+     fma,
+     math.arith.mul fm (d, d),
+     math.arith.div fm (1.0:F, math.rt.sq 0 (math.arith.add fm (math.arith.mul fm (x, x), 0.00001:F))),
+     math.arith.mul fm (d, z),
+     math.arith.div fm (1.0:F, math.rt.sq 0 (math.arith.add fm (x, 0.00001:F))),
+     math.arith.div fm (1.0:F, math.rt.sq 0 (math.arith.add fm (x, y))),
+     gelu_tanh)#(core.idx 0 17 op);
+
+lam identity (comb: Nat): F = (0.0:F, math.neg_inf math.f32)#(core.idx 0 2 comb);
+lam combine (comb: Nat, a b: F): F =
+    (math.arith.add fm (a, b),
+     math.extrema.ieee754max 0 (a, b),
+     math.arith.add 0 (a, b),
+     math.extrema.ieee754max 0 (a, b),
+     math.arith.add 0b1011100 (a, b),
+     math.extrema.fmax 0 (a, b))#(core.idx 0 6 comb);
+
+lam sc_eval {nv nb: Nat} (vars: «nv; I64», bufs: «nb; Flat») (s: Sc, m: mem.M 0)@(core.pe.is_closed s): [mem.M 0, F] =
+    match s with
+        | Load (buf, idx) => mem.load (m, cell @(nv, nb) (vars, bufs) (buf, idx))
+        | Op (op, a, b, c) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (a, m);
+            let (m, y) = sc_eval @(nv, nb) (vars, bufs) (b, m);
+            let (m, z) = sc_eval @(nv, nb) (vars, bufs) (c, m);
+            (m, apply (op, x, y, z))
+        | Call (f, a, b, c) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (a, m);
+            let (m, y) = sc_eval @(nv, nb) (vars, bufs) (b, m);
+            let (m, z) = sc_eval @(nv, nb) (vars, bufs) (c, m);
+            (m, f (x, y, z))
+        | Comb (comb, a, b) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (a, m);
+            let (m, y) = sc_eval @(nv, nb) (vars, bufs) (b, m);
+            (m, combine (comb, x, y))
+        | Unit comb => (m, identity comb)
+        | Count e => (m, math.conv.s2f math.f32 (ex_eval @nv vars e))
+        | Guard (e, n, a) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (a, m);
+            (m, (0.0:F, x)#(core.icmp.ul (ex_eval @nv vars e, n)))
+        | None => (m, 0.0:F);
+
+/// The loops that enclose a vector loop: 0 leaves them to LLVM, 2 forbids vectorizing them.
+let outer = 2;
+/// The exit condition `c` of a loop, wrapped in `ll.vec` (1) or `ll.novec` (2) when the `ll` plugin is loaded.
+axm mark: [hint: Nat, c: Bool] → Bool, normalize_mark;
+/// A guarded loop that tests at its end: LLVM vectorizes the register tile only in this form once the loop sits in an outlined kernel.
+/// `hint` nominates it as a vector loop (1) or forbids vectorizing it (2).
+lam loop (hint: Nat) (lo hi step: I64, m: mem.M 0) (body: [I64, mem.M 0] → mem.M 0): mem.M 0 =
+    fun run (m: mem.M 0)@tt: mem.M 0 =
+        (exit, iter)#(core.icmp.sl (lo, hi)) (lo, m)
+        where
+            con iter (i: I64, m: mem.M 0) =
+                let m = body (i, m);
+                let j = core.wrap.add core.mode.nsw (i, step);
+                (exit, iter)#(mark (hint, core.icmp.sl (j, hi))) (j, m);
+            con exit (_: I64, m: mem.M 0) = return m;
+        end;
+    cps.cps2ds run m;
+
+lam seq_range (lo hi _: I64, m: mem.M 0) (range: [I64, I64, mem.M 0] → mem.M 0): mem.M 0 = range (lo, hi, m);
+lam par_range (lo hi step: I64, m: mem.M 0) (range: [I64, I64, mem.M 0] → mem.M 0): mem.M 0 =
+    omp.par_for chunk (m, lo, hi, step)
+    where
+        con chunk (m: mem.M 0, lo hi: I64, k: Cn mem.M 0) = k (range (lo, hi, m));
+    end;
+
+let on_stack = 1024;
+
+lam allocate {nb: Nat} (m: mem.M 0, bufs: «nb; Flat», bs: Bufs)@(core.pe.is_closed bs): [mem.M 0, «nb; Flat»] =
+    match bs with
+        | End => (m, bufs)
+        | Buf (buf, cells, next) =>
+            let heap = λ (m: mem.M 0): [mem.M 0, Flat] = let (m, p) = mem.alloc («cells; F», 0) m; (m, core.bitcast Flat p);
+            let stack = λ (m: mem.M 0): [mem.M 0, Flat] = let (m, p) = cps.cps2ds (mem.slot («cells; F», 0)) m; (m, core.bitcast Flat p);
+            let (m, p) = (heap, stack)#(core.ncmp.le (cells, on_stack)) m;
+            allocate @nb (m, bufs#(core.idx 0 nb buf) ← p, next);
+
+lam release {nb: Nat} (m: mem.M 0, bufs: «nb; Flat», bs: Bufs)@(core.pe.is_closed bs): mem.M 0 =
+    match bs with
+        | End => m
+        | Buf (buf, cells, next) =>
+            let m = (mem.free (m, bufs#(core.idx 0 nb buf)), m)#(core.ncmp.le (cells, on_stack));
+            release @nb (m, bufs, next);
+
+lam cells_of (n: Nat, ps: Bufs)@(core.pe.is_closed ps): Nat =
+    match ps with
+        | End => n
+        | Buf (_, cells, next) => cells_of (core.nat.add (n, cells), next);
+
+lam run {nv nb: Nat} (m: mem.M 0, vars: «nv; I64», bufs: «nb; Flat», s: Stmts)@(core.pe.is_closed s): mem.M 0 =
+    match s with
+        | Nil => m
+        | For (v, lo, len, step, par, simd, allocs, body, next) =>
+            let base = ex_eval @nv vars lo;
+            let range = λ (from to: I64, m: mem.M 0): mem.M 0 =
+                let (m, bufs) = allocate @nb (m, bufs, allocs);
+                let m = loop ((outer, 1)#simd) (from, to, step, m) (λ (t: I64, m: mem.M 0): mem.M 0 =
+                    run @(nv, nb) (m, vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, t), bufs, body));
+                release @nb (m, bufs, allocs);
+            let m = (seq_range, par_range)#par (0I64, imax (ex_eval @nv vars len, 0I64), step, m) range;
+            run @(nv, nb) (m, vars, bufs, next)
+        | When (len, body, next) =>
+            let m = loop 0 (0I64, imax (ex_eval @nv vars len, 0I64), 0x4000000000000000I64, m) (λ (_: I64, m: mem.M 0): mem.M 0 =
+                run @(nv, nb) (m, vars, bufs, body));
+            run @(nv, nb) (m, vars, bufs, next)
+        | Init (buf, cells, comb, next) =>
+            let p = bufs#(core.idx 0 nb buf);
+            let m = loop 0 (0I64, core.bitcast I64 cells, 1I64, m) (λ (i: I64, m: mem.M 0): mem.M 0 =
+                mem.store (m, mem.lea (p, core.conv.u Big i), identity comb));
+            run @(nv, nb) (m, vars, bufs, next)
+        | Store (buf, idx, val, next) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (val, m);
+            let m = mem.store (m, cell @(nv, nb) (vars, bufs) (buf, idx), x);
+            run @(nv, nb) (m, vars, bufs, next)
+        | Accum (buf, idx, val, comb, next) =>
+            let (m, x) = sc_eval @(nv, nb) (vars, bufs) (val, m);
+            let p = cell @(nv, nb) (vars, bufs) (buf, idx);
+            let (m, old) = mem.load (m, p);
+            let m = mem.store (m, p, combine (comb, old, x));
+            run @(nv, nb) (m, vars, bufs, next);
+
+anx lam exec {np: Nat} (p: Prog) (m: mem.M 0, ps: «np; Flat»): mem.M 0 =
+    let (nv, nb) = (p#nv, p#nb);
+    let (allocs, body) = (p#allocs, p#body);
+    let nil = core.bitcast Flat 0I64;
+    let bufs = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), nil)›;
+    let (m, bufs) = allocate @nb (m, bufs, allocs);
+    let m = run @(nv, nb) (m, ‹nv; 0I64›, bufs, body);
+    release @nb (m, bufs, allocs);
+///
+/// ### exec_arena
+///
+/// Runs a loop program whose inputs and outputs lie one after the other in the array at `base`.
+///
+lam place {nb: Nat} (base: Flat, bufs: «nb; Flat», off: Nat, ps: Bufs)@(core.pe.is_closed ps): «nb; Flat» =
+    match ps with
+        | End => bufs
+        | Buf (buf, cells, next) =>
+            let p = core.bitcast Flat (mem.lea (base, core.idx 0 Big off));
+            place @nb (base, bufs#(core.idx 0 nb buf) ← p, core.nat.add (off, cells), next);
+
+anx lam exec_arena (p: Prog) (m: mem.M 0, base: Flat): mem.M 0 =
+    let (nv, nb) = (p#nv, p#nb);
+    let (allocs, body) = (p#allocs, p#body);
+    let bufs = place @nb (base, ‹nb; core.bitcast Flat 0I64›, 0, p#params);
+    let (m, bufs) = allocate @nb (m, bufs, allocs);
+    let m = run @(nv, nb) (m, ‹nv; 0I64›, bufs, body);
+    release @nb (m, bufs, allocs);
+///
+/// ### arena
+///
+/// The number of cells of the inputs and outputs of a loop program.
+///
+anx lam arena (p: Prog): Nat = cells_of (0, p#params);

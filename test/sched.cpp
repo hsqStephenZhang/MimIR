@@ -1,8 +1,17 @@
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <set>
+#include <sstream>
 
 #include <doctest/doctest.h>
 
+#include <mim/driver.h>
+#include <mim/lam.h>
+#include <mim/ast/parser.h>
+
+#include <mim/plug/math/math.h>
+#include <mim/plug/sched/math_spec.h>
 #include <mim/plug/sched/run.h>
 
 using namespace mim::plug::sched::ir;
@@ -240,9 +249,134 @@ TEST_CASE("sched R: rejections") {
     CHECK(rejection(spec, *hollow) == "the producer of the `keep` of v2 leaves (0, 0) incomplete");
 
     CHECK(rejection(spec, *block()) == "output v3 at (0, 0) is never completed");
-    CHECK(rejection(spec, *node(sched::Sched_ctor::Lift)) == "`lift` is executed from P2 on");
+    CHECK(rejection(spec, *node(sched::Sched_ctor::Lift)) == "`lift` by law 0 is not executed yet; only `online_softmax` and `welford`");
 
     // The race needs two tiles: a `par` over one tile of k is fine.
     auto one = over({{0, lit(4)}, {1, lit(4)}}, block(over({{2, lit(4)}}, atom(2), true), relu()));
     CHECK(rejection(spec, *one).empty());
+}
+
+namespace {
+
+bool same_double(double a, double b) {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    if (a == 0.0 && b == 0.0) return std::signbit(a) == std::signbit(b);
+    return a == b;
+}
+
+void load_math_plugin(mim::Driver& driver) {
+    auto& w = driver.world();
+    w.set("sched_math_test");
+    auto ast    = mim::ast::AST(w);
+    auto parser = mim::ast::Parser(ast);
+    auto source = std::istringstream("plugin math;");
+    auto file   = parser.import(source, "sched_math_test.mim");
+    REQUIRE(file);
+    file->bind(ast);
+    ast.error().ack();
+    file->compile(ast);
+    driver.move_to_library(w);
+}
+
+} // namespace
+
+TEST_CASE("sched math_spec: single definition agrees between eval_op, emit_op, and eval_scalar") {
+    mim::Driver driver;
+    load_math_plugin(driver);
+    auto& w = driver.world();
+
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<std::vector<double>> inputs = {
+        {0.7, 0.3, -0.4},
+        {4.0, 0.25, 1.5},
+        {-0.0, 0.0, 0.5},
+        {qnan, 0.5, 1.0},
+        {0.5, qnan, 1.0},
+    };
+
+    for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict, sched::MathSpec::Fast}) {
+        for (u64 op = 0; op != sched::num_ops; ++op) {
+            auto* fn = sched::emit_op(w, op, spec);
+            for (const auto& r : inputs) {
+                double direct  = sched::eval_op(op, r, spec);
+                double via_mim = sched::eval_scalar(fn, r, spec);
+                CAPTURE(op);
+                CAPTURE(static_cast<u64>(spec));
+                CHECK(same_double(direct, via_mim));
+            }
+        }
+    }
+
+    // PyTorch exact erf GELU (op 4) differs materially from tanh approximation (op 16) at v = 1.5.
+    double v        = 1.5;
+    double ref_erf  = 0.5 * v * (1.0 + std::erf(v * 0.70710678118654752440));
+    double ref_tanh = 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)));
+    CHECK(sched::eval_op(4, {1.0, 0.5, 0.0}, sched::MathSpec::Torch) == doctest::Approx(ref_erf).epsilon(1e-6));
+    CHECK(sched::eval_op(16, {1.0, 0.5, 0.0}, sched::MathSpec::Torch) == doctest::Approx(ref_tanh).epsilon(1e-6));
+    CHECK(std::abs(ref_erf - ref_tanh) > 1e-4);
+
+    // True LayerNorm rsqrt(var + 1e-5) (op 14) on var = 4 gives ~0.5, not rsqrt_sq's ~0.25.
+    CHECK(sched::eval_op(14, {4.0, 0.0, 0.0}, sched::MathSpec::Torch) == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-5)).epsilon(1e-6));
+    CHECK(sched::eval_op(15, {4.0, 1e-3, 0.0}, sched::MathSpec::Torch) == doctest::Approx(1.0 / std::sqrt(4.0 + 1e-3)).epsilon(1e-6));
+}
+
+TEST_CASE("sched math_spec: NaN, signed zero, CLI parsing, and Call rewriting per spec") {
+    using namespace mim::plug;
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+
+    // max combiner: NaN propagates in torch/strict and -0.0 < +0.0; fast uses maxnum.
+    for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict}) {
+        CHECK(std::isnan(sched::eval_comb(1, qnan, 1.0, spec)));
+        CHECK(std::isnan(sched::eval_comb(1, 1.0, qnan, spec)));
+        double z = sched::eval_comb(1, -0.0, +0.0, spec);
+        CHECK(z == 0.0);
+        CHECK(!std::signbit(z));
+        CHECK(std::isnan(sched::eval_op(3, {qnan, 0.0, 0.0}, spec)));
+        double rz = sched::eval_op(3, {-0.0, 0.0, 0.0}, spec);
+        CHECK(rz == 0.0);
+        CHECK(!std::signbit(rz));
+    }
+    CHECK(sched::eval_comb(1, qnan, 1.0, sched::MathSpec::Fast) == 1.0);
+    CHECK(sched::eval_comb(1, 1.0, qnan, sched::MathSpec::Fast) == 1.0);
+    CHECK(sched::eval_op(3, {qnan, 0.0, 0.0}, sched::MathSpec::Fast) == 0.0);
+
+    // CLI parsing via -X sched:math=...
+    mim::Driver driver;
+    load_math_plugin(driver);
+    CHECK(sched::math_spec(driver) == sched::MathSpec::Torch);
+    driver.add_arg("sched", "math=strict");
+    CHECK(sched::math_spec(driver) == sched::MathSpec::Strict);
+    driver.add_arg("sched", "math=fast");
+    CHECK(sched::math_spec(driver) == sched::MathSpec::Fast);
+    driver.add_arg("sched", "math=bogus");
+    CHECK_THROWS_AS(sched::math_spec(driver), Violation);
+
+    // Rewrite a Call lambda f(v) = fmax(exp(add(v0, v1)), 0.0) under every spec.
+    auto& w   = driver.world();
+    auto* f32 = w.annex<math::F32>();
+    auto* fn  = w.mut_lam(w.arr(3, f32), f32);
+    auto* sum = w.call(math::arith::add, math::mode(w, math::Mode::none), mim::Defs{fn->var(3, 0), fn->var(3, 1)});
+    auto* ex  = w.call(math::exp::exp, math::mode(w, math::Mode::none), sum);
+    auto* mx  = w.call(math::extrema::fmax, math::mode(w, math::Mode::none), mim::Defs{ex, math::lit_f(w, 0.0f)});
+    fn->set(true, mx);
+
+    for (auto spec : {sched::MathSpec::Torch, sched::MathSpec::Strict, sched::MathSpec::Fast}) {
+        auto* rw  = sched::rewrite_fn(w, fn, spec)->as_mut<mim::Lam>();
+        auto* bod = rw->body();
+        auto ext  = mim::Axm::isa<math::extrema>(bod);
+        REQUIRE(ext);
+        CHECK(ext.id() == (sched::propagates_nan(spec) ? math::extrema::ieee754max : math::extrema::fmax));
+        auto exp_ax = mim::Axm::isa<math::exp>(ext->arg(2, 0));
+        if (!exp_ax) exp_ax = mim::Axm::isa<math::exp>(ext->arg(2, 1));
+        REQUIRE(exp_ax);
+        auto exp_mode = mim::Lit::isa(exp_ax->uncurry_args<3>()[0]);
+        CHECK(exp_mode == std::to_underlying(sched::trans_mode(spec)));
+        auto add_ax = mim::Axm::isa<math::arith>(exp_ax->arg());
+        REQUIRE(add_ax);
+        auto add_mode = mim::Lit::isa(add_ax->uncurry_args<3>()[0]);
+        CHECK(add_mode == std::to_underlying(sched::arith_mode(spec)));
+
+        for (const auto& r : std::vector<std::vector<double>>{{0.25, -0.5, 0.0}, {qnan, 0.0, 0.0}})
+            CHECK(same_double(sched::eval_scalar(fn, r, spec), sched::eval_scalar(rw, r, spec)));
+    }
 }

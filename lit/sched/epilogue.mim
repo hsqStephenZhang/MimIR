@@ -1,10 +1,15 @@
 // RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_epilogue_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
 
 // The new path of tensor/pe_epilogue_exec.mim (run with `--param sched=old`): G1, a pointwise epilogue in the core tile that ends each tile's reduction, replayed by R.
 // The shapes are those of the old test and of the sizes its driver passes to the dynamic functions, including `K = 0`, under the tile parameters `(nc, kc, mc, nr, mr)` of its two RUN lines.
 // Constants of the old functions are 0-d inputs, and `0.5·c + 1` is `c·e`: the schedule and what each value reads are the same.
 
 plugin core;
+plugin mem;
+plugin math;
 plugin sched;
 
 let S = sched.Sched (5, 3);
@@ -41,9 +46,9 @@ let affine_mm = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), 
 let bias_mm = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, column, relu_bias), sched.one y));
 let bias_dyn = λ (mm nn kk: Nat): Nat = both (sched.spec (shape (mm, nn, kk), sched.list (va, vb, vc, column, add_bias), sched.one y));
 
-// CHECK: extern fun affine
+// CHECK: extern fun affine_runs
 // CHECK-NEXT: return 48;
-extern fun affine (): Nat = return (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (affine_mm (1, 3, 0), affine_mm (1, 33, 0)), affine_mm (7, 3, 0)), affine_mm (7, 33, 0)), affine_mm (19, 3, 0)), affine_mm (19, 33, 0)), affine_mm (1, 3, 1)), affine_mm (1, 33, 1)), affine_mm (7, 3, 1)), affine_mm (7, 33, 1)), affine_mm (19, 3, 1)), affine_mm (19, 33, 1)), affine_mm (1, 3, 9)), affine_mm (1, 33, 9)), affine_mm (7, 3, 9)), affine_mm (7, 33, 9)), affine_mm (19, 3, 9)), affine_mm (19, 33, 9)), affine_mm (1, 3, 40)), affine_mm (1, 33, 40)), affine_mm (7, 3, 40)), affine_mm (7, 33, 40)), affine_mm (19, 3, 40)), affine_mm (19, 33, 40)));
+extern fun affine_runs (): Nat = return (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (core.nat.add (affine_mm (1, 3, 0), affine_mm (1, 33, 0)), affine_mm (7, 3, 0)), affine_mm (7, 33, 0)), affine_mm (19, 3, 0)), affine_mm (19, 33, 0)), affine_mm (1, 3, 1)), affine_mm (1, 33, 1)), affine_mm (7, 3, 1)), affine_mm (7, 33, 1)), affine_mm (19, 3, 1)), affine_mm (19, 33, 1)), affine_mm (1, 3, 9)), affine_mm (1, 33, 9)), affine_mm (7, 3, 9)), affine_mm (7, 33, 9)), affine_mm (19, 3, 9)), affine_mm (19, 33, 9)), affine_mm (1, 3, 40)), affine_mm (1, 33, 40)), affine_mm (7, 3, 40)), affine_mm (7, 33, 40)), affine_mm (19, 3, 40)), affine_mm (19, 33, 40)));
 // CHECK: extern fun bias
 // CHECK-NEXT: return 2;
 extern fun bias (): Nat = return (bias_mm (37, 29, 53));
@@ -53,3 +58,28 @@ extern fun bias_sizes (): Nat = return (core.nat.add (core.nat.add (core.nat.add
 // CHECK: extern fun relu_shift
 // CHECK-NEXT: return 2;
 extern fun relu_shift (): Nat = return (relu_mm (37, 29, 53));
+
+// The same schedules lowered to loops, generated as code, and compared with the naive loops of their specifications.
+extern con e_relu (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, relu), sched.one y), epi, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_relu_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, relu), sched.one y))) (mm, base));
+extern fun e_relu_cells (): Nat = return (sched.arena (sched.naive (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, relu), sched.one y))));
+extern con e_affine (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, scale), sched.one y), epi, 5, (16, 16, 8, 16, 6))) (mm, base));
+extern con e_affine_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, scale), sched.one y))) (mm, base));
+extern fun e_affine_cells (): Nat = return (sched.arena (sched.naive (sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, scale), sched.one y))));
+extern con e_relu_bias (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (sched.spec (shape (7, 45, 31), sched.list (va, vb, vc, column, relu_bias), sched.one y), epi, 5, (16, 16, 8, 16, 6))) (mm, base));
+extern con e_relu_bias_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (sched.spec (shape (7, 45, 31), sched.list (va, vb, vc, column, relu_bias), sched.one y))) (mm, base));
+extern fun e_relu_bias_cells (): Nat = return (sched.arena (sched.naive (sched.spec (shape (7, 45, 31), sched.list (va, vb, vc, column, relu_bias), sched.one y))));
+extern con e_add_bias (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (sched.spec (shape (64, 64, 64), sched.list (va, vb, vc, column, add_bias), sched.one y), epi, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_add_bias_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (sched.spec (shape (64, 64, 64), sched.list (va, vb, vc, column, add_bias), sched.one y))) (mm, base));
+extern fun e_add_bias_cells (): Nat = return (sched.arena (sched.naive (sched.spec (shape (64, 64, 64), sched.list (va, vb, vc, column, add_bias), sched.one y))));
+
+// The epilogue as a function instead of a numbered operator, as a tensor program gives it.
+let clip = λ (v: «3; math.F32»): math.F32 = math.extrema.fmax 0 (math.arith.sub 0 (v#0_3, 1.0:math.F32), 0.0:math.F32);
+let clipped: Val = sched.call (sched.list (m, n), clip, sched.one rc, none, sched.combs.sum);
+let by_fn = sched.spec (shape (33, 20, 17), sched.list (va, vb, vc, scalar, clipped), sched.one y);
+// CHECK: extern fun via_fn
+// CHECK-NEXT: return 1;
+extern fun via_fn (): Nat = return (sched.replay (by_fn, epi, 5, (48, 16, 24, 16, 6)));
+extern con e_fn (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (by_fn, epi, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_fn_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive by_fn) (mm, base));
+extern fun e_fn_cells (): Nat = return (sched.arena (sched.naive by_fn));

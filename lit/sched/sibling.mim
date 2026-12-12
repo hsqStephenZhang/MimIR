@@ -1,9 +1,13 @@
 // RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_sibling_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
 
 // The new path of tensor/pe_sibling_exec.mim (run with `--param sched=old`): G3, sibling reductions that share the row tile, replayed by R at the old test's shapes.
 // Softmax runs with `exp(x - max)` kept in L1 and recomputed, so each replay counts two runs; layer norm scales its row sums by a 0-d input in place of `1/n`.
 
 plugin core;
+plugin mem;
 plugin sched;
 
 let reg = sched.avx512.reg;
@@ -53,9 +57,26 @@ let layer = λ (rows cols: Nat): sched.Spec (8, 2) =
     sched.spec (sched.list (rows, cols), sched.list (lvx, lvinv, lvs1, lvmean, lvs2, lvvar, lvrstd, lvy), sched.one ly);
 let lsched: SL = sched.norm_rows (lx, s1, mean, s2, var, rstd, ly, r, c, fma, store, reg, l1, at_core, 0);
 
+// One pass: each column tile sums `x` and `(x − m)²` around its own `m`, and `welford` merges the tiles.
+let moments: SL = sched.carry (sched.list (s1, s2), reg, c);
+let a1: SL      = sched.atom (fma, s1);
+let a2: SL      = sched.atom (fma, s2);
+let tile: SL    = sched.block (sched.list (moments, a1, a2));
+let scan: SL    = sched.over (sched.tiles (sched.one (sched.tile (c, sched.hole 1))), sched.seq, tile);
+let row: SL     = sched.keep (sched.one lx, l1, SL#Hole);
+let online: SL  = sched.lift (sched.list (s1, s2), sched.laws.welford, c);
+let avar: SL    = sched.atom (store, var);
+let arstd: SL   = sched.atom (store, rstd);
+let wy: SL      = sched.pass (ly, c, sched.hole 1, store);
+let single: SL  = sched.rows (r, sched.hole 0, at_core, sched.block (sched.list (row, online, moments, scan, avar, arstd, wy)));
+
 // CHECK: extern fun layer_big
 // CHECK-NEXT: return 1;
 extern fun layer_big (): Nat = return (sched.replay (layer (256, 1000), lsched, 2, (16, 64)));
+// CHECK: extern fun layer_single
+// CHECK-NEXT: return 2;
+extern fun layer_single (): Nat = return (core.nat.add (sched.replay (layer (37, 53), single, 2, (4, 8)), sched.replay (layer (64, 1000), single, 2, (16, 64))));
+
 // CHECK: extern fun layer_small
 // CHECK-NEXT: return 1;
 extern fun layer_small (): Nat = return (sched.replay (layer (37, 53), lsched, 2, (4, 8)));
@@ -65,3 +86,23 @@ extern fun softmax_big (): Nat = return (sched.replay (softmax (256, 1000), ssch
 // CHECK: extern fun softmax_small
 // CHECK-NEXT: return 2;
 extern fun softmax_small (): Nat = return (sched.replay (softmax (37, 53), ssched, 2, (4, 8)));
+
+// The same schedules lowered to loops, generated as code, and compared with the naive loops of their specifications.
+extern con e_layer (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (layer (37, 53), lsched, 2, (4, 8))) (mm, base));
+extern con e_layer_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (layer (37, 53))) (mm, base));
+extern fun e_layer_cells (): Nat = return (sched.arena (sched.naive (layer (37, 53))));
+extern con e_layer_big (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (layer (256, 1000), lsched, 2, (16, 64))) (mm, base));
+extern con e_layer_big_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (layer (256, 1000))) (mm, base));
+extern fun e_layer_big_cells (): Nat = return (sched.arena (sched.naive (layer (256, 1000))));
+extern con e_softmax (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (softmax (37, 53), ssched, 2, (4, 8))) (mm, base));
+extern con e_softmax_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (softmax (37, 53))) (mm, base));
+extern fun e_softmax_cells (): Nat = return (sched.arena (sched.naive (softmax (37, 53))));
+extern con e_softmax_big (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (softmax (256, 1000), ssched, 2, (16, 64))) (mm, base));
+extern con e_softmax_big_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (softmax (256, 1000))) (mm, base));
+extern fun e_softmax_big_cells (): Nat = return (sched.arena (sched.naive (softmax (256, 1000))));
+extern con e_single (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (layer (37, 53), single, 2, (4, 8))) (mm, base));
+extern con e_single_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (layer (37, 53))) (mm, base));
+extern fun e_single_cells (): Nat = return (sched.arena (sched.naive (layer (37, 53))));
+extern con e_single_big (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (layer (256, 1000), single, 2, (16, 64))) (mm, base));
+extern con e_single_big_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (layer (256, 1000))) (mm, base));
+extern fun e_single_big_cells (): Nat = return (sched.arena (sched.naive (layer (256, 1000))));

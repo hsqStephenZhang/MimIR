@@ -1,0 +1,70 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_gemm_norm_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+
+// KernelBench level 2, kernel 37: a GEMM whose rows are normalized.
+// `fused` normalizes each band of rows while it is still in L2, right after its micro-kernels; `apart` finishes the GEMM first.
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let S = sched.Sched (10, 3);
+let Val = sched.Val (10, 3);
+let Acc = sched.Access (10, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, inv, c, s1, mean, s2, var, rstd, y) = (0_10, 1_10, 2_10, 3_10, 4_10, 5_10, 6_10, 7_10, 8_10, 9_10);
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let (reg, l1, l2, l3) = (sched.avx512.reg, sched.avx512.l1, sched.avx512.l2, sched.avx512.l3);
+let at_core = sched.view (sched.avx512.core, 1);
+let none = sched.list @0 @(Idx 3) ();
+
+let ra: Acc    = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc    = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let rinv: Acc  = sched.access (inv, sched.list @0 @(sched.Cut 3) ());
+let rc: Acc    = sched.access (c, sched.list (sched.ax m, sched.ax n));
+let rs1: Acc   = sched.access (s1, sched.one (sched.ax m));
+let rmean: Acc = sched.access (mean, sched.one (sched.ax m));
+let rs2: Acc   = sched.access (s2, sched.one (sched.ax m));
+let rvar: Acc  = sched.access (var, sched.one (sched.ax m));
+let rrstd: Acc = sched.access (rstd, sched.one (sched.ax m));
+let va: Val    = sched.input (sched.list (m, k));
+let vb: Val    = sched.input (sched.list (k, n));
+let vinv: Val  = sched.input none;
+let vc: Val    = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let vs1: Val   = sched.compute (sched.one m, sched.ops.id, sched.one rc, sched.one n, sched.combs.sum);
+let vmean: Val = sched.compute (sched.one m, sched.ops.mul, sched.list (rs1, rinv), none, sched.combs.sum);
+let vs2: Val   = sched.compute (sched.one m, sched.ops.sq_sub, sched.list (rc, rmean), sched.one n, sched.combs.sum);
+let vvar: Val  = sched.compute (sched.one m, sched.ops.mul, sched.list (rs2, rinv), none, sched.combs.sum);
+let vrstd: Val = sched.compute (sched.one m, sched.ops.rsqrt_sq, sched.one rvar, none, sched.combs.sum);
+let vy: Val    = sched.compute (sched.list (m, n), sched.ops.sub_mul, sched.list (rc, rmean, rrstd), none, sched.combs.sum);
+let spec = λ (mm nn kk: Nat): sched.Spec (10, 3) =
+    sched.spec (sched.list (mm, nn, kk), sched.list (va, vb, vinv, vc, vs1, vmean, vs2, vvar, vrstd, vy), sched.one y);
+
+let pack_b: S = sched.keep_as (sched.one b, l3, sched.lays.panel (1, 16), S#Hole);
+let pack_a: S = sched.keep_as (sched.one a, l2, sched.lays.panel (0, 4), S#Hole);
+let micro: S  = sched.over (sched.tiles (sched.list (sched.tile (n, sched.lit 16), sched.tile (m, sched.lit 4))), sched.seq, sched.reduce (c, reg, k, sched.lit 1, fma));
+let band: S   = sched.keep (sched.one c, l2, sched.block (sched.list (pack_a, micro)));
+let r1: S     = sched.reduce (s1, reg, n, sched.hole 1, fma);
+let am: S     = sched.atom (store, mean);
+let r2: S     = sched.reduce (s2, reg, n, sched.hole 1, fma);
+let av: S     = sched.atom (store, var);
+let ar: S     = sched.atom (store, rstd);
+let wy: S     = sched.pass (y, n, sched.hole 1, store);
+let fused: S  = sched.block (sched.list (pack_b, sched.rows (m, sched.hole 0, at_core, sched.block (sched.list (band, r1, am, r2, av, ar, wy)))));
+let gemm: S   = sched.rows (m, sched.hole 0, at_core, sched.block (sched.list (pack_a, micro)));
+let after: S  = sched.rows (m, sched.hole 0, at_core, sched.block (sched.list (r1, am, r2, av, ar, wy)));
+let apart: S  = sched.block (sched.list (pack_b, gemm, after));
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return 3;
+extern fun runs (): Nat = return (core.nat.add (sched.replay (spec (19, 37, 29), fused, 2, (8, 16)), core.nat.add (sched.replay (spec (19, 37, 29), apart, 2, (8, 16)), sched.replay (spec (5, 3, 1), fused, 2, (4, 64)))));
+
+extern con e_fused (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (spec (70, 130, 50), fused, 2, (8, 64))) (mm, base));
+extern con e_fused_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (spec (70, 130, 50))) (mm, base));
+extern fun e_fused_cells (): Nat = return (sched.arena (sched.naive (spec (70, 130, 50))));
+extern con e_apart (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (spec (70, 130, 50), apart, 2, (8, 64))) (mm, base));
+extern con e_apart_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (spec (70, 130, 50))) (mm, base));
+extern fun e_apart_cells (): Nat = return (sched.arena (sched.naive (spec (70, 130, 50))));

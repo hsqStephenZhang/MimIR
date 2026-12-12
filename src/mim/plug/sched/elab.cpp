@@ -34,6 +34,15 @@ Interval image(const Cut& c, const Ranges& ranges) {
     return salg::foot::image_div(f, Box{ranges}, Int(c.den));
 }
 
+/// The cells of `v` that the `i`-th index of the access `a` reads over `ranges`.
+Interval image(const Spec& spec, const Access& a, size_t i, const Ranges& ranges) {
+    auto im = image(a.idx[i], ranges);
+    if (!a.pad) return im;
+    auto ext = Int(spec.ext[spec.vals[a.v].dims[i]]);
+    Interval res{std::max<Int>(0, im.lo - Int(a.off[i])), std::min(ext, im.hi - Int(a.off[i]))};
+    return res.empty() ? Interval{} : res;
+}
+
 Interval hull(Interval a, Interval b) {
     if (a.empty()) return b;
     if (b.empty()) return a;
@@ -88,11 +97,11 @@ public:
             const auto& u = spec_.vals[a.v];
             if (a.v == v_) {
                 for (size_t i = 0; i != a.idx.size(); ++i)
-                    box_[i] = hull(box_[i], image(a.idx[i], ranges));
+                    box_[i] = hull(box_[i], image(spec_, a, i, ranges));
             } else if (facts_.inlined[a.v]) {
                 auto inner = ranges;
                 for (size_t i = 0; i != a.idx.size(); ++i)
-                    inner[u.dims[i]] = image(a.idx[i], ranges);
+                    inner[u.dims[i]] = image(spec_, a, i, ranges);
                 reads(a.v, inner);
             }
         }

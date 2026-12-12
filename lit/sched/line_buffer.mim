@@ -1,0 +1,42 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_line_buffer_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+
+// G4, the line buffer: a horizontal 3-tap sum feeds a vertical one.
+// The rows of the first live in a ring along `i`: each step over `o` produces only the rows the previous step does not hold.
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let S = sched.Sched (3, 6);
+let Val = sched.Val (3, 6);
+let Acc = sched.Access (3, 6);
+let (i, j, c, t, o, u) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let (a, p, w) = (0_3, 1_3, 2_3);
+let fma = sched.avx512.vfmadd231ps;
+let (reg, l1) = (sched.avx512.reg, sched.avx512.l1);
+
+let va: Val  = sched.input (sched.list (i, j));
+let ra: Acc  = sched.access (a, sched.list (sched.ax i, sched.ax_sum (c, t)));
+let vp: Val  = sched.compute (sched.list (i, c), sched.ops.id, sched.one ra, sched.one t, sched.combs.sum);
+let rp: Acc  = sched.access (p, sched.list (sched.ax_sum (o, u), sched.ax c));
+let vw: Val  = sched.compute (sched.list (o, c), sched.ops.id, sched.one rp, sched.one u, sched.combs.sum);
+let blur = λ (h wd: Nat): sched.Spec (3, 6) =
+    sched.spec (sched.list (core.nat.add (h, 2), core.nat.add (wd, 2), wd, 3, h, 3), sched.list (va, vp, vw), sched.one w);
+
+let lines: S = sched.ring (sched.one p, l1, i, sched.reduce (p, reg, t, sched.lit 1, fma));
+let sums: S  = sched.reduce (w, reg, u, sched.lit 1, fma);
+let rows: S  = sched.over (sched.tiles (sched.one (sched.tile (o, sched.hole 0))), sched.seq, sched.block (sched.list (lines, sums)));
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return 3;
+extern fun runs (): Nat = return (core.nat.add (sched.replay (blur (17, 23), rows, 1, 1), core.nat.add (sched.replay (blur (17, 23), rows, 1, 4), sched.replay (blur (64, 40), rows, 1, 100))));
+
+extern con e_row (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (blur (17, 23), rows, 1, 1)) (mm, base));
+extern con e_row_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (blur (17, 23))) (mm, base));
+extern fun e_row_cells (): Nat = return (sched.arena (sched.naive (blur (17, 23))));
+extern con e_band (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (blur (131, 200), rows, 1, 4)) (mm, base));
+extern con e_band_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (blur (131, 200))) (mm, base));
+extern fun e_band_cells (): Nat = return (sched.arena (sched.naive (blur (131, 200))));

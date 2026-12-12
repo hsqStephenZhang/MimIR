@@ -1,10 +1,14 @@
 // RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_fuse_chain_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
 
 // The new path of tensor/pe_fuse_chain_exec.mim (run with `--param sched=old`): G2, `y = relu(a·b)·d`, replayed by R at its shapes.
 // Fused, the pack of the second product computes `t = a·b` and `relu(t)` panel by panel; unfused, both are computed whole first.
 // The tile parameters `(nc, kc, mc, nr, mr)` follow the old RUN lines that set `mc = 8, nc = 16` and those that keep the defaults.
 
 plugin core;
+plugin mem;
 plugin sched;
 
 let S = sched.Sched (6, 4);
@@ -45,3 +49,11 @@ let both: S = sched.either (fused, unfused);
 // CHECK: extern fun runs
 // CHECK-NEXT: return 4;
 extern fun runs (): Nat = return (core.nat.add (sched.replay (chain, both, 5, (16, 16, 8, 16, 6)), sched.replay (chain, both, 5, (48, 16, 24, 16, 6))));
+
+// The same schedules lowered to loops, generated as code, and compared with the naive loops of their specifications.
+extern con e_small (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (chain, both, 5, (16, 16, 8, 16, 6))) (mm, base));
+extern con e_small_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (chain)) (mm, base));
+extern fun e_small_cells (): Nat = return (sched.arena (sched.naive (chain)));
+extern con e_default (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (chain, both, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_default_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (chain)) (mm, base));
+extern fun e_default_cells (): Nat = return (sched.arena (sched.naive (chain)));

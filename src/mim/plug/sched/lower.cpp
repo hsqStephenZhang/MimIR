@@ -1,0 +1,1013 @@
+#include <cmath>
+
+#include <format>
+#include <limits>
+#include <numeric>
+
+#include "mim/plug/sched/prog.h"
+
+namespace mim::plug::sched::ir {
+
+namespace {
+
+Ex mk(ExK k, Int c, Ex a = {}, Ex b = {}) { return std::make_shared<ExNode>(ExNode{k, c, std::move(a), std::move(b)}); }
+Ex cst(Int c) { return mk(ExK::Const, c); }
+Ex var(size_t i) { return mk(ExK::Var, Int(i)); }
+bool is_cst(const Ex& e) { return e->k == ExK::Const; }
+
+bool same(const Ex& a, const Ex& b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    return a->k == b->k && a->c == b->c && same(a->a, b->a) && same(a->b, b->b);
+}
+
+Ex add(Ex a, Ex b) {
+    if (is_cst(a)) std::swap(a, b);
+    if (is_cst(a)) return cst(a->c + b->c);
+    if (is_cst(b)) {
+        if (b->c == 0) return a;
+        if (a->k == ExK::Add && is_cst(a->b)) return add(a->a, cst(a->b->c + b->c));
+    }
+    return mk(ExK::Add, 0, a, b);
+}
+
+std::pair<Ex, Int> base(const Ex& e) {
+    if (e->k == ExK::Add && is_cst(e->b)) return {e->a, e->b->c};
+    if (is_cst(e)) return {nullptr, e->c};
+    return {e, 0};
+}
+
+Ex sub(Ex a, Ex b) {
+    if (is_cst(b)) return add(a, cst(-b->c));
+    auto [x, c] = base(a);
+    auto [y, d] = base(b);
+    if (x && y && same(x, y)) return cst(c - d);
+    return mk(ExK::Sub, 0, a, b);
+}
+
+Ex mul(Ex a, Int c) {
+    if (c == 1) return a;
+    if (c == 0) return cst(0);
+    if (is_cst(a)) return cst(a->c * c);
+    return mk(ExK::Mul, c, a);
+}
+
+Int floor_div(Int a, Int c) { return a >= 0 ? a / c : -((-a + c - 1) / c); }
+
+Ex div(Ex a, Int c) {
+    if (c == 1) return a;
+    if (is_cst(a)) return cst(floor_div(a->c, c));
+    return mk(ExK::Div, c, a);
+}
+
+Ex mod(Ex a, Int c) {
+    if (c == 1) return cst(0);
+    if (is_cst(a)) return cst(a->c - floor_div(a->c, c) * c);
+    return mk(ExK::Mod, c, a);
+}
+
+Ex min(Ex a, Ex b) {
+    if (same(a, b)) return a;
+    if (is_cst(a) && is_cst(b)) return cst(std::min(a->c, b->c));
+    return mk(ExK::Min, 0, a, b);
+}
+
+Ex max(Ex a, Ex b) {
+    if (same(a, b)) return a;
+    if (is_cst(a) && is_cst(b)) return cst(std::max(a->c, b->c));
+    return mk(ExK::Max, 0, a, b);
+}
+
+Sc load(size_t buf, Ex idx) {
+    auto s = std::make_shared<ScNode>();
+    s->k   = ScK::Load;
+    s->buf = buf;
+    s->idx = std::move(idx);
+    return s;
+}
+
+Sc op(ScK k, u64 op, std::vector<Sc> args) {
+    auto s  = std::make_shared<ScNode>();
+    s->k    = k;
+    s->op   = op;
+    s->args = std::move(args);
+    return s;
+}
+
+Sc count(Ex n) {
+    auto s = std::make_shared<ScNode>();
+    s->k   = ScK::Count;
+    s->idx = std::move(n);
+    return s;
+}
+
+Sc guard(Ex idx, u64 ext, Sc x) {
+    auto s  = std::make_shared<ScNode>();
+    s->k    = ScK::Guard;
+    s->op   = ext;
+    s->idx  = std::move(idx);
+    s->args = {std::move(x)};
+    return s;
+}
+
+/// A symbolic range `[lo, hi)` of at most `cap` points within `bound`; `size` is its number of points where that is
+/// static.
+struct SR {
+    Ex lo, hi;
+    Int cap = 0;
+    std::optional<Int> size;
+    Interval bound;
+};
+using SRs = std::vector<SR>;
+
+SR whole(Int n) { return {cst(0), cst(n), n, n, {0, n}}; }
+
+SR hull(const SR& a, const SR& b) {
+    if (same(a.lo, b.lo) && same(a.hi, b.hi)) return a;
+    Interval bound{std::min(a.bound.lo, b.bound.lo), std::max(a.bound.hi, b.bound.hi)};
+    return {min(a.lo, b.lo), max(a.hi, b.hi), bound.size(), std::nullopt, bound};
+}
+
+SR image(const Cut& c, const SRs& r) {
+    Ex lo = cst(Int(c.shift)), hi = cst(Int(c.shift));
+    Int cap = 0, blo = Int(c.shift), bhi = Int(c.shift), size = 0;
+    bool known = true;
+    for (auto t : c.terms) {
+        const auto& x = r[t.d];
+        auto k        = Int(t.c);
+        lo            = add(lo, mul(x.lo, k));
+        hi            = add(hi, mul(sub(x.hi, cst(1)), k));
+        cap += k * std::max<Int>(0, x.cap - 1);
+        blo += k * x.bound.lo;
+        bhi += k * (x.bound.hi - 1);
+        if (x.size)
+            size += k * (*x.size - 1);
+        else
+            known = false;
+    }
+    auto den = Int(c.den);
+    Interval bound{floor_div(blo, den), floor_div(bhi, den) + 1};
+    SR res{div(lo, den), add(div(hi, den), cst(1)), std::min(cap / den + 1 + (den > 1), bound.size()), std::nullopt,
+           bound};
+    if (known && den == 1) res.size = size + 1;
+    return res;
+}
+
+SR image(const Spec& spec, const Access& a, size_t i, const SRs& r) {
+    auto im = image(a.idx[i], r);
+    if (!a.pad) return im;
+    auto ext = Int(spec.ext[spec.vals[a.v].dims[i]]), off = Int(a.off[i]);
+    Interval bound{std::max<Int>(0, im.bound.lo - off), std::min(ext, im.bound.hi - off)};
+    if (bound.empty()) bound = {0, 0};
+    SR res{max(cst(0), sub(im.lo, cst(off))), min(cst(ext), sub(im.hi, cst(off))), std::min(im.cap, bound.size()),
+           std::nullopt, bound};
+    if (im.bound.lo - off >= 0 && im.bound.hi - off <= ext) res.size = im.size;
+    return res;
+}
+
+enum class Kind { Global, Keep, Carry };
+
+struct Bind {
+    size_t v;
+    Kind kind;
+    SRs box;
+    std::vector<Int> stride;
+    Int cells    = 1;
+    size_t buf   = 0;
+    size_t lanes = 1, lane_axis = 0;
+    std::optional<size_t> ring;
+    Int ring_cap = 1;
+    bool raw     = false;
+    size_t sum   = 0;
+    Ex count;
+    /// The axis stored as panels of `panel_w`, the offset within a panel innermost; the other axes hold `panel_rest` cells.
+    std::optional<size_t> panel;
+    Int panel_w = 1, panel_rest = 1;
+};
+
+/// The storage of a ring, which every lowering of its `keep` within one allocation scope shares.
+struct Ring {
+    const std::vector<size_t>* scope;
+    size_t buf;
+    std::vector<Int> cap, stride;
+    Int cells;
+};
+
+/// The tile loop around a statement: its axis, its tile size and where it starts.
+struct Step {
+    size_t d;
+    Int ts;
+    Ex lo;
+    bool par;
+};
+
+struct SplitRule {
+    std::vector<size_t> vs;
+    size_t r;
+    u64 u;
+};
+
+struct LiftRule {
+    std::vector<size_t> vs;
+    u64 law;
+};
+
+class Lower {
+public:
+    Lower(const Spec& spec, const Facts& facts, std::span<const u64> holes, const std::map<const Node*, size_t>& choice)
+        : spec_(spec)
+        , facts_(facts)
+        , holes_(holes)
+        , choice_(choice)
+        , bound_(spec.vals.size())
+        , param_(spec.vals.size()) {}
+
+    Prog go(const Node& root) {
+        out_.push_back(&prog_.body);
+        alloc_.push_back(&prog_.allocs);
+        SRs full;
+        for (auto e : spec_.ext)
+            full.push_back(whole(Int(e)));
+        for (size_t v = 0; v != spec_.vals.size(); ++v) {
+            const auto& val = spec_.vals[v];
+            bool out        = std::ranges::find(spec_.outs, v) != spec_.outs.end();
+            Int cells       = 1;
+            for (auto d : val.dims)
+                cells *= Int(spec_.ext[d]);
+            if (val.input || out) {
+                param_[v] = prog_.bufs.size();
+                prog_.bufs.push_back({cells, v});
+                touched_.push_back(true);
+            }
+            if (val.input || facts_.inlined[v]) continue;
+            SRs box;
+            for (auto d : val.dims)
+                box.push_back(full[d]);
+            globals_.push_back(bind(v, Kind::Global, std::move(box), 1, 0));
+            bound_[v].push_back(globals_.back().get());
+            if (!val.red.empty()) init(*globals_.back());
+        }
+        open();
+        exec(root, full);
+        close();
+        std::erase_if(prog_.allocs, [&](size_t b) { return !touched_[b]; });
+        std::erase_if(prog_.body, [&](const Stmt& s) { return s.k == StK::Init && !touched_[s.buf]; });
+        prog_.vars = vars_;
+        return std::move(prog_);
+    }
+
+private:
+    void emit(Stmt s) { out_.back()->push_back(std::move(s)); }
+
+    size_t scratch(Int cells) {
+        prog_.bufs.push_back({std::max<Int>(1, cells), std::nullopt});
+        touched_.push_back(false);
+        alloc_.back()->push_back(prog_.bufs.size() - 1);
+        return prog_.bufs.size() - 1;
+    }
+
+    std::unique_ptr<Bind> bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {}) {
+        auto b       = std::make_unique<Bind>();
+        b->v         = v;
+        b->kind      = kind;
+        b->lanes     = lanes;
+        b->lane_axis = lane_axis;
+        b->stride.assign(box.size(), 1);
+        if (lay && *lay != 0 && (*lay - 1) % 8 < box.size() && (*lay - 1) / 8 > 1) {
+            b->panel   = (*lay - 1) % 8;
+            b->panel_w = Int((*lay - 1) / 8);
+        }
+        std::vector<size_t> order(box.size());
+        std::iota(order.begin(), order.end(), size_t(0));
+        // A register tile is vectorized along its widest axis, which therefore has to be contiguous.
+        if (kind == Kind::Carry) std::ranges::stable_sort(order, {}, [&](size_t i) { return box[i].cap; });
+        for (auto i : order | std::views::reverse) {
+            if (b->panel == i) continue;
+            b->stride[i] = b->cells * b->panel_w;
+            b->cells *= std::max<Int>(1, box[i].cap);
+        }
+        if (b->panel) {
+            b->panel_rest = b->cells;
+            auto cap      = std::max<Int>(1, box[*b->panel].cap);
+            b->cells *= (cap + b->panel_w - 1) / b->panel_w * b->panel_w;
+        }
+        b->box = std::move(box);
+        b->buf = kind == Kind::Global && param_[v] ? *param_[v] : scratch(b->cells * Int(lanes));
+        return b;
+    }
+
+    void init(const Bind& b) {
+        if (b.kind != Kind::Global) touched_[b.buf] = true;
+        Stmt s;
+        s.k    = StK::Init;
+        s.buf  = b.buf;
+        s.comb = spec_.vals[b.v].comb;
+        emit(std::move(s));
+    }
+
+    void store(const Bind& b, Ex idx, Sc val, bool acc) {
+        touched_[b.buf] = true;
+        Stmt s;
+        s.k    = StK::Store;
+        s.buf  = b.buf;
+        s.idx  = std::move(idx);
+        s.val  = std::move(val);
+        s.acc  = acc;
+        s.comb = spec_.vals[b.v].comb;
+        emit(std::move(s));
+    }
+
+    Ex cell(const Bind& b, const std::vector<Ex>& q) const {
+        Ex idx = cst(0);
+        for (size_t i = 0; i != q.size(); ++i) {
+            auto x = b.ring == i ? mod(q[i], b.ring_cap) : sub(q[i], b.box[i].lo);
+            if (b.panel == i) {
+                auto in = mod(x, b.panel_w);
+                idx     = add(idx, add(mul(sub(x, in), b.panel_rest), in));
+            } else {
+                idx = add(idx, mul(x, b.stride[i]));
+            }
+        }
+        return idx;
+    }
+
+    Sc value(const Bind& b, const Ex& c) {
+        touched_[b.buf] = true;
+        if (b.lanes == 1) return load(b.buf, c);
+        auto acc = load(b.buf, c);
+        for (size_t l = 1; l != b.lanes; ++l)
+            acc = op(ScK::Comb, spec_.vals[b.v].comb, {acc, load(b.buf, add(c, cst(Int(l) * b.cells)))});
+        return acc;
+    }
+
+    Sc input(size_t u, const std::vector<Ex>& q) const {
+        Ex idx = cst(0);
+        for (size_t i = 0; i != q.size(); ++i)
+            idx = add(mul(idx, Int(spec_.ext[spec_.vals[u].dims[i]])), q[i]);
+        return load(*param_[u], idx);
+    }
+
+    /// A padded read needs no test along an axis it indexes by one loop that stays within the extent.
+    bool within(const Access& a, size_t i) const {
+        const auto& c = a.idx[i];
+        return a.off[i] == 0 && c.shift == 0 && c.den == 1 && c.terms.size() == 1 && c.terms[0].c == 1
+            && spec_.ext[c.terms[0].d] <= spec_.ext[spec_.vals[a.v].dims[i]];
+    }
+
+    Sc read(size_t u, std::vector<Ex> q, bool pad, const Access* a = nullptr) {
+        const auto& val = spec_.vals[u];
+        bool whole      = (val.input && bound_[u].empty()) || facts_.inlined[u];
+        const Bind* b   = whole ? nullptr : bound_[u].back();
+        if (pad)
+            for (size_t i = 0; i != q.size(); ++i) {
+                if (a && within(*a, i)) continue;
+                auto lo = b ? b->box[i].lo : cst(0);
+                auto hi = b ? b->box[i].hi : cst(Int(spec_.ext[val.dims[i]]));
+                q[i]    = max(min(q[i], sub(hi, cst(1))), lo);
+            }
+        if (val.input && bound_[u].empty()) return input(u, q);
+        if (facts_.inlined[u]) {
+            std::vector<Ex> p(spec_.ext.size(), cst(0));
+            for (size_t i = 0; i != q.size(); ++i)
+                p[val.dims[i]] = q[i];
+            return eval(u, p);
+        }
+        auto x = value(*b, cell(*b, q));
+        if (!b->raw) return x;
+        auto mu = shift(u, q);
+        auto n  = count(cst(Int(facts_.need[u])));
+        auto s  = read(b->sum, q, false);
+        return op(ScK::Op, 2, {op(ScK::Op, 8, {x, op(ScK::Op, 1, {op(ScK::Op, 2, {mu, mu}), s})}), op(ScK::Op, 1, {n, op(ScK::Op, 1, {mu, mu})})});
+    }
+
+    Sc shift(size_t v, const std::vector<Ex>& q) {
+        const auto& val = spec_.vals[v];
+        std::vector<Ex> p(spec_.ext.size(), cst(0));
+        for (size_t i = 0; i != q.size(); ++i)
+            p[val.dims[i]] = q[i];
+        std::vector<Ex> at;
+        for (const auto& c : val.reads[1].idx) {
+            Ex num = cst(Int(c.shift));
+            for (auto t : c.terms)
+                num = add(num, mul(p[t.d], Int(t.c)));
+            at.push_back(div(num, Int(c.den)));
+        }
+        return read(val.reads[1].v, at, false);
+    }
+
+    void merge_moments(const LiftRule& rule, const std::vector<Bind*>& group) {
+        auto b1 = std::ranges::find(group, rule.vs[0], &Bind::v);
+        auto b2 = std::ranges::find(group, rule.vs[1], &Bind::v);
+        if (b1 == group.end() || b2 == group.end())
+            throw Violation{std::format("the lifted v{} and v{} do not end together", rule.vs[0], rule.vs[1])};
+        auto& s1   = **b1;
+        auto& s2   = **b2;
+        auto& low1 = *bound_[s1.v][bound_[s1.v].size() - 2];
+        auto& low2 = *bound_[s2.v][bound_[s2.v].size() - 2];
+        std::vector<Ex> q(s2.box.size());
+        nest(s2.box, 0, q, [&] {
+            auto sum = value(s1, cell(s1, q)), sq = value(s2, cell(s2, q));
+            if (!s2.raw) {
+                auto m = shift(s2.v, q);
+                if (!s2.count) throw Violation{"`welford` over several axes of unknown size is not lowered yet"};
+                auto n = count(s2.count);
+                sq     = op(ScK::Op, 8, {op(ScK::Op, 2, {sq, op(ScK::Op, 1, {op(ScK::Op, 2, {m, m}), sum})}),
+                                         op(ScK::Op, 1, {n, op(ScK::Op, 1, {m, m})})});
+            }
+            store(low2, cell(low2, q), sq, true);
+            store(low1, cell(low1, q), sum, true);
+        });
+        low2.raw = true;
+        low2.sum = s1.v;
+    }
+
+    Sc eval(size_t w, const std::vector<Ex>& p) {
+        std::vector<Sc> args;
+        for (const auto& a : spec_.vals[w].reads) {
+            std::vector<Ex> q;
+            for (size_t i = 0; i != a.idx.size(); ++i) {
+                const auto& c = a.idx[i];
+                Ex num        = cst(Int(c.shift));
+                for (auto t : c.terms)
+                    num = add(num, mul(p[t.d], Int(t.c)));
+                q.push_back(sub(div(num, Int(c.den)), cst(a.pad ? Int(a.off[i]) : 0)));
+            }
+            auto x = read(a.v, q, a.pad, &a);
+            if (a.pad)
+                for (size_t i = 0; i != q.size(); ++i)
+                    if (!within(a, i)) x = guard(q[i], spec_.ext[spec_.vals[a.v].dims[i]], std::move(x));
+            args.push_back(std::move(x));
+        }
+        if (!spec_.vals[w].fn) return op(ScK::Op, spec_.vals[w].op, std::move(args));
+        auto s  = std::make_shared<ScNode>();
+        s->k    = ScK::Op;
+        s->fn   = spec_.vals[w].fn;
+        s->args = std::move(args);
+        return s;
+    }
+
+    /// Loops over the ranges `r`, innermost last, binding `p[i]`; a range of one point needs no loop.
+    template<class F>
+    void nest(const SRs& r, size_t i, std::vector<Ex>& p, F&& leaf) {
+        if (i == r.size()) return leaf();
+        if (r[i].size && *r[i].size == 1) {
+            p[i] = r[i].lo;
+            return nest(r, i + 1, p, leaf);
+        }
+        Stmt f;
+        f.k   = StK::For;
+        f.var = vars_++;
+        f.lo  = r[i].lo;
+        f.hi  = r[i].hi;
+        f.vec = i + 1 == r.size();
+        p[i]  = var(f.var);
+        out_.push_back(&f.body);
+        nest(r, i + 1, p, leaf);
+        out_.pop_back();
+        emit(std::move(f));
+    }
+
+    void atom(size_t w, const SRs& r) {
+        const auto& val = spec_.vals[w];
+        if (val.input && bound_[w].empty())
+            throw Violation{std::format("an `atom` copies the input v{} where no `keep` holds it", w)};
+        auto axes = val.dims;
+        axes.insert(axes.end(), val.red.begin(), val.red.end());
+        const auto& b = *bound_[w].back();
+        SRs rs;
+        for (auto d : axes)
+            rs.push_back(r[d]);
+        std::vector<Ex> ps(axes.size());
+        nest(rs, 0, ps, [&] {
+            std::vector<Ex> p(spec_.ext.size(), cst(0));
+            for (size_t i = 0; i != axes.size(); ++i)
+                p[axes[i]] = ps[i];
+            std::vector<Ex> q(ps.begin(), ps.begin() + val.dims.size());
+            auto c = cell(b, q);
+            auto x = val.input ? input(w, q) : eval(w, p);
+            if (val.red.empty()) return store(b, c, x, false);
+            if (b.lanes > 1) c = add(c, mul(mod(p[b.lane_axis], Int(b.lanes)), b.cells));
+            store(b, c, x, true);
+        });
+    }
+
+    void tiles(const Node& n, size_t i, SRs r) {
+        if (i == n.tiles.size()) return exec(*n.kids[0], r);
+        const auto& t = n.tiles[i];
+        auto x        = r[t.d];
+        if (t.ts.kind == Size_ctor::Auto) return tiles(n, i + 1, r);
+        auto ts = Int(size_of(t.ts, holes_, {0, 1}));
+        if (x.size && *x.size <= ts) return tiles(n, i + 1, r);
+        auto body = [&](Ex lo, Ex hi, Int cap, std::optional<Int> size) {
+            r[t.d] = {std::move(lo), std::move(hi), cap, size, x.bound};
+            tiles(n, i + 1, r);
+        };
+        auto loop = [&](Ex hi, bool par, bool exact) {
+            Stmt f;
+            f.k    = StK::For;
+            f.var  = vars_++;
+            f.lo   = x.lo;
+            f.hi   = hi;
+            f.step = ts;
+            f.par  = par;
+            out_.push_back(&f.body);
+            if (par) alloc_.push_back(&f.allocs);
+            steps_.push_back({t.d, ts, x.lo, par});
+            auto v = var(f.var);
+            if (exact)
+                body(v, add(v, cst(ts)), ts, ts);
+            else
+                body(v, min(add(v, cst(ts)), x.hi), std::min(ts, x.cap), std::nullopt);
+            steps_.pop_back();
+            if (par) alloc_.pop_back();
+            out_.pop_back();
+            emit(std::move(f));
+        };
+        bool even = x.size && *x.size % ts == 0;
+        if (n.par && i == 0) return loop(x.hi, true, even);
+        if (even) return loop(x.hi, false, true);
+        if (ts > peel_below) return loop(x.hi, false, false);
+        auto len  = sub(x.hi, x.lo);
+        auto full = x.size ? add(x.lo, cst(*x.size / ts * ts)) : add(x.lo, sub(len, mod(len, ts)));
+        loop(full, false, true);
+        steps_.push_back({t.d, ts, x.lo, false});
+        if (x.size) {
+            body(full, x.hi, *x.size % ts, *x.size % ts);
+        } else {
+            Stmt w;
+            w.k  = StK::When;
+            w.lo = full;
+            w.hi = x.hi;
+            out_.push_back(&w.body);
+            body(full, x.hi, std::min(ts - 1, x.cap), std::nullopt);
+            out_.pop_back();
+            emit(std::move(w));
+        }
+        steps_.pop_back();
+    }
+
+    void peel(const Node& n, SRs r) {
+        auto x = r[n.axis];
+        std::vector<Ex> at{x.lo};
+        for (const auto& c : n.cuts) {
+            Ex num = cst(Int(c.shift));
+            for (auto t : c.terms)
+                num = add(num, mul(r[t.d].lo, Int(t.c)));
+            at.push_back(max(at.back(), min(div(num, Int(c.den)), x.hi)));
+        }
+        at.push_back(x.hi);
+        for (size_t j = 0; j + 1 != at.size(); ++j) {
+            Stmt w;
+            w.k  = StK::When;
+            w.lo = at[j];
+            w.hi = at[j + 1];
+            out_.push_back(&w.body);
+            r[n.axis] = {at[j], at[j + 1], x.cap, std::nullopt, x.bound};
+            exec(*n.kids[0], r);
+            out_.pop_back();
+            emit(std::move(w));
+        }
+    }
+
+    void exec(const Node& n, const SRs& r) {
+        switch (n.kind) {
+            case Sched_ctor::Block: block(n.kids, r); break;
+            case Sched_ctor::Over: tiles(n, 0, r); break;
+            case Sched_ctor::Peel: peel(n, r); break;
+            case Sched_ctor::Keep:
+                open();
+                keep(n, {}, r);
+                close();
+                break;
+            case Sched_ctor::Carry: carry(n, r); break;
+            case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
+            case Sched_ctor::Atom: atom(n.vs[0], r); break;
+            case Sched_ctor::Either: {
+                auto it = choice_.find(&n);
+                exec(*n.kids[it == choice_.end() ? 0 : it->second], r);
+                break;
+            }
+            case Sched_ctor::Hole:
+                if (!fill_) throw Violation{"a `Hole` outside the producer of a `keep` is left for the search"};
+                for (auto w : *fill_)
+                    atom(w, r);
+                break;
+            case Sched_ctor::Lift:
+                if (n.law != 3 && n.law != 4 && n.law != 5)
+                    throw Violation{
+                        std::format("`lift` by law {} is not lowered yet; only `online_softmax` and `welford`", n.law)};
+                lifts_.back().push_back({n.vs, n.law});
+                break;
+            case Sched_ctor::Pipeline: throw Violation{"`pipeline` is lowered from P4 on"};
+            default: throw Violation{"unknown schedule constructor"};
+        }
+    }
+
+    void open() {
+        scopes_.emplace_back();
+        splits_.emplace_back();
+        lifts_.emplace_back();
+    }
+
+    const LiftRule* lifted(size_t v) const {
+        for (auto s = lifts_.rbegin(); s != lifts_.rend(); ++s)
+            for (const auto& rule : *s)
+                if (std::ranges::find(rule.vs, v) != rule.vs.end()) return &rule;
+        return nullptr;
+    }
+
+    void merge(const LiftRule& rule, const std::vector<Bind*>& group) {
+        if (rule.law == 4) return merge_moments(rule, group);
+        auto lead = std::ranges::find(group, rule.vs[0], &Bind::v);
+        if (lead == group.end())
+            throw Violation{std::format("the lifted v{} ends without its maximum v{}", group[0]->v, rule.vs[0])};
+        auto& bm   = **lead;
+        auto& lm   = *bound_[bm.v][bound_[bm.v].size() - 2];
+        auto mdims = spec_.vals[bm.v].dims;
+        for (auto b : group) {
+            if (b == &bm) continue;
+            auto& low        = *bound_[b->v][bound_[b->v].size() - 2];
+            const auto& dims = spec_.vals[b->v].dims;
+            std::vector<Ex> q(b->box.size());
+            nest(b->box, 0, q, [&] {
+                std::vector<Ex> qm;
+                for (auto d : mdims) {
+                    auto i = std::ranges::find(dims, d);
+                    if (i == dims.end())
+                        throw Violation{std::format("the lifted v{} lacks an axis of its maximum v{}", b->v, bm.v)};
+                    qm.push_back(q[size_t(i - dims.begin())]);
+                }
+                auto m_old = value(lm, cell(lm, qm)), m_loc = value(bm, cell(bm, qm));
+                auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
+                auto keep  = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
+                auto lc    = cell(low, q);
+                store(low, lc, op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
+                      false);
+            });
+        }
+        std::vector<Ex> q(bm.box.size());
+        nest(bm.box, 0, q, [&] { store(lm, cell(lm, q), value(bm, cell(bm, q)), true); });
+    }
+
+    void close() {
+        auto& scope = scopes_.back();
+        std::vector<std::pair<const LiftRule*, std::vector<Bind*>>> groups;
+        for (auto& b : scope)
+            if (auto rule = b->kind == Kind::Carry && bound_[b->v].size() > 1 ? lifted(b->v) : nullptr) {
+                auto g = std::ranges::find(groups, rule, [](const auto& p) { return p.first; });
+                if (g == groups.end()) g = groups.insert(g, {rule, {}});
+                g->second.push_back(b.get());
+            }
+        for (const auto& [rule, group] : groups)
+            merge(*rule, group);
+        for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
+            auto& b = **it;
+            bound_[b.v].pop_back();
+            if (bound_[b.v].empty()) continue;
+            if (b.kind == Kind::Carry && lifted(b.v)) continue;
+            auto& below = *bound_[b.v].back();
+            bool out    = std::ranges::find(spec_.outs, b.v) != spec_.outs.end();
+            if (b.kind != Kind::Carry && !(b.kind == Kind::Keep && out)) continue;
+            auto rs = b.box;
+            if (below.kind != Kind::Global)
+                for (size_t i = 0; i != rs.size(); ++i) {
+                    rs[i].lo   = max(rs[i].lo, below.box[i].lo);
+                    rs[i].hi   = min(rs[i].hi, below.box[i].hi);
+                    rs[i].size = std::nullopt;
+                }
+            std::vector<Ex> q(rs.size());
+            nest(rs, 0, q, [&] { store(below, cell(below, q), value(b, cell(b, q)), b.kind == Kind::Carry); });
+        }
+        scopes_.pop_back();
+        splits_.pop_back();
+        lifts_.pop_back();
+    }
+
+    void block(std::span<const NodeP> kids, const SRs& r) {
+        open();
+        for (size_t i = 0; i != kids.size(); ++i)
+            if (kids[i]->kind == Sched_ctor::Keep)
+                keep(*kids[i], kids.subspan(i + 1), r);
+            else
+                exec(*kids[i], r);
+        close();
+    }
+
+    void keep(const Node& n, std::span<const NodeP> rest, const SRs& r) {
+        if (n.pre) return;
+        auto inner = keep_ranges(n, rest, r);
+        auto fresh = inner;
+        bool held  = n.slide.has_value();
+        if (n.slide)
+            for (auto v : n.vs) {
+                auto it = rings_.find({&n, v});
+                if (it == rings_.end() || it->second.scope != alloc_.back()) continue;
+                const auto& dims = spec_.vals[v].dims;
+                for (size_t i = 0; i != dims.size(); ++i)
+                    held &= inner[dims[i]].cap <= it->second.cap[i];
+            }
+        if (held) fresh[*n.slide] = unheld(n, rest, r, inner);
+        for (auto v : n.vs) {
+            const auto& dims = spec_.vals[v].dims;
+            SRs box;
+            for (auto d : dims)
+                box.push_back(inner[d]);
+            scopes_.back().push_back(bind(v, Kind::Keep, std::move(box), 1, 0, n.lay));
+            auto& b = *scopes_.back().back();
+            bound_[v].push_back(&b);
+            if (n.slide) {
+                b.ring  = size_t(std::ranges::find(dims, size_t(*n.slide)) - dims.begin());
+                auto it = rings_.find({&n, v});
+                if (!held || it == rings_.end() || it->second.scope != alloc_.back()) {
+                    Ring ring{alloc_.back(), b.buf, {}, b.stride, b.cells};
+                    for (const auto& x : b.box)
+                        ring.cap.push_back(std::max<Int>(1, x.cap));
+                    it = rings_.insert_or_assign({&n, v}, std::move(ring)).first;
+                }
+                b.buf      = it->second.buf;
+                b.stride   = it->second.stride;
+                b.cells    = it->second.cells;
+                b.ring_cap = it->second.cap[*b.ring];
+            }
+            if (spec_.vals[v].red.empty()) continue;
+            if (!n.slide) {
+                init(b);
+                continue;
+            }
+            SRs rs;
+            for (auto d : dims)
+                rs.push_back(fresh[d]);
+            std::vector<Ex> q(dims.size());
+            nest(rs, 0, q, [&] { store(b, cell(b, q), op(ScK::Ident, spec_.vals[v].comb, {}), false); });
+        }
+        auto saved = std::exchange(fill_, &n.vs);
+        exec(*n.kids[0], fresh);
+        fill_ = saved;
+    }
+
+    /// The part of a ring's box along its axis that the previous step of the enclosing loop does not hold.
+    SR unheld(const Node& n, std::span<const NodeP> rest, const SRs& r, const SRs& inner) {
+        auto s = size_t(*n.slide);
+        for (auto v : n.vs)
+            if (std::ranges::find(spec_.vals[v].dims, s) == spec_.vals[v].dims.end())
+                throw Violation{std::format("the `ring` of v{} slides along an axis the value lacks", v)};
+        if (steps_.empty() || steps_.back().par) return inner[s];
+        const auto& step = steps_.back();
+        auto prev        = r;
+        prev[step.d]     = {sub(r[step.d].lo, cst(step.ts)), r[step.d].lo, step.ts, step.ts, r[step.d].bound};
+        auto was         = keep_ranges(n, rest, prev);
+        for (auto v : n.vs)
+            for (auto d : spec_.vals[v].dims)
+                if (d != s && !(same(was[d].lo, inner[d].lo) && same(was[d].hi, inner[d].hi))) return inner[s];
+        static constexpr Int far = Int(1) << 40;
+        auto first = add(inner[s].lo, mul(sub(r[step.d].lo, step.lo), far));
+        auto res   = inner[s];
+        res.lo     = max(inner[s].lo, min(min(was[s].hi, inner[s].hi), first));
+        res.size.reset();
+        return res;
+    }
+
+    void carry(const Node& n, const SRs& r) {
+        for (auto v : n.vs) {
+            const auto& val = spec_.vals[v];
+            if (val.red.empty()) throw Violation{std::format("`carry` of v{}, which is not a reduction", v)};
+            SRs box;
+            for (auto d : val.dims)
+                box.push_back(r[d]);
+            size_t lanes = 1, axis = 0;
+            for (auto s = splits_.rbegin(); s != splits_.rend() && lanes == 1; ++s)
+                for (const auto& rule : *s)
+                    if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
+                                        : std::ranges::find(rule.vs, v) != rule.vs.end())
+                        lanes = rule.u, axis = rule.r;
+            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis));
+            bound_[v].push_back(scopes_.back().back().get());
+            init(*scopes_.back().back());
+            Ex points = cst(1);
+            for (auto d : val.red)
+                if (points) points = is_cst(points) ? mul(sub(r[d].hi, r[d].lo), points->c) : Ex{};
+            scopes_.back().back()->count = points;
+        }
+    }
+
+    /// The symbolic counterpart of `ir::keep_ranges`.
+    SRs keep_ranges(const Node& keep, std::span<const NodeP> rest, const SRs& r) {
+        auto res = r;
+        std::vector<bool> set(r.size());
+        for (auto v : keep.vs) {
+            const auto& val = spec_.vals[v];
+            std::vector<std::optional<SR>> box(val.dims.size());
+            foot_block(v, box, rest, r, nullptr);
+            bool out = std::ranges::find(spec_.outs, v) != spec_.outs.end();
+            for (size_t i = 0; i != box.size(); ++i) {
+                auto d = val.dims[i];
+                auto b = box[i] ? *box[i] : SR{cst(0), cst(0), 0, 0, {0, 0}};
+                if (out) b = box[i] ? hull(b, r[d]) : r[d];
+                res[d] = set[d] ? hull(res[d], b) : b;
+                set[d] = true;
+            }
+            for (auto d : val.red)
+                res[d] = whole(Int(spec_.ext[d]));
+        }
+        return res;
+    }
+
+    using FootBox = std::vector<std::optional<SR>>;
+
+    bool foot_block(size_t v, FootBox& box, std::span<const NodeP> kids, const SRs& r, const std::vector<size_t>* fill) {
+        for (size_t i = 0; i != kids.size(); ++i) {
+            const auto& k = *kids[i];
+            if (k.kind != Sched_ctor::Keep || k.pre) {
+                foot_node(v, box, k, r, fill);
+                continue;
+            }
+            foot_node(v, box, *k.kids[0], keep_ranges(k, kids.subspan(i + 1), r), &k.vs);
+            if (std::ranges::find(k.vs, v) != k.vs.end()) return true;
+        }
+        return false;
+    }
+
+    void foot_node(size_t v, FootBox& box, const Node& n, const SRs& r, const std::vector<size_t>* fill) {
+        switch (n.kind) {
+            case Sched_ctor::Atom: foot_reads(v, box, n.vs[0], r); break;
+            case Sched_ctor::Hole:
+                if (fill)
+                    for (auto w : *fill)
+                        foot_reads(v, box, w, r);
+                break;
+            case Sched_ctor::Block: foot_block(v, box, n.kids, r, fill); break;
+            case Sched_ctor::Keep:
+                if (!n.pre) foot_node(v, box, *n.kids[0], keep_ranges(n, {}, r), &n.vs);
+                break;
+            case Sched_ctor::Either: {
+                auto it = choice_.find(&n);
+                foot_node(v, box, *n.kids[it == choice_.end() ? 0 : it->second], r, fill);
+                break;
+            }
+            default:
+                for (const auto& k : n.kids)
+                    foot_node(v, box, *k, r, fill);
+        }
+    }
+
+    void foot_reads(size_t v, FootBox& box, size_t w, const SRs& r) {
+        for (const auto& a : spec_.vals[w].reads) {
+            const auto& u = spec_.vals[a.v];
+            if (a.v == v) {
+                for (size_t i = 0; i != a.idx.size(); ++i) {
+                    auto im = image(spec_, a, i, r);
+                    box[i]  = box[i] ? hull(*box[i], im) : im;
+                }
+            } else if (facts_.inlined[a.v]) {
+                auto inner = r;
+                for (size_t i = 0; i != a.idx.size(); ++i)
+                    inner[u.dims[i]] = image(spec_, a, i, r);
+                foot_reads(v, box, a.v, inner);
+            }
+        }
+    }
+
+    static constexpr Int peel_below = 64;
+
+    const Spec& spec_;
+    const Facts& facts_;
+    std::span<const u64> holes_;
+    const std::map<const Node*, size_t>& choice_;
+    Prog prog_;
+    size_t vars_ = 0;
+    std::vector<bool> touched_;
+    std::vector<std::vector<Stmt>*> out_;
+    std::vector<std::vector<size_t>*> alloc_;
+    std::vector<std::vector<Bind*>> bound_;
+    std::vector<std::optional<size_t>> param_;
+    std::vector<std::unique_ptr<Bind>> globals_;
+    std::vector<std::vector<std::unique_ptr<Bind>>> scopes_;
+    std::vector<std::vector<SplitRule>> splits_;
+    std::vector<std::vector<LiftRule>> lifts_;
+    std::vector<Step> steps_;
+    std::map<std::pair<const Node*, size_t>, Ring> rings_;
+    const std::vector<size_t>* fill_ = nullptr;
+};
+
+struct Machine {
+    const Prog& prog;
+    std::vector<Int> vars;
+    std::vector<std::vector<double>> bufs;
+
+    Int ex(const Ex& e) const {
+        switch (e->k) {
+            case ExK::Const: return e->c;
+            case ExK::Var: return vars[size_t(e->c)];
+            case ExK::Add: return ex(e->a) + ex(e->b);
+            case ExK::Sub: return ex(e->a) - ex(e->b);
+            case ExK::Mul: return ex(e->a) * e->c;
+            case ExK::Div: return floor_div(ex(e->a), e->c);
+            case ExK::Mod: return ex(e->a) - floor_div(ex(e->a), e->c) * e->c;
+            case ExK::Min: return std::min(ex(e->a), ex(e->b));
+            case ExK::Max: return std::max(ex(e->a), ex(e->b));
+        }
+        return 0;
+    }
+
+    double& at(size_t buf, const Ex& idx) {
+        auto i = ex(idx);
+        if (i < 0 || size_t(i) >= bufs[buf].size())
+            throw Violation{std::format("the loop program accesses buffer {} at {} of {}", buf, i, bufs[buf].size())};
+        return bufs[buf][size_t(i)];
+    }
+
+    double sc(const Sc& s) {
+        switch (s->k) {
+            case ScK::Load: return at(s->buf, s->idx);
+            case ScK::Ident: return identity(s->op);
+            case ScK::Count: return double(ex(s->idx));
+            case ScK::Guard: {
+                auto x = sc(s->args[0]);
+                auto i = ex(s->idx);
+                return i >= 0 && i < Int(s->op) ? x : 0.0;
+            }
+            case ScK::Comb: return combine(s->op, sc(s->args[0]), sc(s->args[1]));
+            case ScK::Op: {
+                std::vector<double> r;
+                for (const auto& a : s->args)
+                    r.push_back(sc(a));
+                return s->fn ? call(s->fn, r) : apply(s->op, r);
+            }
+        }
+        return 0;
+    }
+
+    void alloc(const std::vector<size_t>& bs) {
+        for (auto b : bs)
+            bufs[b].assign(size_t(prog.bufs[b].cells), std::numeric_limits<double>::quiet_NaN());
+    }
+
+    void run(const std::vector<Stmt>& ss) {
+        for (const auto& s : ss) {
+            switch (s.k) {
+                case StK::For:
+                    for (Int i = ex(s.lo), e = ex(s.hi); i < e; i += s.step) {
+                        vars[s.var] = i;
+                        alloc(s.allocs);
+                        run(s.body);
+                    }
+                    break;
+                case StK::When:
+                    if (ex(s.lo) < ex(s.hi)) run(s.body);
+                    break;
+                case StK::Init: std::ranges::fill(bufs[s.buf], identity(s.comb)); break;
+                case StK::Store: {
+                    auto x    = sc(s.val);
+                    auto& dst = at(s.buf, s.idx);
+                    dst       = s.acc ? combine(s.comb, dst, x) : x;
+                    break;
+                }
+            }
+        }
+    }
+};
+
+size_t count(const std::vector<Stmt>& ss) {
+    size_t n = ss.size();
+    for (const auto& s : ss)
+        n += count(s.body);
+    return n;
+}
+
+void first(const Node& n, std::map<const Node*, size_t>& choice) {
+    if (n.kind == Sched_ctor::Either) choice.try_emplace(&n, 0);
+    for (const auto& k : n.kids)
+        first(*k, choice);
+}
+
+} // namespace
+
+Ex span(const Ex& lo, const Ex& hi) { return sub(hi, lo); }
+
+Prog lower(const Spec& spec, const Node& root, std::span<const u64> holes, const std::map<const Node*, size_t>& choice) {
+    auto all = choice;
+    first(root, all);
+    auto f = facts(spec, root, &all);
+    return Lower(spec, f, holes, all).go(root);
+}
+
+std::vector<std::vector<double>> run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& vals) {
+    Machine m{prog, std::vector<Int>(prog.vars), std::vector<std::vector<double>>(prog.bufs.size())};
+    for (size_t b = 0; b != prog.bufs.size(); ++b)
+        if (auto v = prog.bufs[b].param) {
+            if (spec.vals[*v].input)
+                m.bufs[b] = vals[*v];
+            else
+                m.bufs[b].assign(size_t(prog.bufs[b].cells), std::numeric_limits<double>::quiet_NaN());
+        }
+    m.alloc(prog.allocs);
+    m.run(prog.body);
+    std::vector<std::vector<double>> res(spec.vals.size());
+    for (size_t b = 0; b != prog.bufs.size(); ++b)
+        if (auto v = prog.bufs[b].param) res[*v] = std::move(m.bufs[b]);
+    return res;
+}
+
+size_t count(const Prog& prog) { return count(prog.body); }
+
+} // namespace mim::plug::sched::ir

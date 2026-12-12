@@ -1,0 +1,92 @@
+#pragma once
+
+#include <memory>
+#include <span>
+
+#include "mim/plug/sched/elab.h"
+
+/// L, first half: a schedule lowered to a deterministic loop program over flat buffers.
+/// It is what the reference semantics does on every tile, with the tiles as loops.
+namespace mim::plug::sched::ir {
+
+enum class ExK { Const, Var, Add, Sub, Mul, Div, Mod, Min, Max };
+
+/// An index expression; `Mul`, `Div` and `Mod` take `c` as their right operand.
+struct ExNode;
+using Ex = std::shared_ptr<const ExNode>;
+struct ExNode {
+    ExK k = ExK::Const;
+    Int c = 0;
+    Ex a, b;
+};
+
+enum class ScK { Load, Op, Comb, Ident, Guard, Count };
+
+/// A scalar: a cell of a buffer, an operator of the specification, a combiner, or a combiner's identity.
+struct ScNode;
+using Sc = std::shared_ptr<const ScNode>;
+struct ScNode {
+    ScK k   = ScK::Ident;
+    u64 op  = 0;
+    size_t buf = 0;
+    Ex idx;
+    std::vector<Sc> args;
+    const Def* fn = nullptr;
+};
+
+enum class StK { For, When, Init, Store };
+
+/// - `For`: `var` from `lo` below `hi` in steps of `step`; a parallel one owns the buffers `allocs`.
+/// - `When`: `body` if `lo < hi`.
+/// - `Init`: all cells of `buf` become the identity of `comb`.
+/// - `Store`: `buf[idx] = val`, or `comb(buf[idx], val)` if `acc`.
+struct Stmt {
+    StK k = StK::Store;
+    size_t var = 0;
+    Ex lo, hi;
+    Int step = 1;
+    bool par = false, vec = false;
+    std::vector<size_t> allocs;
+    std::vector<Stmt> body;
+    size_t buf = 0;
+    u64 comb   = 0;
+    bool acc   = false;
+    Ex idx;
+    Sc val;
+};
+
+/// A buffer of `cells` cells; `param` is the value of the specification it is passed in for, if any.
+struct Buf {
+    Int cells = 0;
+    std::optional<size_t> param;
+};
+
+struct Prog {
+    std::vector<Buf> bufs;
+    size_t vars = 0;
+    std::vector<size_t> allocs;
+    std::vector<Stmt> body;
+};
+
+double apply(u64 op, const std::vector<double>& r);
+/// Evaluates the operator function `fn` of a `Call`; only arithmetic that the reference interpreter knows.
+double call(const Def* fn, const std::vector<double>& r);
+double identity(u64 comb);
+double combine(u64 comb, double a, double b);
+
+/// The loop program of `root`; `choice` picks the alternative of each `Either` (the first without an entry).
+/// Launch orders other than `Lex` lower to `Lex`: an order is a bijection on the tiles and does not change the result.
+/// `hi − lo`, folded where the two differ by a constant.
+Ex span(const Ex& lo, const Ex& hi);
+Prog lower(const Spec& spec,
+           const Node& root,
+           std::span<const u64> holes,
+           const std::map<const Node*, size_t>& choice = {});
+
+/// Runs `prog` with `vals[v]` as the buffer of every input `v`; @returns the buffers of all parameters by value id.
+std::vector<std::vector<double>> run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& vals);
+
+/// The number of statements of `prog`.
+size_t count(const Prog& prog);
+
+} // namespace mim::plug::sched::ir

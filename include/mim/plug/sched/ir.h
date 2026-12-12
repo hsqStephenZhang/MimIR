@@ -48,7 +48,7 @@ struct Node {
     size_t axis   = 0;
     bool has_axis = false;
     u64 law = 0, atom = 0;
-    std::optional<u64> mem, lay;
+    std::optional<u64> mem, lay, slide;
     bool pre = false;
     Size u;
     std::vector<Cut> cuts;
@@ -58,6 +58,8 @@ struct Node {
 struct Access {
     size_t v = 0;
     std::vector<Cut> idx;
+    std::vector<u64> off;
+    bool pad = false;
 };
 
 struct Val {
@@ -67,6 +69,8 @@ struct Val {
     std::vector<Access> reads;
     std::vector<size_t> red;
     u64 comb = 0;
+    /// The operator as a function `«3; F32» → F32`, in place of `op`.
+    const Def* fn = nullptr;
 };
 
 struct Spec {

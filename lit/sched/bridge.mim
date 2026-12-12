@@ -1,0 +1,108 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_bridge_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+// `tensor`'s access maps are nominal types over a bound `s`, which the dump prints without its binder.
+// UNSUPPORTED: roundtrip
+
+// A tensor program enters the new path: `sched.spec_of` reads its specification off the `tensor` operations, a hand-written schedule runs it, and the result is compared with the same program compiled by `tensor`'s own lowering.
+
+plugin core;
+plugin mem;
+plugin math;
+plugin tensor;
+plugin sched;
+
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+
+lam bias_mm (a: tensor.Tensor 2 (37, 53) F32, b: tensor.Tensor 2 (53, 29) F32, c: tensor.Tensor 1 29 F32): tensor.Tensor 2 (37, 29) F32 =
+    tensor.binary_ax (λ (u v: F32): F32 = math.extrema.fmax 0 (math.arith.add 0 (u, v), 0.0:F32)) 0₂ (tensor.product_2d R (a, b), c);
+
+// The values are the parameters `a`, `b`, `c`, the product and the result, over the axes `m`, `n`, `k`.
+let s = sched.spec_of @(5, 3) bias_mm;
+let at_core = sched.view (sched.avx512.core, 1);
+let epi: sched.Sched (5, 3) = sched.gemm_epi (3_5, 0_5, 1_5, 4_5, 0_3, 1_3, 2_3, sched.avx512.vfmadd231ps, sched.avx512.vmovups_store, sched.avx512.reg, sched.avx512.l2, sched.avx512.l3, at_core, 0);
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return ({{.*}}, 1);
+extern fun runs (): Nat = return (sched.replay (s, epi, 5, (16, 16, 8, 16, 6)));
+
+extern con e_bias (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (s, epi, 5, (16, 16, 8, 16, 6))) (mm, base));
+extern con e_bias_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive s) (mm, base));
+extern fun e_bias_cells (): Nat = return (sched.arena (sched.naive s));
+extern fun old_bias (a: tensor.Tensor 2 (37, 53) F32, b: tensor.Tensor 2 (53, 29) F32, c: tensor.Tensor 1 29 F32): tensor.Tensor 2 (37, 29) F32 = return (bias_mm (a, b, c));
+
+// A three-layer perceptron built as the `torch` frontend builds `linear` and `relu`: `x·Wᵀ`, the bias broadcast along the batch, and the activation.
+let relu = λ (v: F32): F32 = math.extrema.fmax 0 (v, 0.0:F32);
+let add = λ (u v: F32): F32 = math.arith.add 0 (u, v);
+lam linear {bn k n: Nat} (x: tensor.Tensor 2 (bn, k) F32, w: tensor.Tensor 2 (n, k) F32, bias: tensor.Tensor 1 n F32): tensor.Tensor 2 (bn, n) F32 =
+    let product = core.bitcast (tensor.Tensor 2 (bn, n) F32) (tensor.dot_product R (1_2, 1_2, (), ()) (x, w));
+    tensor.binary add (product, tensor.broadcast_in_dim @(F32, 1, 2) (n, (bn, n), bias, 1_2));
+lam mlp (x: tensor.Tensor 2 (24, 40) F32, w0: tensor.Tensor 2 (36, 40) F32, b0: tensor.Tensor 1 36 F32, w1: tensor.Tensor 2 (28, 36) F32, b1: tensor.Tensor 1 28 F32, w2: tensor.Tensor 2 (12, 28) F32, b2: tensor.Tensor 1 12 F32): tensor.Tensor 2 (24, 12) F32 =
+    linear (tensor.unary relu (linear (tensor.unary relu (linear (x, w0, b0)), w1, b1)), w2, b2);
+
+// The parameters are values 0 to 6; each layer adds its product, its sum with the bias and, but for the last, its activation.
+// The axes are the batch, then the widths 36 and 40 of the first layer, then 28 and 12.
+let net = sched.spec_of @(15, 5) mlp;
+let M = sched.Sched (15, 5);
+let hidden = λ (c a b s y: Idx 15, n k: Idx 5): M =
+    let (nr, mr) = (sched.hole 3, sched.hole 4);
+    let pack_b: M = sched.keep (sched.one b, sched.avx512.l3, M#Hole);
+    let pack_a: M = sched.keep (sched.one a, sched.avx512.l2, M#Hole);
+    let acc: M = sched.micro (0_5, n, mr, nr, sched.reduce (c, sched.avx512.reg, k, sched.lit 1, sched.avx512.vfmadd231ps));
+    let panels: M = sched.over (sched.tiles (sched.one (sched.tile (k, sched.hole 1))), sched.seq, sched.block (sched.list (pack_b, pack_a, acc)));
+    let sum: M = sched.atom (sched.avx512.vmovups_store, s);
+    let act: M = sched.atom (sched.avx512.vmovups_store, y);
+    let epi: M = sched.micro (0_5, n, mr, nr, sched.block (sched.list (sum, act)));
+    sched.over (sched.tiles (sched.one (sched.tile (n, sched.hole 0))), sched.seq, sched.rows (0_5, sched.hole 2, at_core, sched.block (sched.list (panels, epi))));
+let l0: M = hidden (7_15, 0_15, 1_15, 8_15, 9_15, 1_5, 2_5);
+let l1: M = hidden (10_15, 9_15, 3_15, 11_15, 12_15, 3_5, 1_5);
+let l2: M = sched.gemm_epi (13_15, 12_15, 5_15, 14_15, 0_5, 4_5, 3_5, sched.avx512.vfmadd231ps, sched.avx512.vmovups_store, sched.avx512.reg, sched.avx512.l2, sched.avx512.l3, at_core, 0);
+let layers: M = sched.block (sched.list (l0, l1, l2));
+
+// CHECK: extern fun runs_mlp
+// CHECK-NEXT: return ({{.*}}, 1);
+extern fun runs_mlp (): Nat = return (sched.replay (net, layers, 5, (16, 16, 8, 16, 6)));
+
+extern con e_mlp (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (net, layers, 5, (16, 16, 8, 16, 6))) (mm, base));
+extern con e_mlp_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive net) (mm, base));
+extern fun e_mlp_cells (): Nat = return (sched.arena (sched.naive net));
+extern fun old_mlp (x: tensor.Tensor 2 (24, 40) F32, w0: tensor.Tensor 2 (36, 40) F32, b0: tensor.Tensor 1 36 F32, w1: tensor.Tensor 2 (28, 36) F32, b1: tensor.Tensor 1 28 F32, w2: tensor.Tensor 2 (12, 28) F32, b2: tensor.Tensor 1 12 F32): tensor.Tensor 2 (24, 12) F32 =
+    return (mlp (x, w0, b0, w1, b1, w2, b2));
+
+// Softmax along the rows: the maximum, `exp(x - max)`, its sum and the quotient are the values 1 to 4 after the input.
+lam soft (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 = tensor.softmax 0 1_2 x;
+let rows_of = sched.spec_of @(5, 2) soft;
+let per_row: sched.Sched (5, 2) = sched.softmax_rows (0_5, 1_5, 2_5, 3_5, 4_5, 0_2, 1_2, sched.avx512.vfmadd231ps, sched.avx512.vmovups_store, sched.avx512.reg, sched.avx512.l1, at_core, 0);
+
+// CHECK: extern fun runs_soft
+// CHECK-NEXT: return ({{.*}}, 2);
+extern fun runs_soft (): Nat = return (sched.replay (rows_of, per_row, 2, (4, 8)));
+
+extern con e_soft (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (rows_of, per_row, 2, (4, 8))) (mm, base));
+extern con e_soft_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive rows_of) (mm, base));
+extern fun e_soft_cells (): Nat = return (sched.arena (sched.naive rows_of));
+extern fun old_soft (x: tensor.Tensor 2 (37, 53) F32): tensor.Tensor 2 (37, 53) F32 = return (soft x);
+
+// The core of an MBConv block in NCHW: a 1×1 convolution, ReLU and a zero-padded 3×3 depthwise convolution.
+// The values are `x`, the 1×1 weight, the depthwise weight, the expansion, its ReLU, its zero-padded copy and the result; the expanded rows live in a ring along `h`, as in mbconv.mim.
+lam mbconv (x: tensor.Tensor 4 (1, 16, 30, 28) F32, w1: tensor.Tensor 4 (96, 16, 1, 1) F32, dw: tensor.Tensor 4 (96, 1, 3, 3) F32): tensor.Tensor 4 (1, 96, 30, 28) F32 =
+    let expanded = tensor.unary relu (tensor.conv R ((1, 1), (1, 1), (0, 0)) (x, w1));
+    tensor.conv_grouped R (96, (1, 1), (1, 1), (1, 1)) (expanded, dw);
+let block = sched.spec_of @(7, 14) mbconv;
+let C = sched.Sched (7, 14);
+let expand: C = sched.ring (sched.one 3_7, sched.avx512.l1, 2_14, sched.reduce (3_7, sched.avx512.reg, 4_14, sched.lit 1, sched.avx512.vfmadd231ps));
+let taps: C = sched.reduce (6_7, sched.avx512.reg, 12_14, sched.lit 1, sched.avx512.vfmadd231ps);
+let lines: C = sched.over (sched.tiles (sched.one (sched.tile (9_14, sched.lit 1))), sched.seq, sched.block (sched.list (expand, taps)));
+let bands: C = sched.rows (9_14, sched.hole 0, at_core, lines);
+
+// CHECK: extern fun runs_window
+// CHECK-NEXT: return ({{.*}}, 1);
+extern fun runs_window (): Nat = return (sched.replay (block, bands, 1, 8));
+
+extern con e_conv (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (block, bands, 1, 8)) (mm, base));
+extern con e_conv_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive block) (mm, base));
+extern fun e_conv_cells (): Nat = return (sched.arena (sched.naive block));
+extern fun old_conv (x: tensor.Tensor 4 (1, 16, 30, 28) F32, w1: tensor.Tensor 4 (96, 16, 1, 1) F32, dw: tensor.Tensor 4 (96, 1, 3, 3) F32): tensor.Tensor 4 (1, 96, 30, 28) F32 =
+    return (mbconv (x, w1, dw));

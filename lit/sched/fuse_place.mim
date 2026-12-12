@@ -1,10 +1,14 @@
 // RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_fuse_place_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
 
 // The new path of tensor/pe_fuse_place_exec.mim (run with `--param sched=old`), replayed by R at its shapes.
 // G4: the row sums `p` of a window sum are kept per band of the output with the two-row halo the window reads, or computed once outside the bands.
 // The broadcast row `exp(b)` is kept once in L2 before the map that reads it; the constant of the exponent is a 0-d input.
 
 plugin core;
+plugin mem;
 plugin sched;
 
 let reg = sched.avx512.reg;
@@ -60,3 +64,14 @@ extern fun window_l1 (): Nat = return (sched.peak (window, banded, 1, 16, l1));
 // CHECK: extern fun window_runs
 // CHECK-NEXT: return 4;
 extern fun window_runs (): Nat = return (core.nat.add (sched.replay (window, windowed, 1, 16), sched.replay (window, windowed, 1, 4)));
+
+// The same schedules lowered to loops, generated as code, and compared with the naive loops of their specifications.
+extern con e_bias_exp (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (bias_exp, bsched, 2, (8, 64))) (mm, base));
+extern con e_bias_exp_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (bias_exp)) (mm, base));
+extern fun e_bias_exp_cells (): Nat = return (sched.arena (sched.naive (bias_exp)));
+extern con e_window (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (window, windowed, 1, 16)) (mm, base));
+extern con e_window_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (window)) (mm, base));
+extern fun e_window_cells (): Nat = return (sched.arena (sched.naive (window)));
+extern con e_window4 (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (window, windowed, 1, 4)) (mm, base));
+extern con e_window4_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (window)) (mm, base));
+extern fun e_window4_cells (): Nat = return (sched.arena (sched.naive (window)));

@@ -1,10 +1,14 @@
 // RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_cpu_tiling_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
 
 // The new path of tensor/pe_cpu_tiling_exec.mim (run with `--param sched=old`): its GEMMs, at its shapes and under the tile parameters its RUN lines set, replayed by R.
 // Each `runs_*` sums the replays over the parameter sets `(nc, kc, mc, nr, mr)` = (32, 16, 16, 8, 4), (48, 16, 24, 16, 6), (48, 7, 24, 16, 6).
 // The chain keeps `a·b` in the L2 pack of the second product, which computes it panel by panel, as the old path fuses it.
 
 plugin core;
+plugin mem;
 plugin sched;
 
 let S = sched.Sched (3, 3);
@@ -99,3 +103,35 @@ extern fun runs_nn (): Nat = return (core.nat.add (core.nat.add (three (nn (32, 
 // CHECK: extern fun runs_nt
 // CHECK-NEXT: return 3;
 extern fun runs_nt (): Nat = return (three (nt (15, 21, 25), blis));
+
+// The same schedules lowered to loops, generated as code, and compared with the naive loops of their specifications.
+extern con e_div (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nn (32, 32, 32), blis, 5, (32, 16, 16, 8, 4))) (mm, base));
+extern con e_div_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nn (32, 32, 32))) (mm, base));
+extern fun e_div_cells (): Nat = return (sched.arena (sched.naive (nn (32, 32, 32))));
+extern con e_tail (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nn (19, 37, 29), blis, 5, (48, 7, 24, 16, 6))) (mm, base));
+extern con e_tail_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nn (19, 37, 29))) (mm, base));
+extern fun e_tail_cells (): Nat = return (sched.arena (sched.naive (nn (19, 37, 29))));
+extern con e_m1 (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nn (1, 35, 23), blis, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_m1_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nn (1, 35, 23))) (mm, base));
+extern fun e_m1_cells (): Nat = return (sched.arena (sched.naive (nn (1, 35, 23))));
+extern con e_n1 (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nn (13, 1, 23), blis, 5, (32, 16, 16, 8, 4))) (mm, base));
+extern con e_n1_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nn (13, 1, 23))) (mm, base));
+extern fun e_n1_cells (): Nat = return (sched.arena (sched.naive (nn (13, 1, 23))));
+extern con e_nt (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nt (15, 21, 25), blis, 5, (48, 7, 24, 16, 6))) (mm, base));
+extern con e_nt_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nt (15, 21, 25))) (mm, base));
+extern fun e_nt_cells (): Nat = return (sched.arena (sched.naive (nt (15, 21, 25))));
+extern con e_bmm (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (bmm, bsched, 5, (32, 16, 16, 8, 4))) (mm, base));
+extern con e_bmm_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (bmm)) (mm, base));
+extern fun e_bmm_cells (): Nat = return (sched.arena (sched.naive (bmm)));
+extern con e_bias (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (bias, esched, 5, (48, 16, 24, 16, 6))) (mm, base));
+extern con e_bias_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (bias)) (mm, base));
+extern fun e_bias_cells (): Nat = return (sched.arena (sched.naive (bias)));
+extern con e_chain (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (chain, csched, 5, (48, 7, 24, 16, 6))) (mm, base));
+extern con e_chain_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (chain)) (mm, base));
+extern fun e_chain_cells (): Nat = return (sched.arena (sched.naive (chain)));
+
+// Both operands packed as panels of the register tile: `a` as `[m / mr, k, m % mr]` and `b` as `[n / nr, k, n % nr]`.
+let packed: S = sched.blis_as (c, a, b, m, n, k, fma, reg, l2, l3, sched.lays.panel (0, 6), sched.lays.panel (1, 16), at_core, 0);
+extern con e_packed (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (nn (19, 37, 29), packed, 5, (48, 7, 24, 16, 6))) (mm, base));
+extern con e_packed_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (nn (19, 37, 29))) (mm, base));
+extern fun e_packed_cells (): Nat = return (sched.arena (sched.naive (nn (19, 37, 29))));

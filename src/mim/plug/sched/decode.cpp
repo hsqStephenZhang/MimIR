@@ -116,11 +116,12 @@ NodeP node(const Def* d) {
             break;
         }
         case Sched_ctor::Keep: {
-            res->vs  = idxs(f(6, 1), nat(f(6, 0)));
-            res->mem = opt(f(6, 2));
-            res->lay = opt(f(6, 3));
-            res->pre = nat(f(6, 4)) != 0;
-            res->kids.push_back(node(f(6, 5)));
+            res->vs  = idxs(f(7, 1), nat(f(7, 0)));
+            res->mem = opt(f(7, 2));
+            res->lay = opt(f(7, 3));
+            res->pre = nat(f(7, 4)) != 0;
+            res->kids.push_back(node(f(7, 5)));
+            res->slide = opt(f(7, 6));
             break;
         }
         case Sched_ctor::Carry: {
@@ -175,10 +176,16 @@ std::optional<Spec> decode_spec(const Def* d, size_t V, size_t X) {
             } else {
                 val.input = false;
                 val.dims  = idxs(v->proj(8, 1), nat(v->proj(8, 0)));
-                val.op    = nat(v->proj(8, 2));
+                if (k == Val_ctor::Call)
+                    val.fn = v->proj(8, 2);
+                else
+                    val.op = nat(v->proj(8, 2));
                 for (auto r : elems(v->proj(8, 4), nat(v->proj(8, 3)))) {
-                    auto n = nat(field(r, 3, 1));
-                    val.reads.push_back({nat(field(r, 3, 0)), cuts(field(r, 3, 2), n)});
+                    auto n = nat(field(r, 5, 1));
+                    Access a{nat(field(r, 5, 0)), cuts(field(r, 5, 2), n), {}, nat(field(r, 5, 4)) != 0};
+                    for (auto o : elems(field(r, 5, 3), n))
+                        a.off.push_back(nat(o));
+                    val.reads.push_back(std::move(a));
                 }
                 val.red  = idxs(v->proj(8, 6), nat(v->proj(8, 5)));
                 val.comb = nat(v->proj(8, 7));

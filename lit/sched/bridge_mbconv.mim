@@ -1,0 +1,83 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_bridge_mbconv_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+// `tensor`'s access maps are nominal types over a bound `s`, which the dump prints without its binder.
+// UNSUPPORTED: roundtrip
+
+// The block of KernelBench 21_EfficientNetMBConv as the `torch` frontend expands it: a 1×1 convolution, a 5×5 depthwise convolution of stride 2 and a 1×1 projection, each followed by an inference batch norm, the first two also by ReLU6.
+// `sched.spec_of` reads 42 values over 20 axes; the schedule keeps the zero-padded activated expansion in a ring along its rows, the activated window rows in L1, and ends the projection's register tile with its batch norm.
+// The variance enters as `|v|`, so that the pseudo-random inputs of the checks stay in the domain of the square root.
+
+plugin core;
+plugin mem;
+plugin math;
+plugin tensor;
+plugin sched;
+let F32 = math.F32;
+let R: tensor.Ring = (F32, 0:F32, math.arith.add math.mode.contract, math.arith.mul math.mode.contract);
+let add = λ (u v: F32): F32 = math.arith.add 0 (u, v);
+let sub = λ (u v: F32): F32 = math.arith.sub 0 (u, v);
+let mul = λ (u v: F32): F32 = math.arith.mul 0 (u, v);
+let eps = λ (v: F32): F32 = math.arith.add 0 (math.abs 0 v, 0.00001:F32);
+let rsqrt = λ (v: F32): F32 = math.arith.div 0 (1.0:F32, math.rt.sq 0 v);
+let lower = λ (v: F32): F32 = math.extrema.fmax 0 (v, 0.0:F32);
+let upper = λ (v: F32): F32 = math.extrema.fmin 0 (v, 6.0:F32);
+lam bn {n c h w: Nat} (x: tensor.Tensor 4 (n, c, h, w) F32, mean var weight bias: tensor.Tensor 1 c F32): tensor.Tensor 4 (n, c, h, w) F32 =
+    let along = λ (t: tensor.Tensor 1 c F32): tensor.Tensor 4 (n, c, h, w) F32 = tensor.broadcast_in_dim @(F32, 1, 4) (c, (n, c, h, w), t, 1_4);
+    let rstd = tensor.unary rsqrt (tensor.unary eps var);
+    let normalized = tensor.binary mul (tensor.binary sub (x, along mean), along rstd);
+    tensor.binary add (tensor.binary mul (normalized, along weight), along bias);
+lam relu6 {r: Nat, s: «r; Nat»} (x: tensor.Tensor r s F32): tensor.Tensor r s F32 = tensor.unary upper (tensor.unary lower x);
+lam mbconv (x: tensor.Tensor 4 (1, 8, 12, 12) F32, we: tensor.Tensor 4 (24, 8, 1, 1) F32, me: tensor.Tensor 1 24 F32, ve: tensor.Tensor 1 24 F32, ge: tensor.Tensor 1 24 F32, be: tensor.Tensor 1 24 F32, wd: tensor.Tensor 4 (24, 1, 5, 5) F32, md: tensor.Tensor 1 24 F32, vd: tensor.Tensor 1 24 F32, gd: tensor.Tensor 1 24 F32, bd: tensor.Tensor 1 24 F32, wp: tensor.Tensor 4 (6, 24, 1, 1) F32, mp: tensor.Tensor 1 6 F32, vp: tensor.Tensor 1 6 F32, gp: tensor.Tensor 1 6 F32, bp: tensor.Tensor 1 6 F32): tensor.Tensor 4 (1, 6, 6, 6) F32 =
+    let expanded = relu6 (bn (tensor.conv R ((1, 1), (1, 1), (0, 0)) (x, we), me, ve, ge, be));
+    let spatial = relu6 (bn (tensor.conv_grouped R (24, (2, 2), (1, 1), (2, 2)) (expanded, wd), md, vd, gd, bd));
+    bn (tensor.conv R ((1, 1), (1, 1), (0, 0)) (spatial, wp), mp, vp, gp, bp);
+// The parameters are the values 0 to 15; 16 to 24 are the expansion, its batch norm and ReLU6, 25 its zero-padded copy, 26 to 34 the depthwise stage, 35 to 41 the projection.
+// The axes 0 to 4 are `n`, the 24 channels, `h`, `w` and the input channels; 8 and 9 are the padded rows and columns; 10, 11 and 13 the output rows, columns and the window rows; 16 the output channels.
+let net = sched.spec_of @(42, 20) mbconv;
+let S = sched.Sched (42, 20);
+let (reg, l1, fma, store) = (sched.avx512.reg, sched.avx512.l1, sched.avx512.vfmadd231ps, sched.avx512.vmovups_store);
+let at_core = sched.view (sched.avx512.core, 1);
+let scale_e: S = sched.atom (store, 19_42);
+let scale_d: S = sched.atom (store, 29_42);
+let scale_p: S = sched.atom (store, 38_42);
+let (nr, mr) = (sched.hole 1, sched.hole 2);
+let sum_of = λ (c w k: Idx 20, sum: Idx 42): S = sched.micro (c, w, mr, nr, sched.reduce (sum, reg, k, sched.lit 1, fma));
+let set = λ (c w: Idx 20, out: Idx 42): S = sched.micro (c, w, mr, nr, sched.atom (store, out));
+let rows_x: S = sched.keep_as (sched.one 0_42, l1, sched.lays.panel (3, 4), S#Hole);
+let row_e: S = sched.keep (sched.one 16_42, l1, sched.over (sched.tiles (sched.one (sched.tile (2_20, sched.lit 1))), sched.seq, sched.block (sched.list (rows_x, sum_of (1_20, 3_20, 4_20, 16_42)))));
+let expand: S = sched.ring (sched.one 25_42, l1, 8_20, sched.block (sched.list (row_e, set (1_20, 9_20, 25_42))));
+let window: S = sched.keep_as (sched.list (26_42, 34_42), l1, sched.lays.panel (3, 4), sched.block (sched.list (sum_of (1_20, 11_20, 13_20, 26_42), set (1_20, 11_20, 34_42))));
+let project: S = sched.block (sched.list (sum_of (16_20, 11_20, 1_20, 35_42), set (16_20, 11_20, 41_42)));
+let pack_we: S = sched.keep_as (sched.one 1_42, sched.avx512.l3, sched.lays.panel (0, 2), S#Hole);
+let pack_wp: S = sched.keep_as (sched.one 11_42, sched.avx512.l3, sched.lays.panel (0, 2), S#Hole);
+let lines: S = sched.over (sched.tiles (sched.one (sched.tile (10_20, sched.lit 1))), sched.seq, sched.block (sched.list (expand, window, project)));
+let bands: S = sched.rows (10_20, sched.hole 0, at_core, lines);
+let fused: S = sched.block (sched.list (scale_e, scale_d, scale_p, pack_we, pack_wp, sched.batched (0_20, bands)));
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return ({{.*}}, 1);
+extern fun runs (): Nat = return (sched.replay (net, fused, 3, (2, 4, 2)));
+extern con e_block (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (net, fused, 3, (2, 4, 2))) (mm, base));
+extern fun e_block_cells (): Nat = return (sched.arena (sched.naive net));
+extern fun old_block (x: tensor.Tensor 4 (1, 8, 12, 12) F32, we: tensor.Tensor 4 (24, 8, 1, 1) F32, me: tensor.Tensor 1 24 F32, ve: tensor.Tensor 1 24 F32, ge: tensor.Tensor 1 24 F32, be: tensor.Tensor 1 24 F32, wd: tensor.Tensor 4 (24, 1, 5, 5) F32, md: tensor.Tensor 1 24 F32, vd: tensor.Tensor 1 24 F32, gd: tensor.Tensor 1 24 F32, bd: tensor.Tensor 1 24 F32, wp: tensor.Tensor 4 (6, 24, 1, 1) F32, mp: tensor.Tensor 1 6 F32, vp: tensor.Tensor 1 6 F32, gp: tensor.Tensor 1 6 F32, bp: tensor.Tensor 1 6 F32): tensor.Tensor 4 (1, 6, 6, 6) F32 = return (mbconv (x, we, me, ve, ge, be, wd, md, vd, gd, bd, wp, mp, vp, gp, bp));
+extern con e_block_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive net) (mm, base));
+
+// The same block with channel-blocked intermediates: the expansion is vectorized along its output channels into a kept layout, and the depthwise stage reads a line buffer in that layout and shares its rows with the projection.
+let each = λ (d: Idx 20, body: S): S = sched.rows (d, sched.hole 0, at_core, sched.over (sched.tiles (sched.one (sched.tile (d, sched.lit 1))), sched.seq, body));
+let closed = λ (m n k: Idx 20, sum out: Idx 42): S = sched.micro (m, n, mr, nr, sched.block (sched.list (sched.reduce (sum, reg, k, sched.lit 1, fma), sched.atom (store, out))));
+let blocked = sched.lays.panel (1, 4);
+let rows_xw: S = sched.keep_as (sched.one 0_42, l1, sched.lays.panel (3, 2), S#Hole);
+let pack_wec: S = sched.keep_as (sched.one 1_42, sched.avx512.l3, sched.lays.panel (0, 4), S#Hole);
+let pack_wd: S = sched.keep_as (sched.one 6_42, sched.avx512.l3, sched.lays.panel (0, 4), S#Hole);
+let first: S = each (2_20, sched.block (sched.list (rows_xw, closed (3_20, 1_20, 4_20, 16_42, 24_42))));
+let pad_rows: S = sched.ring_as (sched.one 25_42, l1, blocked, 8_20, sched.micro (9_20, 1_20, mr, nr, sched.atom (store, 25_42)));
+let sum_d: S = sched.keep_as (sched.one 26_42, l1, blocked, sched.micro (11_20, 1_20, mr, nr, sched.reduce (26_42, reg, 13_20, sched.lit 1, fma)));
+let out_d: S = sched.keep_as (sched.one 34_42, l1, sched.lays.panel (3, 4), sched.micro (1_20, 11_20, mr, nr, sched.atom (store, 34_42)));
+let tail: S = each (10_20, sched.block (sched.list (pad_rows, sum_d, out_d, closed (16_20, 11_20, 1_20, 35_42, 41_42))));
+let by_channel: S = sched.block (sched.list (scale_e, scale_d, scale_p, pack_wec, pack_wd, pack_wp, sched.keep_as (sched.one 24_42, sched.avx512.l3, blocked, first), tail));
+
+// CHECK: extern fun runs_blocked
+// CHECK-NEXT: return ({{.*}}, 1);
+extern fun runs_blocked (): Nat = return (sched.replay (net, by_channel, 3, (2, 4, 2)));

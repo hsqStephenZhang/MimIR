@@ -1,0 +1,56 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_mbconv_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+
+// The core of an MBConv block: a 1×1 convolution, ReLU, and a zero-padded 3×3 depthwise convolution.
+// The expanded rows live in a ring along `h`, so every row of the 1×1 convolution is computed once, and the ReLU is recomputed at each read.
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let S = sched.Sched (6, 8);
+let Val = sched.Val (6, 8);
+let Acc = sched.Access (6, 8);
+let (h, w, ci, cm, kh, kw, oh, ow) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let (x, w1, e, r, dw, y) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let fma = sched.avx512.vfmadd231ps;
+let (reg, l1) = (sched.avx512.reg, sched.avx512.l1);
+let at_core = sched.view (sched.avx512.core, 1);
+let none = sched.list @0 @(Idx 8) ();
+
+let vx: Val   = sched.input (sched.list (h, w, ci));
+let vw1: Val  = sched.input (sched.list (cm, ci));
+let vdw: Val  = sched.input (sched.list (kh, kw, cm));
+let ax: Acc   = sched.access (x, sched.list (sched.ax h, sched.ax w, sched.ax ci));
+let aw1: Acc  = sched.access (w1, sched.list (sched.ax cm, sched.ax ci));
+let ae: Acc   = sched.access (e, sched.list (sched.ax h, sched.ax w, sched.ax cm));
+let ar: Acc   = sched.padded (r, sched.list (sched.ax_sum (oh, kh), sched.ax_sum (ow, kw), sched.ax cm), sched.list (1, 1, 0));
+let adw: Acc  = sched.access (dw, sched.list (sched.ax kh, sched.ax kw, sched.ax cm));
+let ve: Val   = sched.compute (sched.list (h, w, cm), sched.ops.mul, sched.list (ax, aw1), sched.one ci, sched.combs.sum);
+let vr: Val   = sched.compute (sched.list (h, w, cm), sched.ops.relu, sched.one ae, none, sched.combs.sum);
+let vy: Val   = sched.compute (sched.list (oh, ow, cm), sched.ops.mul, sched.list (ar, adw), sched.list (kh, kw), sched.combs.sum);
+let block = λ (hh ww cin cmid: Nat): sched.Spec (6, 8) =
+    sched.spec (sched.list (hh, ww, cin, cmid, 3, 3, hh, ww), sched.list (vx, vw1, ve, vr, vdw, vy), sched.one y);
+
+let expand: S = sched.ring (sched.one e, l1, h, sched.reduce (e, reg, ci, sched.lit 1, fma));
+let taps: S   = sched.reduce (y, reg, kh, sched.lit 1, fma);
+let lines: S  = sched.over (sched.tiles (sched.one (sched.tile (oh, sched.lit 1))), sched.seq, sched.block (sched.list (expand, taps)));
+let bands: S  = sched.rows (oh, sched.hole 0, at_core, lines);
+let halo: S   = sched.keep (sched.one e, l1, sched.reduce (e, reg, ci, sched.lit 1, fma));
+let redo: S   = sched.rows (oh, sched.hole 0, at_core, sched.block (sched.list (halo, taps)));
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return 4;
+extern fun runs (): Nat = return (core.nat.add (core.nat.add (sched.replay (block (9, 11, 3, 5), lines, 0, ()), sched.replay (block (9, 11, 3, 5), bands, 1, 4)), core.nat.add (sched.replay (block (9, 11, 3, 5), redo, 1, 2), sched.replay (block (1, 2, 1, 1), bands, 1, 4))));
+
+extern con e_lines (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (block (28, 28, 16, 96), lines, 0, ())) (mm, base));
+extern con e_lines_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (block (28, 28, 16, 96))) (mm, base));
+extern fun e_lines_cells (): Nat = return (sched.arena (sched.naive (block (28, 28, 16, 96))));
+extern con e_bands (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (block (30, 28, 16, 96), bands, 1, 8)) (mm, base));
+extern con e_bands_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (block (30, 28, 16, 96))) (mm, base));
+extern fun e_bands_cells (): Nat = return (sched.arena (sched.naive (block (30, 28, 16, 96))));
+extern con e_redo (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (block (30, 28, 16, 96), redo, 1, 8)) (mm, base));
+extern con e_redo_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (block (30, 28, 16, 96))) (mm, base));
+extern fun e_redo_cells (): Nat = return (sched.arena (sched.naive (block (30, 28, 16, 96))));

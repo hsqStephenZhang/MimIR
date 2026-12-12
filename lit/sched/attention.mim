@@ -1,0 +1,68 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_attention_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+
+// G5 + G6 on the CPU: `out = softmax(q·kᵀ)·v` with the scores of one key tile kept in L1 and never stored whole.
+// `lift … via online_softmax` lets every key tile reduce its own maximum, normalizer and weighted sum, which merge into the state carried across the tiles.
+// The scores come from a register tile over keys packed as `[j / 16, d, j % 16]`, and `exp(s − max)` is kept for the two sums that read it.
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let S = sched.Sched (9, 4);
+let Val = sched.Val (9, 4);
+let Acc = sched.Access (9, 4);
+let (i, j, d, e) = (0_4, 1_4, 2_4, 3_4);
+let (q, k, v, s, mx, p, l, o, out) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let fma = sched.avx512.vfmadd231ps;
+let store = sched.avx512.vmovups_store;
+let (reg, l1) = (sched.avx512.reg, sched.avx512.l1);
+let at_core = sched.view (sched.avx512.core, 1);
+let none = sched.list @0 @(Idx 4) ();
+
+let vq: Val = sched.input (sched.list (i, d));
+let vk: Val = sched.input (sched.list (j, d));
+let vv: Val = sched.input (sched.list (j, e));
+let a_q: Acc = sched.access (q, sched.list (sched.ax i, sched.ax d));
+let a_k: Acc = sched.access (k, sched.list (sched.ax j, sched.ax d));
+let a_v: Acc = sched.access (v, sched.list (sched.ax j, sched.ax e));
+let a_s: Acc = sched.access (s, sched.list (sched.ax i, sched.ax j));
+let a_mx: Acc = sched.access (mx, sched.one (sched.ax i));
+let a_p: Acc = sched.access (p, sched.list (sched.ax i, sched.ax j));
+let a_l: Acc = sched.access (l, sched.one (sched.ax i));
+let a_o: Acc = sched.access (o, sched.list (sched.ax i, sched.ax e));
+let vs: Val = sched.compute (sched.list (i, j), sched.ops.mul, sched.list (a_q, a_k), sched.one d, sched.combs.sum);
+let vmx: Val = sched.compute (sched.one i, sched.ops.id, sched.one a_s, sched.one j, sched.combs.max);
+let vp: Val = sched.compute (sched.list (i, j), sched.ops.exp_sub, sched.list (a_s, a_mx), none, sched.combs.sum);
+let vl: Val = sched.compute (sched.one i, sched.ops.id, sched.one a_p, sched.one j, sched.combs.sum);
+let vo: Val = sched.compute (sched.list (i, e), sched.ops.mul, sched.list (a_p, a_v), sched.one j, sched.combs.sum);
+let vout: Val = sched.compute (sched.list (i, e), sched.ops.div, sched.list (a_o, a_l), none, sched.combs.sum);
+let attn = λ (ni nj nd ne: Nat): sched.Spec (9, 4) = sched.spec (sched.list (ni, nj, nd, ne), sched.list (vq, vk, vv, vs, vmx, vp, vl, vo, vout), sched.one out);
+
+let online: S = sched.lift (sched.list (mx, l, o), sched.laws.online_softmax, j);
+let state: S  = sched.carry (sched.list (mx, l, o), reg, j);
+let keys_t: S = sched.keep_as (sched.one k, l1, sched.lays.panel (0, 16), S#Hole);
+let dots: S   = sched.over (sched.tiles (sched.list (sched.tile (j, sched.lit 16), sched.tile (i, sched.lit 4))), sched.seq, sched.reduce (s, reg, d, sched.lit 1, fma));
+let scores: S = sched.keep (sched.one s, l1, sched.block (sched.list (keys_t, dots)));
+let probs: S  = sched.keep (sched.one p, l1, S#Hole);
+let amx: S    = sched.atom (fma, mx);
+let al: S     = sched.atom (fma, l);
+let ao: S     = sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit 1))), sched.seq, sched.atom (fma, o));
+let tile: S   = sched.block (sched.list (scores, state, amx, probs, al, ao));
+let keys: S   = sched.over (sched.tiles (sched.one (sched.tile (j, sched.hole 1))), sched.seq, tile);
+let aout: S   = sched.atom (store, out);
+let rows: S   = sched.rows (i, sched.hole 0, at_core, sched.block (sched.list (state, keys, aout)));
+let flash: S  = sched.block (sched.list (online, rows));
+
+// CHECK: extern fun runs
+// CHECK-NEXT: return 3;
+extern fun runs (): Nat = return (core.nat.add (sched.replay (attn (13, 29, 8, 8), flash, 2, (4, 8)), core.nat.add (sched.replay (attn (16, 64, 16, 12), flash, 2, (8, 16)), sched.replay (attn (5, 7, 3, 2), flash, 2, (16, 16)))));
+
+extern con e_small (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (attn (13, 29, 8, 8), flash, 2, (4, 8))) (mm, base));
+extern con e_small_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (attn (13, 29, 8, 8))) (mm, base));
+extern fun e_small_cells (): Nat = return (sched.arena (sched.naive (attn (13, 29, 8, 8))));
+extern con e_wide (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (attn (64, 300, 32, 32), flash, 2, (8, 64))) (mm, base));
+extern con e_wide_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive (attn (64, 300, 32, 32))) (mm, base));
+extern fun e_wide_cells (): Nat = return (sched.arena (sched.naive (attn (64, 300, 32, 32))));
