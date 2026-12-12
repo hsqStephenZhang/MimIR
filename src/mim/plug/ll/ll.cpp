@@ -1104,9 +1104,11 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         auto t    = convert(exp->type());
         auto mode = Lit::isa(exp->uncurry_args<3>()[0]);
         if (exp.id() == math::exp::exp && t == "float") {
-            if (mode && (*mode & std::to_underlying(math::Mode::afn)))
-                return afn_expf(bb, name, a, static_cast<math::Mode>(*mode));
-            return strict_expf(bb, name, a);
+            if (!(mode && (*mode & std::to_underlying(math::Mode::libm)))) {
+                if (mode && (*mode & std::to_underlying(math::Mode::afn)))
+                    return afn_expf(bb, name, a, static_cast<math::Mode>(*mode));
+                return strict_expf(bb, name, a);
+            }
         }
         std::string f = "llvm.";
         f += (exp.sub() & sub_t(math::exp::log)) ? "log" : "exp";
@@ -1120,9 +1122,11 @@ std::optional<std::string> Emitter::emit_math(BB& bb, const std::string& name, c
         auto t    = convert(er->type());
         auto mode = Lit::isa(er->uncurry_args<3>()[0]);
         if (er.id() == math::er::f && t == "float") {
-            if (mode && (*mode & std::to_underlying(math::Mode::afn)))
-                return afn_erff(bb, name, a, static_cast<math::Mode>(*mode));
-            return strict_erff(bb, name, a);
+            if (!(mode && (*mode & std::to_underlying(math::Mode::libm)))) {
+                if (mode && (*mode & std::to_underlying(math::Mode::afn)))
+                    return afn_erff(bb, name, a, static_cast<math::Mode>(*mode));
+                return strict_erff(bb, name, a);
+            }
         }
         auto f = er.id() == math::er::f ? std::string("erf") : std::string("erfc");
         f += detail::math_suffix(er->type());

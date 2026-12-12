@@ -37,6 +37,7 @@ enum class Mode : nat_t {
            | reassoc,              ///< All flags.
     bot    = fast,                 ///< Alias for Mode::fast.
     unordered = 1 << 7,            ///< No IEEE flag: a reduction with this combiner may merge partial results in arrival order.
+    libm      = 1 << 8,            ///< No IEEE flag: emit scalar libm call instead of an inline polynomial.
 };
 // clang-format on
 

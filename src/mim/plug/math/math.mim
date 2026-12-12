@@ -56,6 +56,7 @@ pub mod mode
     pub anx let unsafe   = 0b1001100; // nsz | arcp | reassoc
     pub anx let fast     = 0b1111111; // everything above
     pub anx let unordered = 0b10000000; // merge a reduction's partial results in arrival order
+    pub anx let libm      = 0b100000000; // call scalar libm instead of an inline polynomial
 end
 ///
 /// ## Numerical Operations
