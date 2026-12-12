@@ -43,8 +43,9 @@ constexpr auto Opt_Cells
 /// What `opt` runs on any other module.
 /// Measured on H200: `default<O2>` slows the contraction kernels of a convolution by a sixth, these passes speed every
 /// kernel up.
+/// `llc` merges neighbouring loads into one of a vector only where their alignment is known.
 constexpr auto Opt_Kernels
-    = R"(-passes="function(sroa,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-unroll,jump-threading,correlated-propagation,dse,adce,simplifycfg,instcombine<no-verify-fixpoint>),nvvm-reflect")";
+    = R"(-passes="function(sroa,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-unroll,jump-threading,correlated-propagation,dse,adce,simplifycfg,instcombine<no-verify-fixpoint>,infer-alignment),nvvm-reflect")";
 
 std::string get_compute_capability() {
     auto nvidia_smi = fe::sys::require_cmd("nvidia-smi");
