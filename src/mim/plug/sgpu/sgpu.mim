@@ -1,0 +1,180 @@
+/// # The sgpu Plugin {#sgpu}
+///
+/// @see mim::plug::sgpu
+///
+/// Runs the loop programs of the `sched` plugin as kernels of the `gpu` plugin.
+///
+/// [TOC]
+///
+/// ## Dependencies
+///
+plugin core;
+plugin mem;
+plugin math;
+plugin cps;
+plugin sched;
+plugin gpu;
+///
+/// ## Kernels
+///
+/// A parallel loop of the host is the grid of thread blocks: one block per step.
+/// A parallel loop inside it is shared out among the threads of a block.
+/// The buffers a kernel allocates are registers: one value per cell, carried through its loops.
+///
+let F = math.F32;
+let GM = gpu.GlobalM;
+let GF = sched.FlatIn gpu.addr_space_global;
+lam St (r: Nat): * = [GM, «r; F»];
+
+lam imax (a b: I64): I64 = (a, b)#(core.icmp.sl (a, b));
+
+lam dloop {T: *} (lo hi step: I64, st: T) (body: [I64, T] → T): T =
+    fun run (st: T)@tt: T =
+        (exit, iter)#(core.icmp.sl (lo, hi)) (lo, st)
+        where
+            con iter (i: I64, st: T) =
+                let st = body (i, st);
+                let j = core.wrap.add core.mode.nsw (i, step);
+                (exit, iter)#(core.icmp.sl (j, hi)) (j, st);
+            con exit (_: I64, st: T) = return st;
+        end;
+    cps.cps2ds run st;
+
+lam get {nb r: Nat} (ptrs: «nb; GF», reg: «nb; Bool», off: «nb; Nat») (buf: Nat, i: I64, st: St r): [St r, F] =
+    let b = core.idx 0 nb buf;
+    let (g, regs) = st;
+    let p = core.bitcast (gpu.GlobalPtr F) (mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_global)) (ptrs#b), core.wrap.mul 0 (i, 4I64)));
+    let (h, x) = mem.load (g, p);
+    let y = regs#(core.conv.u r (core.wrap.add 0 (i, core.bitcast I64 (off#b))));
+    (((h, regs), x), ((g, regs), y))#(reg#b);
+
+lam put {nb r: Nat} (ptrs: «nb; GF», reg: «nb; Bool», off: «nb; Nat») (buf: Nat, i: I64, x: F, st: St r): St r =
+    let b = core.idx 0 nb buf;
+    let (g, regs) = st;
+    let p = core.bitcast (gpu.GlobalPtr F) (mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_global)) (ptrs#b), core.wrap.mul 0 (i, 4I64)));
+    let j = core.conv.u r (core.wrap.add 0 (i, core.bitcast I64 (off#b)));
+    ((mem.store (g, p, x), regs), (g, regs#j ← x))#(reg#b);
+
+lam sc {nv nb r: Nat} (vars: «nv; I64», ptrs: «nb; GF», reg: «nb; Bool», off: «nb; Nat») (s: sched.Sc, st: St r)@(core.pe.is_closed s): [St r, F] =
+    match s with
+        | Load (buf, idx) => get @(nb, r) (ptrs, reg, off) (buf, sched.ex_at @nv vars idx, st)
+        | Op (op, a, b, c) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (a, st);
+            let (st, y) = sc @(nv, nb, r) (vars, ptrs, reg, off) (b, st);
+            let (st, z) = sc @(nv, nb, r) (vars, ptrs, reg, off) (c, st);
+            (st, sched.op_apply (op, x, y, z))
+        | Call (f, a, b, c) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (a, st);
+            let (st, y) = sc @(nv, nb, r) (vars, ptrs, reg, off) (b, st);
+            let (st, z) = sc @(nv, nb, r) (vars, ptrs, reg, off) (c, st);
+            (st, f (x, y, z))
+        | Comb (comb, a, b) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (a, st);
+            let (st, y) = sc @(nv, nb, r) (vars, ptrs, reg, off) (b, st);
+            (st, sched.op_combine (comb, x, y))
+        | Unit comb => (st, sched.op_identity comb)
+        | Count e => (st, math.conv.s2f math.f32 (sched.ex_at @nv vars e))
+        | Guard (e, n, a) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (a, st);
+            (st, (0.0:F, x)#(core.icmp.ul (sched.ex_at @nv vars e, n)))
+        | None => (st, 0.0:F);
+
+lam claim {nb: Nat} (reg: «nb; Bool», off: «nb; Nat», used: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): [«nb; Bool», «nb; Nat», Nat] =
+    match bs with
+        | End => (reg, off, used)
+        | Buf (buf, cells, next) =>
+            let b = core.idx 0 nb buf;
+            claim @nb (reg#b ← tt, off#b ← used, core.nat.add (used, cells), next);
+
+lam cells_of (n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
+    match bs with
+        | End => n
+        | Buf (_, cells, next) => cells_of (core.nat.add (n, cells), next);
+
+lam regs_of (s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    match s with
+        | Nil => 0
+        | For (_, _, _, _, _, _, allocs, body, next) => core.nat.add (cells_of (0, allocs), core.nat.add (regs_of body, regs_of next))
+        | When (_, body, next) => core.nat.add (regs_of body, regs_of next)
+        | Init (_, _, _, next) => regs_of next
+        | Store (_, _, _, next) => regs_of next
+        | Accum (_, _, _, _, next) => regs_of next;
+
+lam run {nv nb r: Nat} (nt: Nat, tid: I64) (vars: «nv; I64», ptrs: «nb; GF», reg: «nb; Bool», off: «nb; Nat», used: Nat, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
+    match s with
+        | Nil => st
+        | For (v, lo, len, step, par, _, allocs, body, next) =>
+            let base = sched.ex_at @nv vars lo;
+            let count = imax (sched.ex_at @nv vars len, 0I64);
+            let (inner_reg, inner_off, inner_top) = claim @nb (reg, off, used, allocs);
+            let from = (0I64, core.wrap.mul 0 (tid, step))#par;
+            let by = (step, core.wrap.mul 0 (step, core.bitcast I64 nt))#par;
+            let st = dloop @(St r) (from, count, by, st) (λ (t: I64, st: St r): St r =
+                run @(nv, nb, r) (nt, tid) (vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, t), ptrs, inner_reg, inner_off, inner_top, st, body));
+            run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, next)
+        | When (len, body, next) =>
+            let st = dloop @(St r) (0I64, imax (sched.ex_at @nv vars len, 0I64), 0x4000000000000000I64, st) (λ (_: I64, st: St r): St r =
+                run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, body));
+            run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, next)
+        | Init (buf, cells, comb, next) =>
+            let st = dloop @(St r) (0I64, core.bitcast I64 cells, 1I64, st) (λ (i: I64, st: St r): St r =
+                put @(nb, r) (ptrs, reg, off) (buf, i, sched.op_identity comb, st));
+            run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, next)
+        | Store (buf, idx, val, next) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (val, st);
+            let st = put @(nb, r) (ptrs, reg, off) (buf, sched.ex_at @nv vars idx, x, st);
+            run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, next)
+        | Accum (buf, idx, val, comb, next) =>
+            let (st, x) = sc @(nv, nb, r) (vars, ptrs, reg, off) (val, st);
+            let i = sched.ex_at @nv vars idx;
+            let (st, old) = get @(nb, r) (ptrs, reg, off) (buf, i, st);
+            let st = put @(nb, r) (ptrs, reg, off) (buf, i, sched.op_combine (comb, old, x), st);
+            run @(nv, nb, r) (nt, tid) (vars, ptrs, reg, off, used, st, next);
+///
+/// ## Host
+///
+lam upload {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_closed bs): [mem.M 0, GM, «nb; GF»] =
+    match bs with
+        | End => (m0, m1, dev)
+        | Buf (buf, cells, next) =>
+            let b = core.idx 0 nb buf;
+            let (m1, d) = mem.alloc («cells; F», gpu.addr_space_global) m1;
+            let (m0, m1) = gpu.copy_to_device.block (m0, m1, core.bitcast (mem.Ptr0 «cells; F») (host#b), d);
+            upload @nb (m0, m1, host, dev#b ← core.bitcast GF d, next);
+
+lam download {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_closed bs): [mem.M 0, GM] =
+    match bs with
+        | End => (m0, m1)
+        | Buf (buf, cells, next) =>
+            let b = core.idx 0 nb buf;
+            let d = core.bitcast (gpu.GlobalPtr «cells; F») (dev#b);
+            let (m0, m1) = gpu.copy_to_host.block (m0, m1, d, core.bitcast (mem.Ptr0 «cells; F») (host#b));
+            download @nb (m0, mem.free (m1, d), host, dev, next);
+
+lam launch {nv nb: Nat} (nt: Nat, params allocs: sched.Bufs) (m0: mem.M 0, vars: «nv; I64», bufs: «nb; sched.Flat», v: Nat, base count step: I64, body: sched.Stmts): mem.M 0 =
+    let groups = core.nat.div (core.nat.add (core.bitcast Nat count, core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step);
+    let r = core.nat.add (1, regs_of body);
+    let (m0, m1, m4) = gpu.auto_init m0;
+    let (m0, m1, dev) = upload @nb (m0, m1, bufs, ‹nb; core.bitcast GF 0I64›, params);
+    let (m0, m1, dev) = upload @nb (m0, m1, bufs, dev, allocs);
+    let (m0, m1, m4) = cps.cps2ds (gpu.launch (groups, nt, gpu.default_stream, ff, ()) kernel dev) (m0, m1, m4)
+        where
+            con kernel (g: GM, s: gpu.SharedM, c: gpu.ConstM, l: gpu.LocalM, gid: Idx groups, tid: Idx nt, (), ptrs: «nb; GF»,
+                        k: Cn [GM, gpu.SharedM, gpu.ConstM, gpu.LocalM]) =
+                let i = core.wrap.add 0 (base, core.wrap.mul 0 (core.bitcast I64 (core.idx2nat gid), step));
+                let (g, _) = run @(nv, nb, r) (nt, core.bitcast I64 (core.idx2nat tid))
+                    (vars#(core.idx 0 nv v) ← i, ptrs, ‹nb; ff›, ‹nb; 0›, 0, (g, ‹r; 0.0:F›), body);
+                k (g, s, c, l);
+        end;
+    let (m0, m1) = download @nb (m0, m1, bufs, dev, params);
+    let (m0, m1) = download @nb (m0, m1, bufs, dev, allocs);
+    gpu.auto_deinit (m0, m1, m4);
+///
+/// ### exec
+///
+/// Runs a loop program like `sched.exec`, each parallel loop of the host as a kernel with `nt` threads in a block.
+/// Every kernel takes all buffers to the device and back.
+///
+anx lam exec {np: Nat} (p: sched.Prog, nt: Nat) (m: mem.M 0, ps: «np; sched.Flat»): mem.M 0 =
+    let (nv, nb, _, params, allocs, _) = sched.parts p;
+    sched.exec_by @np p (launch @(nv, nb) (nt, params, allocs)) (m, ps);

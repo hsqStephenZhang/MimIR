@@ -1,0 +1,38 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/gemm_simt_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// A schedule's loop program runs as a kernel: the rows over the thread blocks, the columns over a block's threads.
+// The sum either accumulates in the output or in a register that is written once.
+// CHECK-COUNT-2: define ptx_kernel void @kernel
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (3, 3);
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+let (M, N, K) = (64, 48, 32);
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let spec = sched.spec (sched.list (M, N, K), sched.list (va, vb, vc), sched.one c);
+let cta = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let in_memory: S = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (0, c));
+let in_register: S = sched.reduce (c, sched.sm80.reg, k, sched.lit 1, 0);
+let simt = λ (cell: S): S =
+    sched.over (sched.tiles (sched.one (sched.tile (m, sched.lit 1))), sched.par (cta, sched.auto),
+        sched.over (sched.tiles (sched.one (sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), cell));
+
+// Both schedules are valid.
+extern fun valid (): [Nat, Nat] = return (sched.replay (spec, simt in_memory, 0, ()), sched.replay (spec, simt in_register, 0, ()));
+extern fun gemm_memory (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (spec, simt in_memory, 0, ()), 64) (m0, (pa, pb, pc)));
+extern fun gemm_register (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (spec, simt in_register, 0, ()), 64) (m0, (pa, pb, pc)));

@@ -854,6 +854,10 @@ anx lam run_in {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launche
 anx let host_range: Ranger 0 = par_range;
 /// `body` for `lo`, `lo + step`, … below `hi` in the address space `sp`.
 anx lam strided {sp: Nat} (lo hi step: I64, m: mem.M sp) (body: [I64, mem.M sp] → mem.M sp): mem.M sp = loop @sp 0 (lo, hi, step, m) body;
+/// The operators, combiners and identities of a loop program's scalars.
+anx lam op_apply (op: Nat, x y z: math.F32): math.F32 = apply (op, x, y, z);
+anx lam op_combine (comb: Nat, x y: math.F32): math.F32 = combine (comb, x, y);
+anx lam op_identity (comb: Nat): math.F32 = identity comb;
 /// The components of a loop program.
 anx lam parts (p: Prog): [Nat, Nat, Nat, Bufs, Bufs, Stmts] = (p#nv, p#nb, p#np, p#params, p#allocs, p#body);
 /// The loop that heads the statements `s`: its variable, start, length, step and body, and what follows it.
@@ -875,6 +879,19 @@ anx lam exec {np: Nat} (p: Prog) (m: mem.M 0, ps: «np; Flat»): mem.M 0 =
     let bufs = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), nil)›;
     let (m, bufs) = allocate @(0, nb) (m, bufs, allocs);
     let m = run @(0, nv, nb) (par_range, ff, λ (m: mem.M 0, _: «nv; I64», _: «nb; Flat», _: Nat, _ _ _: I64, _: Stmts): mem.M 0 = m) (m, ‹nv; 0I64›, bufs, body);
+    release @(0, nb) (m, bufs, allocs);
+///
+/// ### exec_by
+///
+/// Like `exec`, with the parallel loops of the host handed to `launch`.
+///
+anx lam exec_by {np: Nat} (p: Prog) (launch: Launcher (0, p#nv, p#nb)) (m: mem.M 0, ps: «np; Flat»): mem.M 0 =
+    let (nv, nb) = (p#nv, p#nb);
+    let (allocs, body) = (p#allocs, p#body);
+    let nil = core.bitcast Flat 0I64;
+    let bufs = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), nil)›;
+    let (m, bufs) = allocate @(0, nb) (m, bufs, allocs);
+    let m = run @(0, nv, nb) (par_range, tt, launch) (m, ‹nv; 0I64›, bufs, body);
     release @(0, nb) (m, bufs, allocs);
 ///
 /// ### exec_arena

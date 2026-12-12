@@ -20,6 +20,7 @@ set(MIM_PLUGINS
     refly
     regex
     sched
+    sgpu
     tensor
     tuple
     vec
