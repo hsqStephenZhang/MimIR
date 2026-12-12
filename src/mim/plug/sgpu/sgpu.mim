@@ -132,46 +132,76 @@ lam regs_of (s: sched.Stmts)@(core.pe.is_closed s): Nat =
         | Store (_, _, _, next) => regs_of next
         | Accum (_, _, _, _, next) => regs_of next;
 
-lam run {nv nb r: Nat} (nt: Nat, tid: I64) (alone: Bool, vars: «nv; I64», bufs: Bufs nb, used: Nat, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
+/// How many steps the loop at the head of `s` has if it is shared out at `level`, else 1.
+lam fanout {nv: Nat} (level: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    match s with
+        | Nil => 1
+        | For (_, _, len, step, _, _, at, units, _, _, _) =>
+            let n = core.nat.div (core.nat.add (core.bitcast Nat (sched.ex_at @nv vars len), core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step);
+            core.select (core.ncmp.e (at, level), core.select (core.ncmp.e (units, 0), 1, n), 1)
+        | When (_, _, _) => 1
+        | Init (_, _, _, _) => 1
+        | Store (_, _, _, _) => 1
+        | Accum (_, _, _, _, _) => 1;
+
+/// An executor's number among `n` of its kind: thread blocks of the grid, threads of a block.
+let Id = [n: Nat, id: I64];
+
+lam tid_of (t: Id): I64 =
+    let (_, id) = t;
+    id;
+
+lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars: «nv; I64», bufs: Bufs nb, used: Nat, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
     match s with
         | Nil => st
-        | For (v, lo, len, step, par, _, _, _, allocs, body, next) =>
+        | For (v, lo, len, step, _, _, at, units, allocs, body, next) =>
             let base = sched.ex_at @nv vars lo;
             let count = imax (sched.ex_at @nv vars len, 0I64);
-            let split = (par, ff)#alone;
+            let shared = core.ncmp.ne (units, 0);
+            let split = core.select (core.ncmp.e (at, sched.sm80.thread), shared, ff);
+            let block = core.select (core.ncmp.e (at, sched.sm80.cta), shared, ff);
             let within = (split, tt)#alone;
+            let (all_blocks, all_threads) = (cta, thread);
+            let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, vars, body);
+            let (n, id) = (cta, thread)#split;
             let (g, s, regs) = st;
+            let (g, mine) = core.div.udiv (g, (id, core.bitcast I64 below));
+            let rest = (below, core.wrap.sub 0 (id, core.wrap.mul 0 (mine, core.bitcast I64 below)));
+            let among = core.nat.div (core.nat.add (n, core.nat.sub (below, 1)), below);
+            let cta = (cta, rest)#block;
+            let thread = (thread, rest)#split;
+            let dealt = (block, tt)#split;
             let (s_shared, shared_bufs) = share @nb (s, bufs, allocs);
             let (reg_bufs, reg_used) = claim @nb (bufs, used, allocs);
             let (s, inner, inner_used) = ((s_shared, shared_bufs, used), (s, reg_bufs, reg_used))#within;
-            let from = (0I64, core.wrap.mul 0 (tid, step))#split;
-            let by = (step, core.wrap.mul 0 (step, core.bitcast I64 nt))#split;
+            let from = (0I64, core.wrap.mul 0 (mine, step))#dealt;
+            let by = (step, core.wrap.mul 0 (step, core.bitcast I64 among))#dealt;
             let (g, s, regs) = dloop @(St r) (from, count, by, (g, s, regs)) (λ (t: I64, st: St r): St r =
-                run @(nv, nb, r) (nt, tid) (within, vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, t), inner, inner_used, st, body));
+                run @(nv, nb, r) (cta, thread, within, vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, t), inner, inner_used, st, body));
             let (g_met, s_met) = gpu.sync_work_items (g, s);
-            let st = ((g, s, regs), (g_met, s_met, regs))#split;
-            run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, next)
+            let st = ((g, s, regs), (g_met, s_met, regs))#((split, ff)#alone);
+            run @(nv, nb, r) (all_blocks, all_threads, alone, vars, bufs, used, st, next)
         | When (len, body, next) =>
             let st = dloop @(St r) (0I64, imax (sched.ex_at @nv vars len, 0I64), 0x4000000000000000I64, st) (λ (_: I64, st: St r): St r =
-                run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, body));
-            run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, next)
+                run @(nv, nb, r) (cta, thread, alone, vars, bufs, used, st, body));
+            run @(nv, nb, r) (cta, thread, alone, vars, bufs, used, st, next)
         | Init (buf, cells, comb, next) =>
-            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid, st) (λ (st: St r): St r =
+            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =
                 dloop @(St r) (0I64, core.bitcast I64 cells, 1I64, st) (λ (i: I64, st: St r): St r =
                     cell_put @(nb, r) bufs (buf, i, sched.op_identity comb, st)));
-            run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, next)
+            run @(nv, nb, r) (cta, thread, alone, vars, bufs, used, st, next)
         | Store (buf, idx, val, next) =>
-            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid, st) (λ (st: St r): St r =
+            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =
                 let (st, x) = sc @(nv, nb, r) (vars, bufs) (val, st);
                 cell_put @(nb, r) bufs (buf, sched.ex_at @nv vars idx, x, st));
-            run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, next)
+            run @(nv, nb, r) (cta, thread, alone, vars, bufs, used, st, next)
         | Accum (buf, idx, val, comb, next) =>
-            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid, st) (λ (st: St r): St r =
+            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =
                 let (st, x) = sc @(nv, nb, r) (vars, bufs) (val, st);
                 let i = sched.ex_at @nv vars idx;
                 let (st, old) = cell_get @(nb, r) bufs (buf, i, st);
                 cell_put @(nb, r) bufs (buf, i, sched.op_combine (comb, old, x), st));
-            run @(nv, nb, r) (nt, tid) (alone, vars, bufs, used, st, next);
+            run @(nv, nb, r) (cta, thread, alone, vars, bufs, used, st, next);
 ///
 /// ## Host
 ///
@@ -211,16 +241,19 @@ lam drop_all {nb: Nat} (m1: GM, dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_clo
             drop_all @nb (mem.free (m1, core.bitcast (gpu.GlobalPtr «cells; F») (dev#(core.idx 0 nb buf))), dev, next);
 
 lam grid {nv nb: Nat} (nt: Nat) (h: Hs, vars: «nv; I64», dev: «nb; GF», v: Nat, base count step: I64, held: sched.Bufs, body: sched.Stmts): Hs =
-    let groups = core.nat.div (core.nat.add (core.bitcast Nat count, core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step);
+    let below = fanout @nv (sched.sm80.cta, vars, body);
+    let groups = core.nat.mul (below, core.nat.div (core.nat.add (core.bitcast Nat count, core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step));
     let r = core.nat.add (1, regs_of body);
     cps.cps2ds (gpu.launch (groups, nt, gpu.default_stream, ff, ()) kernel dev) h
     where
         con kernel (g: GM, s: SM, c: gpu.ConstM, l: gpu.LocalM, gid: Idx groups, tid: Idx nt, (), ptrs: «nb; GF»,
                     k: Cn [GM, SM, gpu.ConstM, gpu.LocalM]) =
-            let i = core.wrap.add 0 (base, core.wrap.mul 0 (core.bitcast I64 (core.idx2nat gid), step));
+            let gid = core.bitcast I64 (core.idx2nat gid);
+            let (g, mine) = core.div.udiv (g, (gid, core.bitcast I64 below));
+            let i = core.wrap.add 0 (base, core.wrap.mul 0 (mine, step));
             let (s, kept) = share @nb (s, (‹nb; 0›, ‹nb; 0›, ptrs, ‹nb; core.bitcast SF 0I64›), held);
-            let (g, s, _) = run @(nv, nb, r) (nt, core.bitcast I64 (core.idx2nat tid))
-                (ff, vars#(core.idx 0 nv v) ← i, kept, 0, (g, s, ‹r; 0.0:F›), body);
+            let (g, s, _) = run @(nv, nb, r) ((below, core.wrap.sub 0 (gid, core.wrap.mul 0 (mine, core.bitcast I64 below))), (nt, core.bitcast I64 (core.idx2nat tid)),
+                ff, vars#(core.idx 0 nv v) ← i, kept, 0, (g, s, ‹r; 0.0:F›), body);
             k (g, s, c, l);
     end;
 

@@ -4,6 +4,7 @@
 #include <vector>
 extern "C" void gemm_memory(float*, float*, float*);
 extern "C" void gemm_register(float*, float*, float*);
+extern "C" void gemm_tiled(float*, float*, float*);
 static int run(const char* name, void (*gemm)(float*, float*, float*)) {
     const int M = 64, N = 48, K = 32;
     std::vector<float> a(M * K), b(K * N), c(M * N, 7.f);
@@ -25,4 +26,6 @@ static int run(const char* name, void (*gemm)(float*, float*, float*)) {
     return bad != 0;
 }
 
-int main() { return run("gemm_memory", gemm_memory) | run("gemm_register", gemm_register); }
+int main() {
+    return run("gemm_memory", gemm_memory) | run("gemm_register", gemm_register) | run("gemm_tiled", gemm_tiled);
+}

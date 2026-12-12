@@ -6,7 +6,7 @@
 
 // A schedule's loop program runs as a kernel: the rows over the thread blocks, the columns over a block's threads.
 // The sum either accumulates in the output or in a register that is written once.
-// CHECK-COUNT-2: define ptx_kernel void @kernel
+// CHECK-COUNT-3: define ptx_kernel void @kernel
 plugin core;
 plugin mem;
 plugin sched;
@@ -31,6 +31,13 @@ let in_register: S = sched.reduce (c, sched.sm80.reg, k, sched.lit 1, 0);
 let simt = λ (cell: S): S =
     sched.over (sched.tiles (sched.one (sched.tile (m, sched.lit 1))), sched.par (cta, sched.auto),
         sched.over (sched.tiles (sched.one (sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), cell));
+
+// A grid of blocks over rows and columns, and a block's threads over the cells of its tile.
+let tiled: S =
+    sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 16), sched.tile (n, sched.lit 16))), sched.par (cta, sched.auto),
+        sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 1), sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), in_register));
+extern fun valid_tiled (): Nat = return (sched.replay (spec, tiled, 0, ()));
+extern fun gemm_tiled (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (spec, tiled, 0, ()), 64) (m0, (pa, pb, pc)));
 
 // Both schedules are valid.
 extern fun valid (): [Nat, Nat] = return (sched.replay (spec, simt in_memory, 0, ()), sched.replay (spec, simt in_register, 0, ()));
