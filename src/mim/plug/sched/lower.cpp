@@ -659,7 +659,7 @@ private:
         for (auto d : axes)
             rs.push_back(r[d]);
         std::vector<Ex> ps(axes.size());
-        nest(rs, 0, ps, [&] {
+        auto leaf = [&] {
             std::vector<Ex> p(spec_.ext.size(), cst(0));
             for (size_t i = 0; i != axes.size(); ++i)
                 p[axes[i]] = ps[i];
@@ -676,7 +676,24 @@ private:
             if (val.red.empty()) return store(b, c, x, false);
             if (b.lanes > 1) c = add(c, mul(mod(p[b.lane_axis], Int(b.lanes)), b.cells));
             store(b, c, x, true);
-        });
+        };
+        if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
+        nest(rs, 0, ps, leaf);
+    }
+
+    /// What `val` reads cell by cell from a buffer that is dealt out among executors over the box `rs`, if anything: its loops are theirs.
+    const Bind* holder(const Val& val, const SRs& rs) const {
+        if (val.input || !val.red.empty()) return nullptr;
+        for (const auto& read : val.reads) {
+            if (bound_[read.v].empty()) continue;
+            const auto& b = *bound_[read.v].back();
+            if (b.part.empty() || spec_.vals[read.v].dims != val.dims || b.box.size() != rs.size()) continue;
+            bool whole = true;
+            for (size_t i = 0; i != rs.size(); ++i)
+                whole &= same(b.box[i].lo, rs[i].lo) && same(b.box[i].hi, rs[i].hi);
+            if (whole) return &b;
+        }
+        return nullptr;
     }
 
     /// The loops over the threads that share a tile of `b` by its fragment, then each thread's loops over its cells.
