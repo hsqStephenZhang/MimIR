@@ -80,7 +80,7 @@ public:
     const Def* bufs(const std::vector<size_t>& bs) {
         auto res = w_.inj(bufs_, Bufs_ctor::End, w_.tuple());
         for (auto b : bs | std::views::reverse)
-            res = w_.inj(bufs_, Bufs_ctor::Buf, w_.tuple({w_.lit_nat(b), w_.lit_nat(nat_t(prog_.bufs[b].cells)), res}));
+            res = w_.inj(bufs_, Bufs_ctor::Buf, w_.tuple({w_.lit_nat(b), w_.lit_nat(nat_t(prog_.bufs[b].cells)), w_.lit_nat(nat_t(prog_.bufs[b].own)), res}));
         return res;
     }
 

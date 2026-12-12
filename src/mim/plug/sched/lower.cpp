@@ -188,6 +188,12 @@ struct Bind {
     /// cells.
     std::optional<size_t> panel;
     Int panel_w = 1, panel_rest = 1;
+    /// The axis stored innermost as `comb_n` panels of `comb_w` with the offset within a panel major.
+    std::optional<size_t> comb;
+    Int comb_w = 1, comb_n = 1;
+    /// The tiles of the parallel loops the box is dealt out among: an executor's cells are contiguous.
+    std::vector<Int> part, part_in, part_out;
+    u64 part_at = 0, part_n = 0;
 };
 
 /// The storage of a ring, which every lowering of its `keep` within one allocation scope shares.
@@ -275,14 +281,54 @@ private:
     }
 
     std::unique_ptr<Bind>
-    bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {}) {
+    bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {},
+         const Node* dealt = nullptr) {
         auto b       = std::make_unique<Bind>();
+        if (dealt) {
+            Int own = 1, tiles = 1;
+            b->part.assign(box.size(), 0);
+            for (size_t i = 0; i != box.size(); ++i) {
+                b->part[i] = *box[i].size;
+                for (const auto& t : dealt->tiles)
+                    if (t.d == spec_.vals[v].dims[i] && t.ts.kind == Size_ctor::Lit) b->part[i] = Int(size_of(t.ts, holes_, {0, 1}));
+            }
+            b->part_in.assign(box.size(), 1);
+            b->part_out.assign(box.size(), 1);
+            for (size_t i = box.size(); i-- != 0;) {
+                b->part_in[i]  = own;
+                b->part_out[i] = tiles;
+                own *= b->part[i];
+                tiles *= *box[i].size / b->part[i];
+            }
+            for (auto& o : b->part_out)
+                o *= own;
+            b->part_at = dealt->at;
+            b->part_n  = dealt->at_n;
+            b->v       = v;
+            b->kind    = kind;
+            b->lanes   = lanes;
+            b->cells   = own * tiles;
+            b->stride.assign(box.size(), 1);
+            b->box = std::move(box);
+            b->buf = scratch(b->cells);
+            prog_.bufs[b->buf].own = own;
+            return b;
+        }
         b->v         = v;
         b->kind      = kind;
         b->lanes     = lanes;
         b->lane_axis = lane_axis;
         b->stride.assign(box.size(), 1);
-        if (lay && *lay != 0 && (*lay - 1) % 8 < box.size() && (*lay - 1) / 8 > 1) {
+        constexpr u64 Comb = u64(1) << 20;
+        if (lay && *lay > Comb && (*lay - Comb - 1) % 8 < box.size()) {
+            auto w = Int((*lay - Comb - 1) / 8);
+            if (w > 1 && (w & (w - 1)) == 0) {
+                b->comb   = (*lay - Comb - 1) % 8;
+                b->comb_w = w;
+                b->comb_n = (std::max<Int>(1, box[*b->comb].cap) + w - 1) / w;
+                b->cells  = b->comb_n * w;
+            }
+        } else if (lay && *lay != 0 && (*lay - 1) % 8 < box.size() && (*lay - 1) / 8 > 1) {
             b->panel   = (*lay - 1) % 8;
             b->panel_w = Int((*lay - 1) / 8);
         }
@@ -291,7 +337,7 @@ private:
         // A register tile is vectorized along its widest axis, which therefore has to be contiguous.
         if (kind == Kind::Carry) std::ranges::stable_sort(order, {}, [&](size_t i) { return box[i].cap; });
         for (auto i : order | std::views::reverse) {
-            if (b->panel == i) continue;
+            if (b->panel == i || b->comb == i) continue;
             b->stride[i] = b->cells * b->panel_w;
             b->cells *= std::max<Int>(1, box[i].cap);
         }
@@ -331,9 +377,15 @@ private:
         Ex idx = cst(0);
         for (size_t i = 0; i != q.size(); ++i) {
             auto x = b.ring == i ? mod(q[i], b.ring_cap) : sub(q[i], b.box[i].lo);
-            if (b.panel == i) {
+            if (!b.part.empty()) {
+                auto in = *b.box[i].size == b.part[i] ? x : mod(x, b.part[i]);
+                idx     = add(idx, add(mul(in, b.part_in[i]), mul(div(sub(x, in), b.part[i]), b.part_out[i])));
+            } else if (b.panel == i) {
                 auto in = mod(x, b.panel_w);
                 idx     = add(idx, add(mul(sub(x, in), b.panel_rest), in));
+            } else if (b.comb == i) {
+                auto in = mod(x, b.comb_w);
+                idx     = add(idx, add(mul(in, b.comb_n), div(sub(x, in), b.comb_w)));
             } else {
                 idx = add(idx, mul(x, b.stride[i]));
             }
@@ -561,6 +613,55 @@ private:
         });
     }
 
+    /// The loops over the tiles `b` is dealt out among, then the loops within a tile.
+    template<class F>
+    void part_nest(const Bind& b, SRs& tile, size_t i, std::vector<Ex>& q, F&& leaf) {
+        if (i == tile.size()) return nest(tile, 0, q, leaf);
+        if (*tile[i].size == b.part[i]) return part_nest(b, tile, i + 1, q, leaf);
+        Stmt f;
+        f.k    = StK::For;
+        f.var  = vars_++;
+        f.lo   = tile[i].lo;
+        f.hi   = tile[i].hi;
+        f.step = b.part[i];
+        f.at   = b.part_at;
+        f.at_n = b.part_n;
+        auto v = var(f.var);
+        auto x = tile[i];
+        tile[i] = {v, add(v, cst(b.part[i])), b.part[i], b.part[i], x.bound};
+        out_.push_back(&f.body);
+        part_nest(b, tile, i + 1, q, leaf);
+        out_.pop_back();
+        tile[i] = x;
+        emit(std::move(f));
+    }
+
+    /// The first parallel `Over` among `kids` that tiles an axis of `v`, if `box` splits evenly into its tiles.
+    const Node* dealer(size_t v, const SRs& box, std::span<const NodeP> kids) {
+        for (const auto& k : kids) {
+            if (k->kind == Sched_ctor::Block) {
+                if (auto n = dealer(v, box, k->kids)) return n;
+            } else if (k->kind == Sched_ctor::Over && !k->par) {
+                if (auto n = dealer(v, box, k->kids)) return n;
+            } else if (k->kind == Sched_ctor::Over) {
+                bool any = false;
+                const auto& dims = spec_.vals[v].dims;
+                for (size_t i = 0; i != dims.size(); ++i) {
+                    if (!box[i].size) return nullptr;
+                    for (const auto& t : k->tiles)
+                        if (t.d == dims[i]) {
+                            if (t.ts.kind != Size_ctor::Lit) return nullptr;
+                            auto ts = Int(size_of(t.ts, holes_, {0, 1}));
+                            if (*box[i].size % ts != 0) return nullptr;
+                            any |= ts < *box[i].size;
+                        }
+                }
+                return any ? k.get() : nullptr;
+            }
+        }
+        return nullptr;
+    }
+
     void tiles(const Node& n, size_t i, SRs r) {
         if (i == n.tiles.size()) return exec(*n.kids[0], r);
         const auto& t = n.tiles[i];
@@ -752,7 +853,11 @@ private:
                     rs[i].size = std::nullopt;
                 }
             std::vector<Ex> q(rs.size());
-            nest(rs, 0, q, [&] { store(below, cell(below, q), value(b, cell(b, q)), b.kind == Kind::Carry); });
+            auto flush = [&] { store(below, cell(below, q), value(b, cell(b, q)), b.kind == Kind::Carry); };
+            if (!b.part.empty() && below.kind == Kind::Global)
+                part_nest(b, rs, 0, q, flush);
+            else
+                nest(rs, 0, q, flush);
         }
         scopes_.pop_back();
         splits_.pop_back();
@@ -764,6 +869,8 @@ private:
         for (size_t i = 0; i != kids.size(); ++i)
             if (kids[i]->kind == Sched_ctor::Keep)
                 keep(*kids[i], kids.subspan(i + 1), r);
+            else if (kids[i]->kind == Sched_ctor::Carry)
+                carry(*kids[i], r, kids.subspan(i + 1));
             else
                 exec(*kids[i], r);
         close();
@@ -847,7 +954,7 @@ private:
         return res;
     }
 
-    void carry(const Node& n, const SRs& r) {
+    void carry(const Node& n, const SRs& r, std::span<const NodeP> rest = {}) {
         for (auto v : n.vs) {
             const auto& val = spec_.vals[v];
             if (val.red.empty()) throw Violation{std::format("`carry` of v{}, which is not a reduction", v)};
@@ -860,7 +967,8 @@ private:
                     if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
-            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis));
+            auto dealt = lanes == 1 && !lifted(v) ? dealer(v, box, rest) : nullptr;
+            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
             init(b);

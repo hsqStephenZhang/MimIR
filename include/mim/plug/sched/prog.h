@@ -60,6 +60,8 @@ struct Stmt {
 struct Buf {
     Int cells = 0;
     std::optional<size_t> param;
+    /// The cells one executor of the parallel loops inside the buffer's scope owns, if the buffer is dealt out among them.
+    Int own = 0;
 };
 
 struct Prog {

@@ -1,0 +1,38 @@
+// RUN: rm -f %t.ll %t_dev.ll %t
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+// RUN: %if system-linux && cuda %{ clang++ -O2 %S/gemm_tiled_aux.cpp %t.ll -lcuda -o %t -Wno-override-module %}
+// RUN: %if system-linux && cuda %{ %t %}
+
+// A tiled product: a thread block stages tiles of both operands in shared memory per block of `k`, the second one laid out so that its threads read neighbouring cells.
+// Each thread keeps a 4 x 4 tile of sums in registers across the blocks of `k` and writes it once.
+// CHECK-DAG: addrspace(3) global [512 x float]
+// CHECK: define ptx_kernel void @kernel
+// CHECK-NOT: alloca
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (3, 3);
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+let (M, N, K) = (64, 64, 64);
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let spec = sched.spec (sched.list (M, N, K), sched.list (va, vb, vc), sched.one c);
+let cta = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let T2 = λ (x y: Nat): sched.Part 3 = sched.tiles (sched.list (sched.tile (m, sched.lit x), sched.tile (n, sched.lit y)));
+let micro: S = sched.over (T2 (4, 4), sched.par (lane, sched.auto), sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 1))), sched.seq, sched.atom (0, c)));
+let pack_a: S = sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.rows, sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 1), sched.tile (k, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, a)));
+let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.comb (1, 4), sched.over (sched.tiles (sched.list (sched.tile (k, sched.lit 1), sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, b)));
+let kc: S = sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq, sched.block (sched.list (pack_a, pack_b, micro)));
+let simt: S = sched.over (T2 (32, 32), sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one c, sched.sm80.reg, k), kc)));
+let prog = sched.lower (spec, simt, 0, ());
+extern fun gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec (prog, 64) (m0, (pa, pb, pc)));

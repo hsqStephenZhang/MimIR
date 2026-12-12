@@ -458,10 +458,13 @@ end
 ///
 /// How a `keep` stores its box: `rows` is row-major in the order of the value's axes.
 /// `panel (i, w)` splits the `i`-th axis into panels of `w` and stores panel, the other axes, then the offset within the panel: with `w = mr` it is the packed `[Mc/Mr, Kc, Mr]` of a BLIS micro-kernel.
+/// `comb (i, w)` stores the `i`-th axis innermost, the offset within a panel of `w` before the panel: executors that each own a panel read neighbouring cells at the same offset.
+/// `w` is a power of two.
 ///
 pub mod lays
     pub let rows = 0;
     pub lam panel (i w: Nat): Nat = core.nat.add (1, core.nat.add (i, core.nat.mul (8, w)));
+    pub lam comb (i w: Nat): Nat = core.nat.add (1048577, core.nat.add (i, core.nat.mul (8, w)));
 end
 ///
 /// ## Target Data
@@ -604,6 +607,7 @@ end
 ///
 /// ### Ex, Sc, Bufs, Stmts
 ///
+/// A buffer with `own` other than 0 is dealt out among the executors of the parallel loops inside its scope: each of them reads and writes only `own` contiguous cells of its own.
 /// An index expression, a scalar, the buffers a scope allocates, and a statement followed by the rest of its block.
 /// `Shr` and `Mod` take a literal; `Op` applies an operator of `ops` to up to three scalars.
 ///
@@ -630,7 +634,7 @@ anx nom Sc =
 
 anx nom Bufs =
     | End: []
-    | Buf: [buf cells: Nat, next: Bufs];
+    | Buf: [buf cells own: Nat, next: Bufs];
 
 anx nom Stmts =
     | Nil:   []
@@ -793,7 +797,7 @@ let on_stack = 1024;
 lam allocate {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core.pe.is_closed bs): [mem.M sp, «nb; FlatIn sp»] =
     match bs with
         | End => (m, bufs)
-        | Buf (buf, cells, next) =>
+        | Buf (buf, cells, _, next) =>
             let heap = λ (m: mem.M sp): [mem.M sp, FlatIn sp] = let (m, p) = mem.alloc («cells; F», sp) m; (m, core.bitcast (FlatIn sp) p);
             let stack = λ (m: mem.M sp): [mem.M sp, FlatIn sp] = let (m, p) = cps.cps2ds (mem.slot («cells; F», sp)) m; (m, core.bitcast (FlatIn sp) p);
             let (m, p) = (heap, stack)#(core.ncmp.le (cells, on_stack)) m;
@@ -802,14 +806,14 @@ lam allocate {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core
 lam release {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core.pe.is_closed bs): mem.M sp =
     match bs with
         | End => m
-        | Buf (buf, cells, next) =>
+        | Buf (buf, cells, _, next) =>
             let m = (mem.free (m, bufs#(core.idx 0 nb buf)), m)#(core.ncmp.le (cells, on_stack));
             release @(sp, nb) (m, bufs, next);
 
 lam cells_of (n: Nat, ps: Bufs)@(core.pe.is_closed ps): Nat =
     match ps with
         | End => n
-        | Buf (_, cells, next) => cells_of (core.nat.add (n, cells), next);
+        | Buf (_, cells, _, next) => cells_of (core.nat.add (n, cells), next);
 
 /// Runs a parallel loop of the host as a kernel: the loop's variable, start, length and step, the buffers each step owns, and the body.
 anx lam Launcher (sp nv nb: Nat): * = [mem.M sp, «nv; I64», «nb; FlatIn sp», Nat, I64, I64, I64, Bufs, Stmts] → mem.M sp;
@@ -854,6 +858,18 @@ anx lam run_in {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launche
 anx let host_range: Ranger 0 = par_range;
 /// `body` for `lo`, `lo + step`, … below `hi` in the address space `sp`.
 anx lam strided {sp: Nat} (lo hi step: I64, m: mem.M sp) (body: [I64, mem.M sp] → mem.M sp): mem.M sp = loop @sp 0 (lo, hi, step, m) body;
+/// Whether an index expression has no variable.
+anx lam ex_const (e: Ex)@(core.pe.is_closed e): Bool =
+    match e with
+        | Const _    => tt
+        | Var _      => ff
+        | Add (a, b) => (ff, ex_const a)#(ex_const b)
+        | Sub (a, b) => (ff, ex_const a)#(ex_const b)
+        | Mul (a, _) => ex_const a
+        | Shr (a, _) => ex_const a
+        | Mod (a, _) => ex_const a
+        | Min (a, b) => (ff, ex_const a)#(ex_const b)
+        | Max (a, b) => (ff, ex_const a)#(ex_const b);
 /// The operators, combiners and identities of a loop program's scalars.
 anx lam op_apply (op: Nat, x y z: math.F32): math.F32 = apply (op, x, y, z);
 anx lam op_combine (comb: Nat, x y: math.F32): math.F32 = combine (comb, x, y);
@@ -901,7 +917,7 @@ anx lam exec_by {np: Nat} (p: Prog) (launch: Launcher (0, p#nv, p#nb)) (m: mem.M
 lam place {nb: Nat} (base: Flat, bufs: «nb; Flat», off: Nat, ps: Bufs)@(core.pe.is_closed ps): «nb; Flat» =
     match ps with
         | End => bufs
-        | Buf (buf, cells, next) =>
+        | Buf (buf, cells, _, next) =>
             let p = core.bitcast Flat (mem.lea (base, core.idx 0 Big off));
             place @nb (base, bufs#(core.idx 0 nb buf) ← p, core.nat.add (off, cells), next);
 
