@@ -523,6 +523,8 @@ pub mod sm80
     pub let l2 = 2;
     pub let global = 3;
     pub let mma_m16n8k16 = 0;
+    pub let mma_m16n8k8_tf32 = 64;
+    pub let mma_m16n8k8_simt = 65;
     pub let ldmatrix_x4 = 1;
     pub let cp_async_16 = 2;
     pub let shfl_xor = 3;
@@ -643,7 +645,8 @@ anx nom Stmts =
     | When:  [len: Ex, body next: Stmts]
     | Init:  [buf cells comb: Nat, next: Stmts]
     | Store: [buf: Nat, idx: Ex, val: Sc, next: Stmts]
-    | Accum: [buf: Nat, idx: Ex, val: Sc, comb: Nat, next: Stmts];
+    | Accum: [buf: Nat, idx: Ex, val: Sc, comb: Nat, next: Stmts]
+    | Atom:  [k: Nat, body next: Stmts];
 ///
 /// ### Prog
 ///
@@ -845,6 +848,9 @@ lam run {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launcher (sp, 
             let (m, x) = sc_eval @(sp, nv, nb) (vars, bufs) (val, m);
             let m = mem.store (m, cell @(sp, nv, nb) (vars, bufs) (buf, idx), x);
             run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next)
+        | Atom (_, body, next) =>
+            let m = run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, body);
+            run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next)
         | Accum (buf, idx, val, comb, next) =>
             let (m, x) = sc_eval @(sp, nv, nb) (vars, bufs) (val, m);
             let p = cell @(sp, nv, nb) (vars, bufs) (buf, idx);
@@ -885,6 +891,7 @@ anx lam head (s: Stmts)@(core.pe.is_closed s): [v: Nat, lo len: Ex, step: I64, b
         | When (_, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Init (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Store (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
+        | Atom (_, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Accum (_, _, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil);
 /// The value of the index expression `e` under `vars`.
 anx lam ex_at {nv: Nat} (vars: «nv; I64») (e: Ex): I64 = ex_eval @nv vars e;

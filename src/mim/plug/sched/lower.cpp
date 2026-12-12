@@ -194,6 +194,8 @@ struct Bind {
     /// The tiles of the parallel loops the box is dealt out among: an executor's cells are contiguous.
     std::vector<Int> part, part_in, part_out;
     u64 part_at = 0, part_n = 0;
+    /// Within a tile, the threads of its executor own cells by a fragment: along an axis, thread `(x mod p) / g` owns `x`.
+    std::vector<Int> frag_p, frag_g, frag_in, frag_ex;
 };
 
 /// The storage of a ring, which every lowering of its `keep` within one allocation scope shares.
@@ -302,8 +304,46 @@ private:
 
     std::unique_ptr<Bind>
     bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {},
-         const Node* dealt = nullptr) {
+         const Node* dealt = nullptr, std::span<const std::pair<Int, Int>> frag = {}) {
         auto b       = std::make_unique<Bind>();
+        if (dealt && !frag.empty()) {
+            auto n = box.size();
+            b->part.assign(n, 0);
+            for (size_t i = 0; i != n; ++i) {
+                b->part[i] = *box[i].size;
+                for (const auto& t : dealt->tiles)
+                    if (t.d == spec_.vals[v].dims[i] && t.ts.kind == Size_ctor::Lit) b->part[i] = Int(size_of(t.ts, holes_, {0, 1}));
+                if (b->part[i] % frag[i].first != 0)
+                    throw Violation{std::format("a tile of {} cells is no multiple of its atom's {}", b->part[i], frag[i].first)};
+                b->frag_p.push_back(frag[i].first);
+                b->frag_g.push_back(frag[i].second);
+            }
+            Int own = 1, execs = 1, tiles = 1;
+            b->frag_in.assign(n, 1);
+            b->frag_ex.assign(n, 1);
+            b->part_out.assign(n, 1);
+            for (size_t i = n; i-- != 0;) {
+                b->frag_in[i]  = own;
+                b->frag_ex[i]  = execs;
+                b->part_out[i] = tiles;
+                own *= b->part[i] / b->frag_p[i] * b->frag_g[i];
+                execs *= b->frag_p[i] / b->frag_g[i];
+                tiles *= *box[i].size / b->part[i];
+            }
+            for (size_t i = 0; i != n; ++i)
+                b->frag_ex[i] *= own, b->part_out[i] *= own * execs;
+            b->part_at = dealt->at;
+            b->part_n  = dealt->at_n;
+            b->v       = v;
+            b->kind    = kind;
+            b->lanes   = lanes;
+            b->cells   = own * execs * tiles;
+            b->stride.assign(n, 1);
+            b->box = std::move(box);
+            b->buf = scratch(b->cells);
+            prog_.bufs[b->buf].own = own;
+            return b;
+        }
         if (dealt) {
             Int own = 1, tiles = 1;
             b->part.assign(box.size(), 0);
@@ -397,7 +437,13 @@ private:
         Ex idx = cst(0);
         for (size_t i = 0; i != q.size(); ++i) {
             auto x = b.ring == i ? mod(q[i], b.ring_cap) : sub(q[i], b.box[i].lo);
-            if (!b.part.empty()) {
+            if (!b.frag_p.empty()) {
+                auto in  = *b.box[i].size == b.part[i] ? x : mod(x, b.part[i]);
+                auto p   = b.frag_p[i], g = b.frag_g[i];
+                auto own = add(mul(div(in, p), g), mod(in, g));
+                auto ex  = div(mod(in, p), g);
+                idx      = add(idx, add(add(mul(own, b.frag_in[i]), mul(ex, b.frag_ex[i])), mul(div(sub(x, in), b.part[i]), b.part_out[i])));
+            } else if (!b.part.empty()) {
                 auto in = *b.box[i].size == b.part[i] ? x : mod(x, b.part[i]);
                 idx     = add(idx, add(mul(in, b.part_in[i]), mul(div(sub(x, in), b.part[i]), b.part_out[i])));
             } else if (b.panel == i) {
@@ -633,9 +679,66 @@ private:
         });
     }
 
+    /// The loops over the threads that share a tile of `b` by its fragment, then each thread's loops over its cells.
+    template<class F>
+    void frag_nest(const Bind& b, const SRs& tile, size_t phase, size_t i, std::vector<Ex>& ex, std::vector<Ex>& q, F&& leaf) {
+        if (i == tile.size()) return phase == 2 ? leaf() : frag_nest(b, tile, phase + 1, 0, ex, q, leaf);
+        auto p = b.frag_p[i], g = b.frag_g[i];
+        Stmt f;
+        f.k   = StK::For;
+        f.var = vars_++;
+        auto v = var(f.var);
+        if (phase == 0) {
+            ex[i] = cst(0);
+            if (p == g) return frag_nest(b, tile, phase, i + 1, ex, q, leaf);
+            f.lo   = cst(0);
+            f.hi   = cst(p);
+            f.step = g;
+            f.at   = b.part_at;
+            f.at_n = 1;
+            ex[i]  = v;
+        } else if (phase == 1) {
+            q[i] = add(tile[i].lo, ex[i]);
+            if (b.part[i] == p) return frag_nest(b, tile, phase, i + 1, ex, q, leaf);
+            f.lo   = tile[i].lo;
+            f.hi   = tile[i].hi;
+            f.step = p;
+            q[i]   = add(v, ex[i]);
+        } else {
+            if (g == 1) return frag_nest(b, tile, phase, i + 1, ex, q, leaf);
+            f.lo = cst(0);
+            f.hi = cst(g);
+            q[i] = add(q[i], v);
+        }
+        out_.push_back(&f.body);
+        frag_nest(b, tile, phase, i + 1, ex, q, leaf);
+        out_.pop_back();
+        emit(std::move(f));
+    }
+
+    /// The fragment by which the threads of an executor share what the atom `k` accumulates, per axis `(p, g)`.
+    static std::vector<std::pair<Int, Int>> fragment(u64 k) {
+        // `mma.sync.aligned.m16n8k8`: lane `l` holds rows `l / 4` and `l / 4 + 8` of columns `2 (l mod 4)` and `2 (l mod 4) + 1`.
+        if (k == 64 || k == 65) return {{8, 1}, {8, 2}};
+        return {};
+    }
+
+    /// The collective atom that computes `v` below `kids`, or 0.
+    u64 atom_of(size_t v, std::span<const NodeP> kids) const {
+        for (const auto& k : kids) {
+            if (k->kind == Sched_ctor::Atom && k->vs[0] == v && k->atom >= collective) return k->atom;
+            if (auto a = atom_of(v, k->kids)) return a;
+        }
+        return 0;
+    }
+
     /// The loops over the tiles `b` is dealt out among, then the loops within a tile.
     template<class F>
     void part_nest(const Bind& b, SRs& tile, size_t i, std::vector<Ex>& q, F&& leaf) {
+        if (i == tile.size() && !b.frag_p.empty()) {
+            std::vector<Ex> ex(tile.size());
+            return frag_nest(b, tile, 0, 0, ex, q, leaf);
+        }
         if (i == tile.size()) return nest(tile, 0, q, leaf);
         if (*tile[i].size == b.part[i]) return part_nest(b, tile, i + 1, q, leaf);
         Stmt f;
@@ -776,7 +879,19 @@ private:
                 break;
             case Sched_ctor::Carry: carry(n, r); break;
             case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
-            case Sched_ctor::Atom: atom(n.vs[0], r); break;
+            case Sched_ctor::Atom:
+                if (n.atom < collective) {
+                    atom(n.vs[0], r);
+                } else {
+                    Stmt a;
+                    a.k  = StK::Atom;
+                    a.at = n.atom;
+                    out_.push_back(&a.body);
+                    atom(n.vs[0], r);
+                    out_.pop_back();
+                    emit(std::move(a));
+                }
+                break;
             case Sched_ctor::Either: {
                 auto it = choice_.find(&n);
                 exec(*n.kids[it == choice_.end() ? 0 : it->second], r);
@@ -1025,7 +1140,9 @@ private:
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
             auto dealt = lanes == 1 && !lifted(v) ? dealer(v, box, rest) : nullptr;
-            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt));
+            auto frag  = dealt ? fragment(atom_of(v, rest)) : std::vector<std::pair<Int, Int>>{};
+            if (!frag.empty() && frag.size() != box.size()) throw Violation{"an atom's fragment has other axes than what it accumulates"};
+            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
             init(b);
@@ -1123,6 +1240,8 @@ private:
     }
 
     static constexpr Int peel_below = 64;
+    /// From this id on, an atom computes its box at once and lowering keeps the box as one statement.
+    static constexpr u64 collective = 64;
 
     const Spec& spec_;
     const Facts& facts_;
@@ -1216,6 +1335,7 @@ struct Machine {
                     if (ex(s.lo) < ex(s.hi)) run(s.body);
                     break;
                 case StK::Init: std::ranges::fill(bufs[s.buf], identity(s.comb)); break;
+                case StK::Atom: run(s.body); break;
                 case StK::Store: {
                     auto x    = sc(s.val);
                     auto& dst = at(s.buf, s.idx);

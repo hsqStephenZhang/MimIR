@@ -151,6 +151,7 @@ lam is_nil (s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | When (_, _, _) => ff
         | Init (_, _, _, _) => ff
         | Store (_, _, _, _) => ff
+        | Atom (_, _, _) => ff
         | Accum (_, _, _, _, _) => ff;
 
 lam is_load (s: sched.Sc)@(core.pe.is_closed s): Bool =
@@ -172,6 +173,7 @@ lam copies {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): 
         | When (_, _, _) => ff
         | Init (_, _, _, _) => ff
         | Store (buf, _, val, next) => (ff, (ff, is_load val)#(is_nil next))#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
+        | Atom (_, _, _) => ff
         | Accum (_, _, _, _, _) => ff;
 
 /// How many loops at the head of `s` fill buffers in shared memory by copying, shared out among the threads.
@@ -184,6 +186,7 @@ lam fills {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): N
         | When (_, _, _) => 0
         | Init (_, _, _, _) => 0
         | Store (_, _, _, _) => 0
+        | Atom (_, _, _) => 0
         | Accum (_, _, _, _, _) => 0;
 
 /// Whether `s` writes a buffer in shared memory.
@@ -194,6 +197,7 @@ lam shares {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): 
         | When (_, body, next) => (shares @nb (kind, next), tt)#(shares @nb (kind, body))
         | Init (buf, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
         | Store (buf, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
+        | Atom (_, body, next) => (shares @nb (kind, next), tt)#(shares @nb (kind, body))
         | Accum (buf, _, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2));
 
 /// The buffers `s` stores to, a second time.
@@ -211,6 +215,9 @@ lam twin {nb: Nat} (len: «nb; Nat», sm: SM, shared: «nb; SF», s: sched.Stmts
             let b = core.idx 0 nb buf;
             let (sm, p) = cps.cps2ds (mem.slot («len#b; F», gpu.addr_space_shared)) sm;
             twin @nb (len, sm, shared#b ← core.bitcast SF p, next)
+        | Atom (_, body, next) =>
+            let (sm, shared) = twin @nb (len, sm, shared, body);
+            twin @nb (len, sm, shared, next)
         | Accum (_, _, _, _, next) => twin @nb (len, sm, shared, next);
 
 lam take (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
@@ -221,6 +228,7 @@ lam take (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
         | When (_, _, _) => sched.Stmts#Nil
         | Init (_, _, _, _) => sched.Stmts#Nil
         | Store (_, _, _, _) => sched.Stmts#Nil
+        | Atom (_, _, _) => sched.Stmts#Nil
         | Accum (_, _, _, _, _) => sched.Stmts#Nil;
 
 lam skip (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
@@ -230,6 +238,7 @@ lam skip (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
         | When (_, _, _) => s
         | Init (_, _, _, _) => s
         | Store (_, _, _, _) => s
+        | Atom (_, _, _) => s
         | Accum (_, _, _, _, _) => s;
 
 lam dealt_of (n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
@@ -244,6 +253,7 @@ lam regs_of (s: sched.Stmts)@(core.pe.is_closed s): Nat =
         | When (_, body, next) => core.nat.add (regs_of body, regs_of next)
         | Init (_, _, _, next) => regs_of next
         | Store (_, _, _, next) => regs_of next
+        | Atom (_, body, next) => core.nat.add (regs_of body, regs_of next)
         | Accum (_, _, _, _, next) => regs_of next;
 
 lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
@@ -278,19 +288,21 @@ lam indexes {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Stmts)@(core.pe.is_closed
         | Init (_, _, _, next) => indexes @nb (bufs, v, next)
         | Store (buf, idx, val, next) =>
             (((ff, ex_has (v, idx))#(is_reg @nb bufs buf), tt)#(sc_has @nb (bufs, v, val)), tt)#(indexes @nb (bufs, v, next))
+        | Atom (_, body, next) => (indexes @nb (bufs, v, body), tt)#(indexes @nb (bufs, v, next))
         | Accum (buf, idx, val, _, next) =>
             (((ff, ex_has (v, idx))#(is_reg @nb bufs buf), tt)#(sc_has @nb (bufs, v, val)), tt)#(indexes @nb (bufs, v, next));
 
-/// How many steps the loop at the head of `s` has if it is shared out at `level`, else 1.
-lam fanout {nv: Nat} (level: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.is_closed s): Nat =
+/// How many steps the loop at the head of `s` has if it is shared out at `level` among executors of `u` units, else 1.
+lam fanout {nv: Nat} (level u: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.is_closed s): Nat =
     match s with
         | Nil => 1
         | For (_, _, len, step, _, _, at, units, _, _, _, _) =>
             let n = core.nat.div (core.nat.add (core.bitcast Nat (sched.ex_at @nv vars len), core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step);
-            core.select (core.ncmp.e (at, level), core.select (core.ncmp.e (units, 0), 1, n), 1)
+            core.select (core.ncmp.e (at, level), core.select (core.ncmp.e (units, u), n, 1), 1)
         | When (_, _, _) => 1
         | Init (_, _, _, _) => 1
         | Store (_, _, _, _) => 1
+        | Atom (_, _, _) => 1
         | Accum (_, _, _, _, _) => 1;
 
 /// An executor's number among `n` of its kind: thread blocks of the grid, threads of a block.
@@ -299,6 +311,94 @@ let Id = [n: Nat, id: I64];
 lam tid_of (t: Id): I64 =
     let (_, id) = t;
     id;
+
+lam accum_of (s: sched.Stmts)@(core.pe.is_closed s): [Nat, sched.Ex, sched.Sc] =
+    match s with
+        | Nil => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | When (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Init (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Store (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Atom (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Accum (buf, idx, val, _, _) => (buf, idx, val);
+
+lam factors (s: sched.Sc)@(core.pe.is_closed s): [sched.Sc, sched.Sc] =
+    match s with
+        | Load (_, _) => (s, s)
+        | Op (_, a, b, _) => (a, b)
+        | Call (_, a, b, _) => (a, b)
+        | Comb (_, a, b) => (a, b)
+        | Unit _ => (s, s)
+        | Count _ => (s, s)
+        | Guard (_, _, _) => (s, s)
+        | None => (s, s);
+
+lam load_of (s: sched.Sc)@(core.pe.is_closed s): [Nat, sched.Ex] =
+    match s with
+        | Load (buf, idx) => (buf, idx)
+        | Op (_, _, _, _) => (0, sched.Ex#Const 0I64)
+        | Call (_, _, _, _) => (0, sched.Ex#Const 0I64)
+        | Comb (_, _, _) => (0, sched.Ex#Const 0I64)
+        | Unit _ => (0, sched.Ex#Const 0I64)
+        | Count _ => (0, sched.Ex#Const 0I64)
+        | Guard (_, _, _) => (0, sched.Ex#Const 0I64)
+        | None => (0, sched.Ex#Const 0I64);
+
+/// A warp's `mma.sync.aligned.m16n8k8` over the box that `body` loops over: 16 by 8 cells of a product, 8 steps of its reduction.
+/// Lane `l` holds rows `l / 4` and `l / 4 + 8` of the columns `2 (l mod 4)` and `2 (l mod 4) + 1` of the sums, in its registers.
+/// The atom 65 is the same box and the same registers where a thread computes its four sums alone.
+lam mma {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k: Nat, st: St r, body: sched.Stmts)@tt: St r =
+    let (vm, lo_m, _, _, in_m, _) = sched.head body;
+    let (vn, lo_n, _, _, in_n, _) = sched.head in_m;
+    let (vk, lo_k, _, _, in_k, _) = sched.head in_n;
+    let (cbuf, cidx, val) = accum_of in_k;
+    let (fa, fb) = factors val;
+    let (abuf, aidx) = load_of fa;
+    let (bbuf, bidx) = load_of fb;
+    let (vm, vn, vk) = (core.idx 0 nv vm, core.idx 0 nv vn, core.idx 0 nv vk);
+    let (m0, n0, k0) = (sched.ex_at @nv vars lo_m, sched.ex_at @nv vars lo_n, sched.ex_at @nv vars lo_k);
+    let (m0_rel, n0_rel) = (sched.ex_at @nv rel lo_m, sched.ex_at @nv rel lo_n);
+    let (g, s, regs) = st;
+    let (g, row) = core.div.udiv (g, (tid_of thread, 4I64));
+    let col = core.wrap.sub 0 (tid_of thread, core.wrap.mul 0 (row, 4I64));
+    let st = (g, s, regs);
+    let c_at = λ (dm dn: I64)@tt: I64 =
+        let at = rel#vm ← core.wrap.add 0 (m0_rel, dm);
+        sched.ex_at @nv (at#vn ← core.wrap.add 0 (n0_rel, dn)) cidx;
+    let a_at = λ (m kk: I64)@tt: I64 =
+        let at = vars#vm ← m;
+        sched.ex_at @nv (at#vk ← core.wrap.add 0 (k0, kk)) aidx;
+    let b_at = λ (kk n: I64)@tt: I64 =
+        let at = vars#vk ← core.wrap.add 0 (k0, kk);
+        sched.ex_at @nv (at#vn ← n) bidx;
+    let my_m = core.wrap.add 0 (m0, row);
+    let alone = λ (dm dn: I64, st: St r)@tt: St r =
+        let j = c_at (dm, dn);
+        let (st, old) = cell_get @(nb, r) bufs (cbuf, j, j, st);
+        let (st, sum) = unroll @[St r, F] (0, 8, 1I64, (st, old), λ (kk: I64, (st: St r, sum: F)): [St r, F] =
+            let (st, x) = cell_get @(nb, r) bufs (abuf, a_at (core.wrap.add 0 (my_m, dm), kk), 0I64, st);
+            let (st, y) = cell_get @(nb, r) bufs (bbuf, b_at (kk, core.wrap.add 0 (core.wrap.add 0 (n0, core.wrap.mul 0 (col, 2I64)), dn)), 0I64, st);
+            (st, math.arith.add 0 (sum, math.arith.mul 0 (x, y))));
+        cell_put @(nb, r) bufs (cbuf, j, j, sum, st);
+    let simt = λ (st: St r): St r = alone (8I64, 1I64, alone (8I64, 0I64, alone (0I64, 1I64, alone (0I64, 0I64, st))));
+    let warp = λ (st: St r): St r =
+        let (st, a0) = cell_get @(nb, r) bufs (abuf, a_at (my_m, col), 0I64, st);
+        let (st, a1) = cell_get @(nb, r) bufs (abuf, a_at (core.wrap.add 0 (my_m, 8I64), col), 0I64, st);
+        let (st, a2) = cell_get @(nb, r) bufs (abuf, a_at (my_m, core.wrap.add 0 (col, 4I64)), 0I64, st);
+        let (st, a3) = cell_get @(nb, r) bufs (abuf, a_at (core.wrap.add 0 (my_m, 8I64), core.wrap.add 0 (col, 4I64)), 0I64, st);
+        let my_n = core.wrap.add 0 (n0, row);
+        let (st, b0) = cell_get @(nb, r) bufs (bbuf, b_at (col, my_n), 0I64, st);
+        let (st, b1) = cell_get @(nb, r) bufs (bbuf, b_at (core.wrap.add 0 (col, 4I64), my_n), 0I64, st);
+        let (j0, j1, j2, j3) = (c_at (0I64, 0I64), c_at (0I64, 1I64), c_at (8I64, 0I64), c_at (8I64, 1I64));
+        let (st, c0) = cell_get @(nb, r) bufs (cbuf, j0, j0, st);
+        let (st, c1) = cell_get @(nb, r) bufs (cbuf, j1, j1, st);
+        let (st, c2) = cell_get @(nb, r) bufs (cbuf, j2, j2, st);
+        let (st, c3) = cell_get @(nb, r) bufs (cbuf, j3, j3, st);
+        let (g, s, regs) = st;
+        let (g, (d0, d1, d2, d3)) = gpu.mma_m16n8k8_tf32 (g, (a0, a1, a2, a3), (b0, b1), (c0, c1, c2, c3));
+        let st = (g, s, regs);
+        cell_put @(nb, r) bufs (cbuf, j3, j3, d3, cell_put @(nb, r) bufs (cbuf, j2, j2, d2, cell_put @(nb, r) bufs (cbuf, j1, j1, d1, cell_put @(nb, r) bufs (cbuf, j0, j0, d0, st))));
+    (warp, simt)#(core.ncmp.e (k, sched.sm80.mma_m16n8k8_simt)) st;
 
 lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs: Bufs nb, used: Nat, pipe: Pipe, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
     match s with
@@ -312,11 +412,16 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             let within = (split, tt)#alone;
             let (all_blocks, all_threads) = (cta, thread);
             let (n, id) = (cta, thread)#split;
-            let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, vars, body);
+            let u = (1, units)#shared;
+            let n = core.nat.div (n, u);
+            let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, units, vars, body);
             let below = (1, below)#(core.ncmp.e (core.nat.rem (n, below), 0));
             let (g, s, regs) = st;
-            let (g, mine) = core.div.udiv (g, (id, core.bitcast I64 below));
-            let rest = (below, core.wrap.sub 0 (id, core.wrap.mul 0 (mine, core.bitcast I64 below)));
+            let (g, group) = core.div.udiv (g, (id, core.bitcast I64 u));
+            let lane = core.wrap.sub 0 (id, core.wrap.mul 0 (group, core.bitcast I64 u));
+            let (g, mine) = core.div.udiv (g, (group, core.bitcast I64 below));
+            let left = core.wrap.sub 0 (group, core.wrap.mul 0 (mine, core.bitcast I64 below));
+            let rest = (core.nat.mul (below, u), core.wrap.add 0 (core.wrap.mul 0 (left, core.bitcast I64 u), lane));
             let among = core.nat.div (core.nat.add (n, core.nat.sub (below, 1)), below);
             let cta = (cta, rest)#block;
             let thread = (thread, rest)#split;
@@ -410,6 +515,10 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
                           let (_, _, regs) = st;
                           cell_put @(nb, r) bufs (buf, sched.ex_at @nv vars idx, sched.ex_at @nv rel idx, regs#at, st))#(core.idx 0 3 mode) st;
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
+        | Atom (k, body, next) =>
+            let st = (λ (st: St r): St r = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body),
+                      λ (st: St r): St r = mma @(nv, nb, r) (thread, vars, rel, bufs, k, st, body))#(core.ncmp.ge (k, 64)) st;
+            run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Accum (buf, idx, val, comb, next) =>
             let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =
                 let (st, x) = sc @(nv, nb, r) (vars, rel, bufs) (val, st);
@@ -456,7 +565,7 @@ lam drop_all {nb: Nat} (m1: GM, dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_clo
             drop_all @nb (mem.free (m1, core.bitcast (gpu.GlobalPtr «cells; F») (dev#(core.idx 0 nb buf))), dev, next);
 
 lam grid {nv nb: Nat} (nt: Nat) (h: Hs, vars: «nv; I64», dev: «nb; GF», v: Nat, base count step: I64, held: sched.Bufs, body: sched.Stmts): Hs =
-    let below = fanout @nv (sched.sm80.cta, vars, body);
+    let below = fanout @nv (sched.sm80.cta, 1, vars, body);
     let groups = core.nat.mul (below, core.nat.div (core.nat.add (core.bitcast Nat count, core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step));
     let r = core.nat.add (129, core.nat.add (dealt_of (0, held), regs_of body));
     cps.cps2ds (gpu.launch (groups, nt, gpu.default_stream, ff, ()) kernel dev) h
@@ -506,6 +615,7 @@ lam host {nv nb: Nat} (nt: Nat) (vars: «nv; I64», dev: «nb; GF», h: Hs, s: s
         | Store (buf, idx, val, next) =>
             let one = sched.Stmts#Store (buf, idx, val, sched.Stmts#Nil);
             host @(nv, nb) nt (vars, dev, grid @(nv, nb) 1 (h, vars, dev, 0, 0I64, 1I64, 1I64, sched.Bufs#End, one), next)
+        | Atom (_, body, next) => host @(nv, nb) nt (vars, dev, host @(nv, nb) nt (vars, dev, h, body), next)
         | Accum (buf, idx, val, comb, next) =>
             let one = sched.Stmts#Accum (buf, idx, val, comb, sched.Stmts#Nil);
             host @(nv, nb) nt (vars, dev, grid @(nv, nb) 1 (h, vars, dev, 0, 0I64, 1I64, 1I64, sched.Bufs#End, one), next);

@@ -102,6 +102,9 @@ public:
                 case StK::When:
                     res = w_.inj(stmts_, Stmts_ctor::When, w_.tuple({ex(span(s.lo, s.hi)), stmts(s.body), res}));
                     break;
+                case StK::Atom:
+                    res = w_.inj(stmts_, Stmts_ctor::Atom, w_.tuple({w_.lit_nat(s.at), stmts(s.body), res}));
+                    break;
                 case StK::Init:
                     res = w_.inj(stmts_, Stmts_ctor::Init,
                                  w_.tuple({buf, w_.lit_nat(nat_t(prog_.bufs[s.buf].cells)), w_.lit_nat(s.comb), res}));

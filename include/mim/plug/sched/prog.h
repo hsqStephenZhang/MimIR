@@ -34,12 +34,13 @@ struct ScNode {
     const Def* fn = nullptr;
 };
 
-enum class StK { For, When, Init, Store };
+enum class StK { For, When, Init, Store, Atom };
 
 /// - `For`: `var` from `lo` below `hi` in steps of `step`; a parallel one owns the buffers `allocs`.
 /// - `When`: `body` if `lo < hi`.
 /// - `Init`: all cells of `buf` become the identity of `comb`.
 /// - `Store`: `buf[idx] = val`, or `comb(buf[idx], val)` if `acc`.
+/// - `Atom`: `body`, which the target's atom `at` computes at once.
 struct Stmt {
     StK k      = StK::Store;
     size_t var = 0;
