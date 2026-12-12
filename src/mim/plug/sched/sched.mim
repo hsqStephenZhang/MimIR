@@ -527,6 +527,9 @@ pub mod sm80
     pub let mma_m16n8k8_simt = 65;
     pub let mma_m16n8k16_f16 = 66;
     pub let mma_m16n8k16_simt = 67;
+    pub let mma_m16n8k16_ldm = 68;
+    pub let fill_16 = 72;
+    pub let fill_16_simt = 73;
     pub let ldmatrix_x4 = 1;
     pub let cp_async_16 = 2;
     pub let shfl_xor = 3;

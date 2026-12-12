@@ -736,7 +736,7 @@ private:
     /// The fragment by which the threads of an executor share what the atom `k` accumulates, per axis `(p, g)`.
     static std::vector<std::pair<Int, Int>> fragment(u64 k) {
         // `mma.sync.aligned.m16n8k*`: lane `l` holds rows `l / 4` and `l / 4 + 8` of columns `2 (l mod 4)` and `2 (l mod 4) + 1`.
-        if (k >= 64 && k <= 67) return {{8, 1}, {8, 2}};
+        if (k >= 64 && k <= 68) return {{8, 1}, {8, 2}};
         return {};
     }
 

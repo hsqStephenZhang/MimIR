@@ -5,7 +5,8 @@
 // RUN: %if system-linux && cuda %{ %t %}
 
 // A product of two arrays of F16 with sums in F32: the tiles in shared memory hold F16 because they are copies of the operands.
-// The atom is the one a thread computes alone in place of `mma.sync.aligned.m16n8k16`; the second operand lies with neighbouring steps of `k` next to each other, as a lane loads them.
+// Both tiles lie in runs of 16 bytes that are next to each other in the operand as well, so a thread copies a run at once.
+// The atoms are the ones a thread computes alone in place of `cp.async` and `mma.sync.aligned.m16n8k16`.
 // CHECK: addrspace(3) global [512 x half]
 // CHECK: define ptx_kernel void @kernel
 plugin core;
@@ -30,8 +31,8 @@ let lane = sched.view (sched.sm80.thread, 1);
 let T2 = λ (x y: Nat): sched.Part 3 = sched.tiles (sched.list (sched.tile (m, sched.lit x), sched.tile (n, sched.lit y)));
 let warp = sched.view (sched.sm80.thread, 32);
 let micro: S = sched.over (T2 (16, 16), sched.par (warp, sched.auto), sched.over (T2 (16, 8), sched.seq, sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq, sched.atom (sched.sm80.mma_m16n8k16_simt, c))));
-let pack_a: S = sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.rows, sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 1), sched.tile (k, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, a)));
-let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.panel (0, 16), sched.over (sched.tiles (sched.list (sched.tile (k, sched.lit 1), sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, b)));
+let pack_a: S = sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.panel (1, 8), sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 1), sched.tile (k, sched.lit 8))), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16_simt, a)));
+let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.panel (1, 8), sched.over (sched.tiles (sched.list (sched.tile (k, sched.lit 1), sched.tile (n, sched.lit 8))), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16_simt, b)));
 let kc: S = sched.pipeline (k, sched.lit 16, sched.lit 2, sched.list (pack_a, pack_b, micro), sched.list @0 @sched.Role ());
 let simt: S = sched.over (T2 (32, 32), sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one c, sched.sm80.reg, k), kc)));
 let prog = sched.lower (spec, simt, 0, ());
