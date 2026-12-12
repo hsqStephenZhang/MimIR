@@ -81,3 +81,4 @@ let by_channel: S = sched.block (sched.list (scale_e, scale_d, scale_p, pack_wec
 // CHECK: extern fun runs_blocked
 // CHECK-NEXT: return ({{.*}}, 1);
 extern fun runs_blocked (): Nat = return (sched.replay (net, by_channel, 3, (2, 4, 2)));
+extern con e_blocked (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.lower (net, by_channel, 3, (2, 4, 2))) (mm, base));

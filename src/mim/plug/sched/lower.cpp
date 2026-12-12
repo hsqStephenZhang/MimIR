@@ -180,7 +180,8 @@ struct Bind {
     bool raw     = false;
     size_t sum   = 0;
     Ex count;
-    /// The axis stored as panels of `panel_w`, the offset within a panel innermost; the other axes hold `panel_rest` cells.
+    /// The axis stored as panels of `panel_w`, the offset within a panel innermost; the other axes hold `panel_rest`
+    /// cells.
     std::optional<size_t> panel;
     Int panel_w = 1, panel_rest = 1;
 };
@@ -228,17 +229,20 @@ public:
         SRs full;
         for (auto e : spec_.ext)
             full.push_back(whole(Int(e)));
+        // `exec` takes the parameters as the first buffers.
         for (size_t v = 0; v != spec_.vals.size(); ++v) {
             const auto& val = spec_.vals[v];
-            bool out        = std::ranges::find(spec_.outs, v) != spec_.outs.end();
             Int cells       = 1;
             for (auto d : val.dims)
                 cells *= Int(spec_.ext[d]);
-            if (val.input || out) {
+            if (val.input || std::ranges::find(spec_.outs, v) != spec_.outs.end()) {
                 param_[v] = prog_.bufs.size();
                 prog_.bufs.push_back({cells, v});
                 touched_.push_back(true);
             }
+        }
+        for (size_t v = 0; v != spec_.vals.size(); ++v) {
+            const auto& val = spec_.vals[v];
             if (val.input || facts_.inlined[v]) continue;
             SRs box;
             for (auto d : val.dims)
@@ -266,7 +270,8 @@ private:
         return prog_.bufs.size() - 1;
     }
 
-    std::unique_ptr<Bind> bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {}) {
+    std::unique_ptr<Bind>
+    bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {}) {
         auto b       = std::make_unique<Bind>();
         b->v         = v;
         b->kind      = kind;
@@ -377,7 +382,9 @@ private:
         auto mu = shift(u, q);
         auto n  = count(cst(Int(facts_.need[u])));
         auto s  = read(b->sum, q, false);
-        return op(ScK::Op, 2, {op(ScK::Op, 8, {x, op(ScK::Op, 1, {op(ScK::Op, 2, {mu, mu}), s})}), op(ScK::Op, 1, {n, op(ScK::Op, 1, {mu, mu})})});
+        return op(ScK::Op, 2,
+                  {op(ScK::Op, 8, {x, op(ScK::Op, 1, {op(ScK::Op, 2, {mu, mu}), s})}),
+                   op(ScK::Op, 1, {n, op(ScK::Op, 1, {mu, mu})})});
     }
 
     Sc shift(size_t v, const std::vector<Ex>& q) {
@@ -411,8 +418,9 @@ private:
                 auto m = shift(s2.v, q);
                 if (!s2.count) throw Violation{"`welford` over several axes of unknown size is not lowered yet"};
                 auto n = count(s2.count);
-                sq     = op(ScK::Op, 8, {op(ScK::Op, 2, {sq, op(ScK::Op, 1, {op(ScK::Op, 2, {m, m}), sum})}),
-                                         op(ScK::Op, 1, {n, op(ScK::Op, 1, {m, m})})});
+                sq     = op(ScK::Op, 8,
+                            {op(ScK::Op, 2, {sq, op(ScK::Op, 1, {op(ScK::Op, 2, {m, m}), sum})}),
+                             op(ScK::Op, 1, {n, op(ScK::Op, 1, {m, m})})});
             }
             store(low2, cell(low2, q), sq, true);
             store(low1, cell(low1, q), sum, true);
@@ -639,8 +647,8 @@ private:
                 }
                 auto m_old = value(lm, cell(lm, qm)), m_loc = value(bm, cell(bm, qm));
                 auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
-                auto keep  = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
-                auto lc    = cell(low, q);
+                auto keep = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
+                auto lc = cell(low, q);
                 store(low, lc, op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
                       false);
             });
@@ -760,9 +768,9 @@ private:
             for (auto d : spec_.vals[v].dims)
                 if (d != s && !(same(was[d].lo, inner[d].lo) && same(was[d].hi, inner[d].hi))) return inner[s];
         static constexpr Int far = Int(1) << 40;
-        auto first = add(inner[s].lo, mul(sub(r[step.d].lo, step.lo), far));
-        auto res   = inner[s];
-        res.lo     = max(inner[s].lo, min(min(was[s].hi, inner[s].hi), first));
+        auto first               = add(inner[s].lo, mul(sub(r[step.d].lo, step.lo), far));
+        auto res                 = inner[s];
+        res.lo                   = max(inner[s].lo, min(min(was[s].hi, inner[s].hi), first));
         res.size.reset();
         return res;
     }
@@ -814,7 +822,8 @@ private:
 
     using FootBox = std::vector<std::optional<SR>>;
 
-    bool foot_block(size_t v, FootBox& box, std::span<const NodeP> kids, const SRs& r, const std::vector<size_t>* fill) {
+    bool
+    foot_block(size_t v, FootBox& box, std::span<const NodeP> kids, const SRs& r, const std::vector<size_t>* fill) {
         for (size_t i = 0; i != kids.size(); ++i) {
             const auto& k = *kids[i];
             if (k.kind != Sched_ctor::Keep || k.pre) {
@@ -984,7 +993,10 @@ void first(const Node& n, std::map<const Node*, size_t>& choice) {
 
 Ex span(const Ex& lo, const Ex& hi) { return sub(hi, lo); }
 
-Prog lower(const Spec& spec, const Node& root, std::span<const u64> holes, const std::map<const Node*, size_t>& choice) {
+Prog lower(const Spec& spec,
+           const Node& root,
+           std::span<const u64> holes,
+           const std::map<const Node*, size_t>& choice) {
     auto all = choice;
     first(root, all);
     auto f = facts(spec, root, &all);

@@ -28,12 +28,11 @@ u64 lit(const Def* d) {
 
 std::vector<const Def*> projs(const Def* d, size_t n) {
     std::vector<const Def*> res;
-    for (size_t i = 0; i != n; ++i) {
+    for (size_t i = 0; i != n; ++i)
         if (auto pack = d->isa<Pack>(); pack && n == 1)
             res.push_back(pack->has_var() ? pack->reduce(d->world().lit_idx(1, 0)) : pack->body());
         else
             res.push_back(n == 1 ? d : d->proj(n, i));
-    }
     return res;
 }
 
@@ -170,10 +169,17 @@ private:
             } else if (auto bc = Axm::isa<tensor::broadcast_in_dim>(in.tensor)) {
                 auto [s_in, s_out, input, index] = bc->args<4>();
                 auto r                           = lit(bc->decurry()->arg()->proj(3, 1));
+                auto from                        = nats(s_in, r);
+                auto at                          = nats(index, r);
                 std::vector<Lin> rows;
-                for (auto i : nats(index, r))
-                    rows.push_back(in.rows[i]);
-                in = {input, nats(s_in, r), std::move(rows), {}};
+                std::vector<u64> pad;
+                for (size_t i = 0; i != r; ++i) {
+                    if (from[i] != in.shape[at[i]])
+                        throw Violation{"a `broadcast_in_dim` that stretches an axis of extent 1 is not bridged"};
+                    rows.push_back(in.rows[at[i]]);
+                    if (!in.pad.empty()) pad.push_back(in.pad[at[i]]);
+                }
+                in = {input, std::move(from), std::move(rows), std::move(pad)};
             } else {
                 return in;
             }
@@ -189,7 +195,8 @@ private:
     }
 
     /// One loop nest over `bounds`, whose loops `outs` are the axes of the result, in order, and the others reduce.
-    size_t node(const std::vector<u64>& bounds, const std::vector<size_t>& outs, std::vector<In> ins, const Def* f, u64 comb) {
+    size_t
+    node(const std::vector<u64>& bounds, const std::vector<size_t>& outs, std::vector<In> ins, const Def* f, u64 comb) {
         if (ins.size() > 3) throw Violation{"an operation reads more than three tensors"};
         for (auto& in : ins) {
             if (!in.v) in = direct(std::move(in));
@@ -225,8 +232,9 @@ private:
             if (fresh_[vs[i]]) {
                 auto& dims = spec.vals[vs[i]].dims;
                 for (size_t j = 0; j != in.shape.size(); ++j) {
-                    auto d    = in.rows[j].dim();
-                    bool take = d && spec.ext[axes[*d]] == in.shape[j] && std::ranges::find(dims, axes[*d]) == dims.end();
+                    auto d = in.rows[j].dim();
+                    bool take
+                        = d && spec.ext[axes[*d]] == in.shape[j] && std::ranges::find(dims, axes[*d]) == dims.end();
                     dims.push_back(take ? axes[*d] : axis(in.shape[j]));
                 }
                 fresh_[vs[i]] = false;
@@ -259,7 +267,8 @@ private:
         auto types = shape->callee()->as<App>();
         auto count = types->callee()->as<App>();
         auto nis   = lit(count->arg()->proj(2, 0));
-        if (lit(count->arg()->proj(2, 1)) != 0) throw Violation{"a `map_reduce_post` with epilogue inputs is not bridged yet"};
+        if (lit(count->arg()->proj(2, 1)) != 0)
+            throw Violation{"a `map_reduce_post` with epilogue inputs is not bridged yet"};
         auto ro = lit(types->arg()->proj(5, 2)), rn = lit(types->arg()->proj(5, 3));
         auto f    = fold->arg()->proj(3, 0)->isa<App>();
         auto axm  = f ? std::get<0>(Axm::get(f)) : nullptr;
@@ -273,11 +282,14 @@ private:
                 comb = 1;
             else if (!is(math::arith::add))
                 throw Violation{std::format("a reduction by `{}` is not bridged; only sums and maxima", by)};
+            neutral(fold->arg()->proj(3, 1), comb);
             each = h;
         } else if (!axm || axm->base() != Annex::base<tensor::map_of>() || ro != rn) {
-            throw Violation{std::format("the fold `{}` of a `map_reduce_post` is neither `map_of` nor `fold_of`", fold->arg()->proj(3, 0))};
+            throw Violation{std::format("the fold `{}` of a `map_reduce_post` is neither `map_of` nor `fold_of`",
+                                        fold->arg()->proj(3, 0))};
         }
-        if (auto post = std::get<0>(Axm::get(fold->arg()->proj(3, 2))); !post || post->base() != Annex::base<tensor::id>())
+        if (auto post = std::get<0>(Axm::get(fold->arg()->proj(3, 2)));
+            !post || post->base() != Annex::base<tensor::id>())
             throw Violation{"a `map_reduce_post` with an epilogue is not bridged yet"};
         std::vector<size_t> outs;
         for (const auto& row : rows(out->arg(), ro)) {
@@ -309,6 +321,23 @@ private:
         return node(bounds, r, std::move(ins), f, 0);
     }
 
+    /// `sched`'s sums start at 0 and its maxima at -∞.
+    static void neutral(const Def* init, u64 comb) {
+        auto bits = Lit::isa(init);
+        bool ok   = bits && (comb == 0 ? (*bits & 0x7fffffffu) == 0 : *bits == 0xff800000u);
+        if (!ok) throw Violation{std::format("a reduction that starts at `{}` is not bridged", init)};
+    }
+
+    /// The multiplication of a ring whose addition is the sum `sched` contracts with.
+    static const Def* times(const Def* ring) {
+        auto [_, zero, add, mul] = ring->projs<4>();
+        auto op                  = std::get<0>(Axm::get(add));
+        if (!op || op->flags() != flags_t(math::arith::add))
+            throw Violation{std::format("a contraction over a ring with the addition `{}` is not bridged", add)};
+        neutral(zero, 0);
+        return mul;
+    }
+
     size_t conv(const App* xw, bool grouped) {
         auto window = xw->callee()->as<App>();
         auto sizes  = window->callee()->as<App>();
@@ -318,11 +347,12 @@ private:
         auto kh = sz[grouped ? 6 : 5], kw = sz[grouped ? 7 : 6];
         auto params = projs(window->arg(), grouped ? 4 : 3);
         auto groups = grouped ? lit(params[0]) : 1;
-        auto stride = nats(params[grouped ? 1 : 0], 2), dil = nats(params[grouped ? 2 : 1], 2), pad = nats(params[grouped ? 3 : 2], 2);
+        auto stride = nats(params[grouped ? 1 : 0], 2), dil = nats(params[grouped ? 2 : 1], 2),
+             pad       = nats(params[grouped ? 3 : 2], 2);
         bool depthwise = groups == cin && cin == cout && ci == 1;
         if (groups != 1 && !depthwise) throw Violation{"a grouped convolution is bridged only when it is depthwise"};
-        auto oh = (h + 2 * pad[0] - (dil[0] * (kh - 1) + 1)) / stride[0] + 1;
-        auto ow = (w + 2 * pad[1] - (dil[1] * (kw - 1) + 1)) / stride[1] + 1;
+        auto oh      = (h + 2 * pad[0] - (dil[0] * (kh - 1) + 1)) / stride[0] + 1;
+        auto ow      = (w + 2 * pad[1] - (dil[1] * (kw - 1) + 1)) / stride[1] + 1;
         auto [x, wt] = xw->arg()->projs<2>();
         Lin b{{{0, 1}}, 0}, co{{{1, 1}}, 0}, c{{{4, 1}}, 0}, r{{{5, 1}}, 0}, q{{{6, 1}}, 0};
         Lin ih{{{2, Int(stride[0])}, {5, Int(dil[0])}}, 0}, iw{{{3, Int(stride[1])}, {6, Int(dil[1])}}, 0};
@@ -331,30 +361,33 @@ private:
             // A value of its own, so that a schedule can keep the padded rows and the window reads them without a test.
             Lin i0{{{0, 1}}, 0}, i1{{{1, 1}}, 0}, i2{{{2, 1}}, 0}, i3{{{3, 1}}, 0};
             auto ph = h + 2 * pad[0], pw = w + 2 * pad[1];
-            auto v  = node({n, cin, ph, pw}, 4, {In{x, {n, cin, h, w}, {i0, i1, i2, i3}, {0, 0, pad[0], pad[1]}}}, nullptr, 0);
-            in      = In{nullptr, {n, cin, ph, pw}, {b, depthwise ? co : c, ih, iw}, {}, v};
+            auto v = node({n, cin, ph, pw}, 4, {In{x, {n, cin, h, w}, {i0, i1, i2, i3}, {0, 0, pad[0], pad[1]}}},
+                          nullptr, 0);
+            in     = In{nullptr, {n, cin, ph, pw}, {b, depthwise ? co : c, ih, iw}, {}, v};
         }
-        return node({n, cout, oh, ow, ci, kh, kw}, 4, {in, In{wt, {cout, ci, kh, kw}, {co, c, r, q}, {}}}, ring->proj(4, 3), 0);
+        return node({n, cout, oh, ow, ci, kh, kw}, 4, {in, In{wt, {cout, ci, kh, kw}, {co, c, r, q}, {}}}, times(ring),
+                    0);
     }
 
     size_t product(const App* ab) {
-        auto dims     = ab->callee()->as<App>();
-        auto ring     = dims->callee()->as<App>()->arg();
+        auto dims      = ab->callee()->as<App>();
+        auto ring      = dims->callee()->as<App>()->arg();
         auto [m, k, l] = dims->arg()->projs<3>([](const Def* d) { return lit(d); });
-        auto [a, b]   = ab->arg()->projs<2>();
+        auto [a, b]    = ab->arg()->projs<2>();
         Lin i{{{0, 1}}, 0}, j{{{1, 1}}, 0}, r{{{2, 1}}, 0};
-        return node({m, l, k}, 2, {In{a, {m, k}, {i, r}}, In{b, {k, l}, {r, j}}}, ring->proj(4, 3), 0);
+        return node({m, l, k}, 2, {In{a, {m, k}, {i, r}}, In{b, {k, l}, {r, j}}}, times(ring), 0);
     }
 
     size_t dot(const App* ab) {
-        auto shapes = ab->callee()->as<App>();
-        auto axes   = shapes->callee()->as<App>();
-        auto counts = axes->callee()->as<App>();
-        auto ranks  = counts->callee()->as<App>();
-        auto ring   = ranks->callee()->as<App>()->arg();
+        auto shapes   = ab->callee()->as<App>();
+        auto axes     = shapes->callee()->as<App>();
+        auto counts   = axes->callee()->as<App>();
+        auto ranks    = counts->callee()->as<App>();
+        auto ring     = ranks->callee()->as<App>()->arg();
         auto [r1, r2] = ranks->arg()->projs<2>([](const Def* d) { return lit(d); });
         auto [nc, nb] = counts->arg()->projs<2>([](const Def* d) { return lit(d); });
-        if (nc != 1 || nb != 0) throw Violation{"only a `dot_product` that contracts one axis and batches none is bridged yet"};
+        if (nc != 1 || nb != 0)
+            throw Violation{"only a `dot_product` that contracts one axis and batches none is bridged yet"};
         auto c1 = lit(axes->arg()->proj(4, 0)), c2 = lit(axes->arg()->proj(4, 1));
         auto s1 = nats(shapes->arg()->proj(2, 0), r1), s2 = nats(shapes->arg()->proj(2, 1), r2);
         auto [a, b] = ab->arg()->projs<2>();
@@ -370,7 +403,7 @@ private:
             if (p != c2) bounds.push_back(s2[p]);
         }
         bounds.push_back(s1[c1]);
-        return node(bounds, red, {ia, ib}, ring->proj(4, 3), 0);
+        return node(bounds, red, {ia, ib}, times(ring), 0);
     }
 
     World& w_;
@@ -420,7 +453,8 @@ public:
         for (auto o : s.outs)
             outs.push_back(w_.lit_idx(v_, o));
         auto f = w_.app(w_.app(w_.annex<sched::spec>(), vx_), w_.lit_nat(outs.size()));
-        return w_.app(f, {list(w_.type_nat(), ext), list(w_.app(w_.annex<sched::Val>(), vx_), vals), list(w_.type_idx(v_), outs)});
+        return w_.app(f, {list(w_.type_nat(), ext), list(w_.app(w_.annex<sched::Val>(), vx_), vals),
+                          list(w_.type_idx(v_), outs)});
     }
 
 private:
@@ -443,7 +477,8 @@ private:
             for (auto t : c.terms)
                 terms.push_back(w_.app(w_.app(w_.annex<sched::term>(), x_), {w_.lit_idx(xn_, t.d), w_.lit_nat(t.c)}));
             auto f = w_.app(w_.app(w_.annex<sched::cut>(), x_), w_.lit_nat(terms.size()));
-            cuts.push_back(w_.app(f, {list(w_.app(w_.annex<sched::Term>(), x_), terms), w_.lit_nat(c.shift), w_.lit_nat(c.den)}));
+            cuts.push_back(
+                w_.app(f, {list(w_.app(w_.annex<sched::Term>(), x_), terms), w_.lit_nat(c.shift), w_.lit_nat(c.den)}));
         }
         auto idx = list(w_.app(w_.annex<sched::Cut>(), x_), cuts);
         if (a.pad) {
@@ -458,13 +493,15 @@ private:
     }
 
     const Def* val(const ir::Val& v) {
-        if (v.input) return w_.app(w_.app(w_.app(w_.annex<sched::input>(), vx_), w_.lit_nat(v.dims.size())), axes(v.dims));
+        if (v.input)
+            return w_.app(w_.app(w_.app(w_.annex<sched::input>(), vx_), w_.lit_nat(v.dims.size())), axes(v.dims));
         DefVec reads;
         for (const auto& a : v.reads)
             reads.push_back(access(a));
         auto sizes = w_.tuple({w_.lit_nat(v.dims.size()), w_.lit_nat(reads.size()), w_.lit_nat(v.red.size())});
         auto f     = w_.app(w_.app(w_.annex<sched::call>(), vx_), sizes);
-        return w_.app(f, {axes(v.dims), v.fn, list(w_.app(w_.annex<sched::Access>(), vx_), reads), axes(v.red), w_.lit_nat(v.comb)});
+        return w_.app(f, {axes(v.dims), v.fn, list(w_.app(w_.annex<sched::Access>(), vx_), reads), axes(v.red),
+                          w_.lit_nat(v.comb)});
     }
 
     World& w_;
