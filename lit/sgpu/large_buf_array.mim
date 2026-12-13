@@ -1,0 +1,61 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu -X sched:math=fast %s -p nvptx -X nvptx:sm=80 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: llvm-as %t.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+
+// P0-4 regression: multi-layer host emission with >= 9 parameters (> 32 total buffers -> mutable Pack in ll.h).
+// HOST: define void @run_chain(
+// HOST: cuLaunchKernel_ptsz(
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (21, 9);
+let Val = sched.Val (21, 9);
+let Acc = sched.Access (21, 9);
+let (m, k0, k1, k2, k3, k4, k5, k6, n) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let (vx, vw1, vt1, vc1, vw2, vt2, vc2, vw3, vt3, vc3, vw4, vt4, vc4, vw5, vt5, vc5, vw6, vt6, vc6, vw7, vy) =
+    (0_21, 1_21, 2_21, 3_21, 4_21, 5_21, 6_21, 7_21, 8_21, 9_21, 10_21, 11_21, 12_21, 13_21, 14_21, 15_21, 16_21, 17_21, 18_21, 19_21, 20_21);
+let none = sched.list @0 @(Idx 9) ();
+let acc = λ (v: Idx 21, a b: Idx 9): Acc = sched.access (v, sched.list (sched.ax a, sched.ax b));
+let d_x: Val = sched.input (sched.list (m, k0));
+let mk_w = λ (a b: Idx 9): Val = sched.input (sched.list (a, b));
+let mk_t = λ (p w: Idx 21, ka kb: Idx 9): Val = sched.compute (sched.list (m, kb), sched.ops.mul, sched.list (acc (p, m, ka), acc (w, ka, kb)), sched.one ka, sched.combs.sum);
+let mk_c = λ (t: Idx 21, kb: Idx 9): Val = sched.compute (sched.list (m, kb), sched.ops.relu, sched.one (acc (t, m, kb)), none, sched.combs.sum);
+let sp = sched.spec (
+    sched.list (64, 16, 16, 16, 16, 16, 16, 16, 4),
+    sched.list (
+        d_x,
+        mk_w (k0, k1), mk_t (vx,  vw1, k0, k1), mk_c (vt1, k1),
+        mk_w (k1, k2), mk_t (vc1, vw2, k1, k2), mk_c (vt2, k2),
+        mk_w (k2, k3), mk_t (vc2, vw3, k2, k3), mk_c (vt3, k3),
+        mk_w (k3, k4), mk_t (vc3, vw4, k3, k4), mk_c (vt4, k4),
+        mk_w (k4, k5), mk_t (vc4, vw5, k4, k5), mk_c (vt5, k5),
+        mk_w (k5, k6), mk_t (vc5, vw6, k5, k6), mk_c (vt6, k6),
+        mk_w (k6, n),  mk_t (vc6, vw7, k6, n)),
+    sched.one vy);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let T2 = λ (x z: Idx 9, sx sz: Nat): sched.Part 9 = sched.tiles (sched.list (sched.tile (x, sched.lit sx), sched.tile (z, sched.lit sz)));
+let layer = λ (t c: Idx 21, ka kb: Idx 9): S =
+    sched.keep (sched.one c, sched.sm80.global,
+        sched.over (T2 (m, kb, 16, 16), sched.par (cta, sched.auto),
+            sched.over (T2 (m, kb, 1, 1), sched.par (lane, sched.auto),
+                sched.block (sched.list (sched.reduce (t, sched.sm80.reg, ka, sched.lit 4, 0), sched.atom (0, c))))));
+let last: S =
+    sched.over (T2 (m, n, 16, 4), sched.par (cta, sched.auto),
+        sched.over (T2 (m, n, 1, 1), sched.par (lane, sched.auto),
+            sched.reduce (vy, sched.sm80.reg, k6, sched.lit 4, 0)));
+let chain: S = sched.block (sched.list (
+    layer (vt1, vc1, k0, k1),
+    layer (vt2, vc2, k1, k2),
+    layer (vt3, vc3, k2, k3),
+    layer (vt4, vc4, k3, k4),
+    layer (vt5, vc5, k4, k5),
+    layer (vt6, vc6, k5, k6),
+    last));
+
+extern fun run_chain (m0: mem.M 0, px pw1 pw2 pw3 pw4 pw5 pw6 pw7 py: sched.Flat): mem.M 0 =
+    return (sgpu.exec (sched.lower (sp, chain, 0, ()), 64) (m0, (px, pw1, pw2, pw3, pw4, pw5, pw6, pw7, py)));

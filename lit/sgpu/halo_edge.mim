@@ -1,0 +1,46 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu -X sched:math=fast %s -p nvptx -X nvptx:sm=80 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+
+// P0-3 regression: non-divisible PW->DW halo fusion (20x20, tile 16 -> edge tile 4) without register alloca/rel corruption.
+// HOST: define i64 @valid()
+// HOST: ret i64 1
+// DEV: define ptx_kernel void @kernel_
+// DEV-NOT: alloca [
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (6, 8);
+let Val = sched.Val (6, 8);
+let Acc = sched.Access (6, 8);
+let (h, w, ci, cm, kh, kw, oh, ow) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let (x, w1, e, r, dw, y) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let none = sched.list @0 @(Idx 8) ();
+
+let vx: Val  = sched.input (sched.list (h, w, ci));
+let vw1: Val = sched.input (sched.list (cm, ci));
+let vdw: Val = sched.input (sched.list (kh, kw, cm));
+let ax: Acc  = sched.access (x, sched.list (sched.ax h, sched.ax w, sched.ax ci));
+let aw1: Acc = sched.access (w1, sched.list (sched.ax cm, sched.ax ci));
+let ae: Acc  = sched.access (e, sched.list (sched.ax h, sched.ax w, sched.ax cm));
+let ar: Acc  = sched.padded (r, sched.list (sched.ax_sum (oh, kh), sched.ax_sum (ow, kw), sched.ax cm), sched.list (1, 1, 0));
+let adw: Acc = sched.access (dw, sched.list (sched.ax kh, sched.ax kw, sched.ax cm));
+let ve: Val  = sched.compute (sched.list (h, w, cm), sched.ops.mul, sched.list (ax, aw1), sched.one ci, sched.combs.sum);
+let vr: Val  = sched.compute (sched.list (h, w, cm), sched.ops.relu, sched.one ae, none, sched.combs.sum);
+let vy: Val  = sched.compute (sched.list (oh, ow, cm), sched.ops.mul, sched.list (ar, adw), sched.list (kh, kw), sched.combs.sum);
+let sp = sched.spec (sched.list (20, 20, 8, 8, 3, 3, 20, 20), sched.list (vx, vw1, ve, vr, vdw, vy), sched.one y);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let pw_tile: S = sched.over (sched.tiles (sched.list (sched.tile (h, sched.lit 1), sched.tile (w, sched.lit 1), sched.tile (cm, sched.lit 1))),
+    sched.par (lane, sched.auto), sched.reduce (e, sched.sm80.reg, ci, sched.lit 4, 0));
+let dw_tile: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.lit 1), sched.tile (ow, sched.lit 1), sched.tile (cm, sched.lit 1))),
+    sched.par (lane, sched.auto), sched.reduce (y, sched.sm80.reg, kh, sched.lit 1, 0));
+let mb_halo: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.lit 16), sched.tile (ow, sched.lit 16), sched.tile (cm, sched.lit 4))),
+    sched.par (cta, sched.auto), sched.block (sched.list (sched.keep (sched.one e, sched.sm80.smem, pw_tile), dw_tile)));
+
+extern fun valid (): Nat = return (sched.replay (sp, mb_halo, 0, ()));
+extern fun run_halo (m0: mem.M 0, px pw1 pdw py: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (sp, mb_halo, 0, ()), 128) (m0, (px, pw1, pdw, py)));

@@ -445,8 +445,9 @@ TEST_CASE("sched L: SMEM RAW/WAR/WAW hazards and CTA thread-count / wraparound c
 
     // 4. Register wraparound when CTA thread count is smaller than the number of register executors.
     {
+        // 4a. Collective fragment buffer (`execs = 32`) exceeding CTA thread count.
         Prog p;
-        p.bufs = {{64, std::nullopt, 1}};
+        p.bufs = {{64, std::nullopt, 1, 32}};
         p.vars = 1;
         Stmt launch;
         launch.k      = StK::For;
@@ -462,6 +463,14 @@ TEST_CASE("sched L: SMEM RAW/WAR/WAW hazards and CTA thread-count / wraparound c
             run(spec, p, {});
         } catch (const Violation& v) { what = v.what; }
         CHECK(what.find("exceeding CTA's 48 threads") != std::string::npos);
+
+        // 4b. Lane-dealt buffer (`execs = 0`) that cannot stripe evenly across CTA threads (`64 % 48 != 0`).
+        p.bufs[0].execs = 0;
+        what.clear();
+        try {
+            run(spec, p, {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("cannot stripe evenly across 48 threads") != std::string::npos);
     }
 }
 
@@ -1515,4 +1524,74 @@ TEST_CASE("sched lift: SoftmaxInplacePlan single source of truth") {
     CHECK_FALSE(analyze_softmax_inplace(&short_rule, 4, [](size_t) { return false; }, [](size_t, bool) { return true; }).active);
     CHECK_FALSE(analyze_softmax_inplace(&fa_rule, 6, [](size_t) { return false; }, [](size_t, bool) { return true; }).active);
     CHECK_FALSE(analyze_softmax_inplace(&fa_rule, 4, [](size_t) { return false; }, [](size_t, bool) { return false; }).active);
+}
+
+TEST_CASE("sched P0 regressions: multi-tile lane carry striping and non-divisible halo edge flush") {
+    auto par_over = [](std::vector<Tile> ts, u64 at, u64 at_n, NodeP body, u64 nt = 0) {
+        auto n       = over(std::move(ts), std::move(body), true);
+        n->at        = at;
+        n->at_n      = at_n;
+        n->par_units = nt ? lit(nt) : Size{sched::Size_ctor::Auto, 0, 0};
+        return n;
+    };
+    auto carry_reg = [](std::vector<size_t> vs, size_t axis) {
+        auto n = carry(std::move(vs), axis);
+        n->mem = 0;
+        return n;
+    };
+
+    // 1. P0-1 & P0-2: Multi-tile per-thread lane-dealt register carry (`8x8x16 = 1024` tiles across 128 and 64 threads).
+    {
+        // y[8, 8, 16] = sum_{cm in 0..8} d[8, 8, 8] * w[16, 8]
+        Spec s{
+            {8, 8, 8, 16}, // 0:oh, 1:ow, 2:cm, 3:co
+            {
+                input({0, 1, 2}),                                                                  // 0: d
+                input({3, 2}),                                                                     // 1: w
+                compute({0, 1, 3}, 1, {{0, {ax(0), ax(1), ax(2)}}, {1, {ax(3), ax(2)}}}, {2}, 0), // 2: y
+            },
+            {2},
+        };
+        auto pw_tile = par_over({{0, lit(1)}, {1, lit(1)}, {3, lit(1)}}, 2, 1,
+                                block(carry_reg({2}, 2), over({{2, lit(4)}}, atom(2))));
+        auto step_cm = over({{2, lit(4)}}, std::move(pw_tile));
+        auto root    = par_over({{0, lit(8)}, {1, lit(8)}, {3, lit(16)}}, 1, 1,
+                                block(carry_reg({2}, 2), std::move(step_cm)));
+        auto prog = lower(s, *root, {});
+        CHECK(required_nt(prog) == 0);
+        CHECK_NOTHROW(verify(prog, sm80_target(), 128));
+        CHECK_NOTHROW(verify(prog, sm80_target(), 64));
+        CHECK_THROWS_AS(verify(prog, sm80_target(), 100), Violation);
+        CHECK(replay(s, *root, {}) == 1);
+    }
+
+    // 2. P0-3: Non-divisible PW->DW halo (`20x20`, tile 16 -> edge tile 4) keeps register flush `For.lo` free of `Max`.
+    {
+        // e[h, w, cm] = sum_ci x[h, w, ci] * w1[cm, ci], y[oh, ow, cm] = sum_{kh,kw} e[oh+kh-1, ow+kw-1, cm] * dw[kh, kw, cm]
+        Spec s{
+            {20, 20, 4, 4, 3, 3, 20, 20}, // 0:h, 1:w, 2:ci, 3:cm, 4:kh, 5:kw, 6:oh, 7:ow
+            {
+                input({0, 1, 2}),                                                                    // 0: x
+                input({3, 2}),                                                                       // 1: w1
+                compute({0, 1, 3}, 1, {{0, {ax(0), ax(1), ax(2)}}, {1, {ax(3), ax(2)}}}, {2}, 0),   // 2: e
+                input({4, 5, 3}),                                                                    // 3: dw
+                compute({6, 7, 3}, 1,
+                        {{2, {Cut{{{6, 1}, {4, 1}}, 0, 1}, Cut{{{7, 1}, {5, 1}}, 0, 1}, ax(3)}, {1, 1, 0}, true},
+                         {3, {ax(4), ax(5), ax(3)}}},
+                        {4, 5}, 0), // 4: y
+            },
+            {4},
+        };
+        auto pw_tile = par_over({{0, lit(1)}, {1, lit(1)}, {3, lit(1)}}, 2, 1,
+                                block(carry_reg({2}, 2), over({{2, lit(4)}}, atom(2))));
+        auto keep_e = keep({2}, std::move(pw_tile));
+        keep_e->mem = 1;
+        auto dw_tile = par_over({{6, lit(1)}, {7, lit(1)}, {3, lit(1)}}, 2, 1,
+                                block(carry_reg({4}, 4), over({{4, lit(1)}, {5, lit(1)}}, atom(4))));
+        auto root = par_over({{6, lit(16)}, {7, lit(16)}, {3, lit(4)}}, 1, 1,
+                             block(std::move(keep_e), std::move(dw_tile)));
+        auto prog = lower(s, *root, {});
+        CHECK_NOTHROW(verify(prog, sm80_target(), 128));
+        CHECK(replay(s, *root, {}) == 1);
+    }
 }

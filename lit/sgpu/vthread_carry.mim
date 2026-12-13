@@ -1,0 +1,40 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu -X sched:math=fast %s -p nvptx -X nvptx:sm=80 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+
+// P0-1/P0-2 regression: multi-tile per-thread lane-dealt register carry (1024 tiles across 128 threads = 8 regs/thread).
+// HOST-LABEL: define void @run_vthread(
+// HOST: cuLaunchKernel_ptsz(ptr {{.*}}, i32 4, i32 1, i32 1, i32 128,
+// HOST-LABEL: define i64 @valid()
+// HOST: ret i64 1
+// DEV: define ptx_kernel void @kernel_
+// DEV-NOT: alloca [
+// DEV-COUNT-8: store float {{.*}}, float addrspace(1)*
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (3, 4);
+let Val = sched.Val (3, 4);
+let Acc = sched.Access (3, 4);
+let (oh, ow, cm, co) = (0_4, 1_4, 2_4, 3_4);
+let (d, w, y) = (0_3, 1_3, 2_3);
+let vd: Val = sched.input (sched.list (oh, ow, cm));
+let vw: Val = sched.input (sched.list (co, cm));
+let ad: Acc = sched.access (d, sched.list (sched.ax oh, sched.ax ow, sched.ax cm));
+let aw: Acc = sched.access (w, sched.list (sched.ax co, sched.ax cm));
+let vy: Val = sched.compute (sched.list (oh, ow, co), sched.ops.mul, sched.list (ad, aw), sched.one cm, sched.combs.sum);
+let sp = sched.spec (sched.list (16, 16, 16, 16), sched.list (vd, vw, vy), sched.one y);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let pw_tile: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.lit 1), sched.tile (ow, sched.lit 1), sched.tile (co, sched.lit 1))),
+    sched.par (lane, sched.auto), sched.reduce (y, sched.sm80.reg, cm, sched.lit 8, 0));
+let step_cm: S = sched.over (sched.tiles (sched.one (sched.tile (cm, sched.lit 8))), sched.seq, pw_tile);
+let fused: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.lit 8), sched.tile (ow, sched.lit 8), sched.tile (co, sched.lit 16))),
+    sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one y, sched.sm80.reg, cm), step_cm)));
+
+extern fun valid (): Nat = return (sched.replay (sp, fused, 0, ()));
+extern fun run_vthread (m0: mem.M 0, pd pw py: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (sp, fused, 0, ()), 128) (m0, (pd, pw, py)));

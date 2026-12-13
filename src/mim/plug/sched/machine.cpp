@@ -239,7 +239,13 @@ struct Machine {
         if (i < 0 || i >= cap)
             throw Violation{std::format("the loop program accesses buffer {} at {} of {}", buf, i, cap)};
         if (prog.bufs[buf].own != 0 || space[buf] == Space::Reg) {
-            auto t  = accessor(buf, i);
+            auto t = accessor(buf, i);
+            if (kernel && cta_nt > 0 && prog.bufs[buf].own > 0 && prog.bufs[buf].execs == 0
+                && prog.bufs[buf].cells > cta_nt * prog.bufs[buf].own) {
+                if (t.lo < 0 || t.hi - t.lo != 1 || (i / prog.bufs[buf].own) % cta_nt != t.lo)
+                    throw Violation{std::format("{} accessed striped register cell {} of buffer {} (expected thread {})",
+                                                show(t), i, buf, (i / prog.bufs[buf].own) % cta_nt)};
+            }
             auto& h = held[buf][size_t(i)];
             if (read && !t.within(h))
                 throw Violation{
@@ -300,9 +306,15 @@ struct Machine {
                 space[b] = Space::Reg;
             else
                 space[b] = Space::Shared;
-            if (kernel && cta_nt > 0 && info.own > 0 && info.cells > cta_nt * info.own)
-                throw Violation{std::format("buffer {} needs {} executors of {} cells, exceeding CTA's {} threads", b,
-                                            (info.cells + info.own - 1) / info.own, info.own, cta_nt)};
+            if (kernel && cta_nt > 0 && info.own > 0) {
+                if (info.execs > 1 && info.cells > cta_nt * info.own)
+                    throw Violation{std::format("buffer {} needs {} executors of {} cells, exceeding CTA's {} threads", b,
+                                                (info.cells + info.own - 1) / info.own, info.own, cta_nt)};
+                if (info.execs == 0 && info.cells > cta_nt * info.own && info.cells % (cta_nt * info.own) != 0)
+                    throw Violation{std::format(
+                        "lane-dealt buffer {} ({} tiles of {}) cannot stripe evenly across {} threads", b,
+                        info.cells / info.own, info.own, cta_nt)};
+            }
             if (!structural) bufs[b].assign(size_t(info.cells), std::numeric_limits<double>::quiet_NaN());
             if (space[b] == Space::Reg) held[b].assign(size_t(info.cells), Team{});
             if (space[b] == Space::Shared) sync[b].assign(size_t(info.cells), CellSync{});
@@ -589,7 +601,7 @@ u64 declared_nt(const Prog& prog, const TargetSpec& target) {
 u64 required_nt(const Prog& prog) {
     u64 need = 0;
     for (const auto& b : prog.bufs)
-        if (b.own > 0) need = std::max(need, u64((b.cells + b.own - 1) / b.own));
+        if (b.own > 0 && b.execs > 1) need = std::max(need, u64((b.cells + b.own - 1) / b.own));
     return need;
 }
 
