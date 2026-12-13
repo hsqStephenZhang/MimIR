@@ -613,3 +613,37 @@ TEST_CASE("sched math_spec: online softmax masked tile, Welford F32 merge, compa
             CHECK(replay(s, *root, {}, ms) == 1);
     }
 }
+
+TEST_CASE("sched L: swizzle layout lowers ExK::Xor and agrees with GEMM specification") {
+    constexpr u64 Swizzle = u64(1) << 21;
+    std::function<bool(const Ex&)> has_xor = [&](const Ex& e) {
+        if (!e) return false;
+        if (e->k == ExK::Xor) return true;
+        return has_xor(e->a) || has_xor(e->b);
+    };
+    std::function<bool(const std::vector<Stmt>&)> stmts_have_xor = [&](const std::vector<Stmt>& ss) {
+        for (const auto& s : ss) {
+            if (s.k == StK::Store && has_xor(s.idx)) return true;
+            if (stmts_have_xor(s.body)) return true;
+        }
+        return false;
+    };
+
+    for (u64 bk : {u64(16), u64(32), u64(64)}) {
+        auto spec = gemm(16, 16, bk);
+        auto ka   = keep({0}, atom(0));
+        ka->lay   = Swizzle;
+        auto kb   = keep({1}, atom(1));
+        kb->lay   = Swizzle;
+        auto root = over({{0, lit(16)}, {1, lit(16)}},
+                         block(carry(2, 2), over({{2, lit(bk)}}, block(std::move(ka), std::move(kb), atom(2)))));
+        auto prog = lower(spec, *root, {});
+        CHECK(stmts_have_xor(prog.body));
+
+        auto ref = evaluate(spec);
+        auto got = run(spec, prog, ref);
+        REQUIRE(got[2].size() == ref[2].size());
+        for (size_t i = 0; i != ref[2].size(); ++i)
+            CHECK(got[2][i] == doctest::Approx(ref[2][i]).epsilon(1e-6));
+    }
+}

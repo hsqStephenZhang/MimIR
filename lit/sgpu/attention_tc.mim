@@ -1,0 +1,73 @@
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:sm=86 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o %t.mim
+// RUN: %FileCheck %s --input-file=%t_dev.ll --implicit-check-not="addrspace(3) global [2048 x float]"
+
+// The two 32x64 output accumulators stay in their owning lanes.
+// Only the 32x32 scores, row statistics and FP16 panels need shared memory.
+// CHECK: addrspace(3) global [1024 x float]
+// CHECK: define ptx_kernel void @kernel
+// CHECK: call {{.*}}@llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+// CHECK-COUNT-10: call float @llvm.nvvm.shfl.sync.bfly.f32
+// CHECK: call {{.*}}@llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+// CHECK-NOT: define ptx_kernel
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (9, 5);
+let Val = sched.Val (9, 5);
+let Acc = sched.Access (9, 5);
+let (h, i, j, d, e) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let (q, k, v, s, mx, p, l, o, out) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let none = sched.list @0 @(Idx 5) ();
+
+let vq: Val  = sched.input (sched.list (h, i, d));
+let vk: Val  = sched.input (sched.list (h, d, j));
+let vv: Val  = sched.input (sched.list (h, j, e));
+let aq: Acc  = sched.access (q, sched.list (sched.ax h, sched.ax i, sched.ax d));
+let ak: Acc  = sched.access (k, sched.list (sched.ax h, sched.ax d, sched.ax j));
+let av: Acc  = sched.access (v, sched.list (sched.ax h, sched.ax j, sched.ax e));
+let as_: Acc = sched.access (s, sched.list (sched.ax h, sched.ax i, sched.ax j));
+let amx: Acc = sched.access (mx, sched.list (sched.ax h, sched.ax i));
+let ap: Acc  = sched.access (p, sched.list (sched.ax h, sched.ax i, sched.ax j));
+let al: Acc  = sched.access (l, sched.list (sched.ax h, sched.ax i));
+let ao: Acc  = sched.access (o, sched.list (sched.ax h, sched.ax i, sched.ax e));
+
+let vs: Val   = sched.compute (sched.list (h, i, j), sched.ops.mul,     sched.list (aq, ak),  sched.one d, sched.combs.sum);
+let vmx: Val  = sched.compute (sched.list (h, i),       sched.ops.id,      sched.one as_,        sched.one j, sched.combs.max);
+let vp: Val   = sched.compute (sched.list (h, i, j), sched.ops.exp_sub, sched.list (as_, amx), none,       sched.combs.sum);
+let vl: Val   = sched.compute (sched.list (h, i),       sched.ops.id,      sched.one ap,         sched.one j, sched.combs.sum);
+let vo: Val   = sched.compute (sched.list (h, i, e), sched.ops.mul,     sched.list (ap, av),  sched.one j, sched.combs.sum);
+let vout: Val = sched.compute (sched.list (h, i, e), sched.ops.div,     sched.list (ao, al),  none,        sched.combs.sum);
+
+let sp = sched.spec (sched.list (12, 256, 256, 64, 64), sched.list (vq, vk, vv, vs, vmx, vp, vl, vo, vout), sched.one out);
+let cta  = sched.view (sched.sm80.cta, 1);
+let warp = sched.view (sched.sm80.thread, 32);
+let lane = sched.view (sched.sm80.thread, 1);
+let T2 = λ (x y: Idx 5, sx sy: Nat): sched.Part 5 =
+    sched.tiles (sched.list (sched.tile (x, sched.lit sx), sched.tile (y, sched.lit sy)));
+let pack = λ (a: Idx 9, x y: Idx 5): S =
+    sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.swizzle,
+        sched.over (T2 (x, y, 1, 8), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, a)));
+let mma = λ (a: Idx 9, y z: Idx 5, wn: Nat): S =
+    sched.over (T2 (i, y, 16, wn), sched.par (warp, sched.auto),
+        sched.over (T2 (i, y, 16, 8), sched.seq,
+            sched.over (sched.tiles (sched.one (sched.tile (z, sched.lit 16))), sched.seq,
+                sched.atom (sched.sm80.mma_m16n8k16_ldm, a))));
+let row = λ (a: Idx 9): S =
+    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (warp, sched.auto), sched.atom (sched.sm80.warp_reduce_32, a));
+let score: S = sched.keep (sched.one s, sched.sm80.smem, sched.block (sched.list (
+    sched.carry (sched.one s, sched.sm80.reg, d), mma (s, j, d, 16))));
+let prob: S = sched.keep_as (sched.one p, sched.sm80.smem, sched.lays.swizzle,
+    sched.over (T2 (i, j, 1, 1), sched.par (lane, sched.auto), sched.atom (0, p)));
+let state: S = sched.carry (sched.list (mx, l), sched.sm80.smem, j);
+let acc: S = sched.carry (sched.one o, sched.sm80.reg, j);
+let chunk: S = sched.block (sched.list (pack (k, d, j), pack (v, j, e),
+    score, state, acc, row mx, prob, row l, mma (o, e, j, 32)));
+let stream: S = sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit 32))), sched.seq, chunk);
+let finish: S = sched.atom (0, out);
+let fa: S = sched.block (sched.list (sched.lift (sched.list (mx, l, o), sched.laws.online_softmax, j),
+    sched.over (T2 (h, i, 1, 32), sched.par (cta, sched.auto),
+        sched.block (sched.list (pack (q, i, d), state, acc, stream, finish)))));
+extern fun attention (m0: mem.M 0, pq pk pv pout: sched.Flat): mem.M 0 =
+    return (sgpu.exec_as (sched.lower (sp, fa, 0, ()), 128, (tt, tt, tt, tt)) (m0, (pq, pk, pv, pout)));

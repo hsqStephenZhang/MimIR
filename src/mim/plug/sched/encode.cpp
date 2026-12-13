@@ -37,6 +37,7 @@ public:
             case ExK::Sub: return bin(Ex_ctor::Sub);
             case ExK::Min: return bin(Ex_ctor::Min);
             case ExK::Max: return bin(Ex_ctor::Max);
+            case ExK::Xor: return bin(Ex_ctor::Xor);
             case ExK::Mul: return w_.inj(ex_, Ex_ctor::Mul, w_.tuple({ex(e->a), i64(e->c)}));
             case ExK::Mod: return w_.inj(ex_, Ex_ctor::Mod, w_.tuple({ex(e->a), w_.lit_nat(nat_t(e->c))}));
             case ExK::Div:

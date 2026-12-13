@@ -1,0 +1,69 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:sm=86 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+
+// FlashAttention via `sched.lift (mx, l, o) online_softmax` on GPU:
+// Streams K/V tiles of size B_c=32 across S=256 so score/prob SMEM buffers stay O(B_r * B_c) = [128 x float] instead of O(B_r * S).
+// HOST: define i64 @valid()
+// HOST: ret i64 1
+// DEV: addrspace(3) global [128 x float]
+// DEV-COUNT-1: define ptx_kernel void @kernel
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (9, 4);
+let Val = sched.Val (9, 4);
+let Acc = sched.Access (9, 4);
+let (i, j, d, e) = (0_4, 1_4, 2_4, 3_4);
+let (q, k, v, s, mx, p, l, o, out) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let none = sched.list @0 @(Idx 4) ();
+
+let vq: Val  = sched.input (sched.list (i, d));
+let vk: Val  = sched.input (sched.list (j, d));
+let vv: Val  = sched.input (sched.list (j, e));
+let aq: Acc  = sched.access (q, sched.list (sched.ax i, sched.ax d));
+let ak: Acc  = sched.access (k, sched.list (sched.ax j, sched.ax d));
+let av: Acc  = sched.access (v, sched.list (sched.ax j, sched.ax e));
+let as_: Acc = sched.access (s, sched.list (sched.ax i, sched.ax j));
+let amx: Acc = sched.access (mx, sched.one (sched.ax i));
+let ap: Acc  = sched.access (p, sched.list (sched.ax i, sched.ax j));
+let al: Acc  = sched.access (l, sched.one (sched.ax i));
+let ao: Acc  = sched.access (o, sched.list (sched.ax i, sched.ax e));
+
+let vs: Val   = sched.compute (sched.list (i, j), sched.ops.mul,     sched.list (aq, ak),  sched.one d, sched.combs.sum);
+let vmx: Val  = sched.compute (sched.one i,       sched.ops.id,      sched.one as_,        sched.one j, sched.combs.max);
+let vp: Val   = sched.compute (sched.list (i, j), sched.ops.exp_sub, sched.list (as_, amx), none,       sched.combs.sum);
+let vl: Val   = sched.compute (sched.one i,       sched.ops.id,      sched.one ap,         sched.one j, sched.combs.sum);
+let vo: Val   = sched.compute (sched.list (i, e), sched.ops.mul,     sched.list (ap, av),  sched.one j, sched.combs.sum);
+let vout: Val = sched.compute (sched.list (i, e), sched.ops.div,     sched.list (ao, al),  none,        sched.combs.sum);
+
+let sp_of = λ (ni nj nd ne: Nat): sched.Spec (9, 4) =
+    sched.spec (sched.list (ni, nj, nd, ne), sched.list (vq, vk, vv, vs, vmx, vp, vl, vo, vout), sched.one out);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+let comp_s: S   = sched.over (sched.tiles (sched.list (sched.tile (i, sched.lit 1), sched.tile (j, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, s));
+let comp_mx: S  = sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, mx));
+let comp_p: S   = sched.over (sched.tiles (sched.list (sched.tile (i, sched.lit 1), sched.tile (j, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, p));
+let comp_l: S   = sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, l));
+let comp_o: S   = sched.over (sched.tiles (sched.list (sched.tile (i, sched.lit 1), sched.tile (e, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, o));
+let comp_out: S = sched.over (sched.tiles (sched.list (sched.tile (i, sched.lit 1), sched.tile (e, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, out));
+
+let online: S = sched.lift (sched.list (mx, l, o), sched.laws.online_softmax, j);
+let state_s: S = sched.carry (sched.list (mx, l, o), sched.sm80.smem, j);
+let j_tile: S = sched.block (sched.list (
+    sched.keep (sched.one s, sched.sm80.smem, comp_s),
+    state_s, comp_mx,
+    sched.keep (sched.one p, sched.sm80.smem, comp_p),
+    comp_l, comp_o));
+let stream_j: S = sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit 32))), sched.seq, j_tile);
+let fa_online: S = sched.block (sched.list (
+    online,
+    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 4))), sched.par (cta, sched.auto),
+        sched.block (sched.list (state_s, stream_j, comp_out)))));
+
+extern fun valid (): Nat = return (sched.replay (sp_of (8, 64, 16, 16), fa_online, 0, ()));
+extern fun run_fa (m0: mem.M 0, pq pk pv pout: sched.Flat): mem.M 0 = return (sgpu.exec (sched.lower (sp_of (32, 256, 32, 32), fa_online, 0, ()), 128) (m0, (pq, pk, pv, pout)));

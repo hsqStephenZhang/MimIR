@@ -153,6 +153,56 @@ lam fed {nb: Nat} (half: «nb; Bool», buf: Nat, s: sched.Stmts)@(core.pe.is_clo
         | Atom (_, body, next) => (fed @nb (half, buf, next), tt)#(fed @nb (half, buf, body))
         | Accum (_, _, _, _, next) => fed @nb (half, buf, next);
 
+/// Whether scalar expression `s` reads from buffer `buf`.
+lam sc_reads (buf: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
+    match s with
+        | Load (b, _) => core.ncmp.e (b, buf)
+        | Op (_, a, b, c) => (sc_reads (buf, c), tt)#((sc_reads (buf, b), tt)#(sc_reads (buf, a)))
+        | Call (_, a, b, c) => (sc_reads (buf, c), tt)#((sc_reads (buf, b), tt)#(sc_reads (buf, a)))
+        | Comb (_, a, b) => (sc_reads (buf, b), tt)#(sc_reads (buf, a))
+        | Unit _ => ff
+        | Count _ => ff
+        | Guard (_, _, a) => sc_reads (buf, a)
+        | None => ff;
+
+/// Whether statements `s` read from buffer `buf`.
+lam stmts_reads (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body))
+        | When (_, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body))
+        | Init (_, _, _, next) => stmts_reads (buf, next)
+        | Store (_, _, val, next) => (stmts_reads (buf, next), tt)#(sc_reads (buf, val))
+        | Atom (_, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body))
+        | Accum (_, _, val, _, next) => (stmts_reads (buf, next), tt)#(sc_reads (buf, val));
+
+/// Whether `s` reads `buf` inside an F16 tensor-core MMA atom (`mma_m16n8k16_f16` or `mma_m16n8k16_ldm`).
+lam mma_read (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => (mma_read (buf, next), tt)#(mma_read (buf, body))
+        | When (_, body, next) => (mma_read (buf, next), tt)#(mma_read (buf, body))
+        | Init (_, _, _, next) => mma_read (buf, next)
+        | Store (_, _, _, next) => mma_read (buf, next)
+        | Atom (k, body, next) =>
+            let is_f16 = core.select (core.ncmp.e (k, sched.sm80.mma_m16n8k16_f16), tt, core.ncmp.e (k, sched.sm80.mma_m16n8k16_ldm));
+            let here = core.bit2.and 2 (is_f16, stmts_reads (buf, body));
+            (mma_read (buf, next), tt)#((mma_read (buf, body), tt)#here)
+        | Accum (_, _, _, _, next) => mma_read (buf, next);
+
+/// Whether `s` copies `buf` into a buffer read by an F16 MMA atom.
+lam feeds_mma (buf: Nat, root s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => (feeds_mma (buf, root, next), tt)#(feeds_mma (buf, root, body))
+        | When (_, body, next) => (feeds_mma (buf, root, next), tt)#(feeds_mma (buf, root, body))
+        | Init (_, _, _, next) => feeds_mma (buf, root, next)
+        | Store (dst, _, val, next) =>
+            let hit = core.bit2.and 2 (sc_reads (buf, val), mma_read (dst, root));
+            (feeds_mma (buf, root, next), tt)#hit
+        | Atom (_, body, next) => (feeds_mma (buf, root, next), tt)#(feeds_mma (buf, root, body))
+        | Accum (_, _, _, _, next) => feeds_mma (buf, root, next);
+
 lam width (cells own: Nat): Nat = core.select (core.ncmp.e (own, 0), cells, own);
 
 lam claim {nb: Nat} (bufs: Bufs nb, used: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): [Bufs nb, Nat] =
@@ -163,21 +213,6 @@ lam claim {nb: Nat} (bufs: Bufs nb, used: Nat, bs: sched.Bufs)@(core.pe.is_close
             let (kind, off, len, global, shared, half) = bufs;
             let n = width (cells, own);
             claim @nb ((kind#b ← 1, off#b ← used, len#b ← n, global, shared, half), core.nat.add (used, n), next);
-
-/// The buffers of a thread block: the ones dealt out among its threads are registers, the others lie in shared memory.
-/// One that `body` fills with copies of a buffer of F16 holds F16 as well.
-lam share {nb: Nat} (s: SM, bufs: Bufs nb, used: Nat, bs: sched.Bufs, body: sched.Stmts)@(core.pe.is_closed bs): [SM, Bufs nb, Nat] =
-    match bs with
-        | End => (s, bufs, used)
-        | Buf (buf, cells, own, next) =>
-            let b = core.idx 0 nb buf;
-            let (kind, off, len, global, shared, half) = bufs;
-            let h = fed @nb (half, buf, body);
-            let (s2, p) = cps.cps2ds (mem.slot (Cells (cells, h), gpu.addr_space_shared)) s;
-            let dealt = core.ncmp.ne (own, 0);
-            share @nb ((s2, s)#dealt,
-                       (((kind#b ← 2, off, len#b ← cells, global, shared#b ← core.bitcast SF p, half#b ← h), (kind#b ← 1, off#b ← used, len#b ← own, global, shared, half))#dealt),
-                       core.nat.add (used, own), next, body);
 
 lam cells_of (n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
     match bs with
@@ -310,7 +345,8 @@ lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
         | Shr (a, _) => ex_has (v, a)
         | Mod (a, _) => ex_has (v, a)
         | Min (a, b) => (ex_has (v, a), tt)#(ex_has (v, b))
-        | Max (a, b) => (ex_has (v, a), tt)#(ex_has (v, b));
+        | Max (a, b) => (ex_has (v, a), tt)#(ex_has (v, b))
+        | Xor (a, b) => (ex_has (v, a), tt)#(ex_has (v, b));
 
 lam sc_has {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
     match s with
@@ -340,9 +376,10 @@ lam indexes {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Stmts)@(core.pe.is_closed
 lam fanout {nv: Nat} (level u: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.is_closed s): Nat =
     match s with
         | Nil => 1
-        | For (_, _, len, step, _, _, at, units, _, _, _, _) =>
+        | For (_, _, len, step, _, _, at, units, _, _, body, _) =>
             let n = core.nat.div (core.nat.add (core.bitcast Nat (sched.ex_at @nv vars len), core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step);
-            core.select (core.ncmp.e (at, level), core.select (core.ncmp.e (units, u), n, 1), 1)
+            let here = core.bit2.and 2 (core.ncmp.e (at, level), core.ncmp.e (units, u));
+            (1, core.nat.mul (n, fanout @nv (level, u, vars, body)))#here
         | When (_, _, _) => 1
         | Init (_, _, _, _) => 1
         | Store (_, _, _, _) => 1
@@ -356,15 +393,15 @@ lam tid_of (t: Id): I64 =
     let (_, id) = t;
     id;
 
-lam accum_of (s: sched.Stmts)@(core.pe.is_closed s): [Nat, sched.Ex, sched.Sc] =
+lam accum_of (s: sched.Stmts)@(core.pe.is_closed s): [Nat, sched.Ex, sched.Sc, Nat] =
     match s with
-        | Nil => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | For (_, _, _, _, _, _, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | When (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | Init (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | Store (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | Atom (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
-        | Accum (buf, idx, val, _, _) => (buf, idx, val);
+        | Nil => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | When (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | Init (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | Store (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | Atom (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | Accum (buf, idx, val, c, _) => (buf, idx, val, c);
 
 lam factors (s: sched.Sc)@(core.pe.is_closed s): [sched.Sc, sched.Sc] =
     match s with
@@ -388,6 +425,53 @@ lam load_of (s: sched.Sc)@(core.pe.is_closed s): [Nat, sched.Ex] =
         | Guard (_, _, _) => (0, sched.Ex#Const 0I64)
         | None => (0, sched.Ex#Const 0I64);
 
+/// A pair of register cells leaving a lane for an F16 output. Test adjacency
+/// after specialization so noncontiguous fragments keep their scalar stores.
+lam store_pair {nv nb r: Nat} (bufs: Bufs nb, v: Idx nv, base from_rel step: I64, vars rel: «nv; I64», body: sched.Stmts, st: St r, fallback: St r → St r): St r =
+    let scalar = λ (st: St r): St r = fallback st;
+    match body with
+        | Nil => scalar st
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => scalar st
+        | When (_, _, _) => scalar st
+        | Init (_, _, _, _) => scalar st
+        | Atom (_, _, _) => scalar st
+        | Accum (_, _, _, _, _) => scalar st
+        | Store (buf, idx, val, next) =>
+            let (kind, _, _, global, _, half) = bufs;
+            let b = core.idx 0 nb buf;
+            let (src, _) = load_of val;
+            let dst_ok = core.ncmp.e (kind#b, 0);
+            let src_ok = core.bit2.and 2 (is_load val, is_reg @nb bufs src);
+            let candidate = core.bit2.and 2 (is_nil next, core.bit2.and 2 (dst_ok, src_ok));
+            let pair = λ (st: St r): St r =
+                let vs = λ (t: I64): «nv; I64» = vars#v ← core.wrap.add 0 (base, t);
+                let i = sched.ex_at @nv (vs 0I64) idx;
+                let j = sched.ex_at @nv (vs step) idx;
+                let aligned = core.icmp.e (core.bit2.and 0 (i, 1I64), 0I64);
+                let adjacent = core.icmp.e (core.wrap.add 0 (i, 1I64), j);
+                let ok = core.bit2.and 2 (aligned, adjacent);
+                let (st, x) = sc @(nv, nb, r) (vs 0I64, rel#v ← from_rel, bufs) (val, st);
+                let ((g, s, regs), y) = sc @(nv, nb, r) (vs step, rel#v ← core.wrap.add 0 (from_rel, step), bufs) (val, st);
+                let put_f = λ (g: GM): GM =
+                    let addr = λ (a: I64): mem.Ptr (I8, gpu.addr_space_global) =
+                        mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_global)) (global#b), core.wrap.mul 0 (a, 4I64));
+                    let g = dloop @GM (0I64, core.select (ok, 1I64, 0I64), 1I64, g) (λ (_: I64, g: GM): GM =
+                        gpu.vstore2 @(F, gpu.addr_space_global) (g, core.bitcast (gpu.GlobalPtr F) (addr i), (x, y)));
+                    dloop @GM (0I64, core.select (ok, 0I64, 1I64), 1I64, g) (λ (_: I64, g: GM): GM =
+                        let g = mem.store (g, core.bitcast (gpu.GlobalPtr F) (addr i), x);
+                        mem.store (g, core.bitcast (gpu.GlobalPtr F) (addr j), y));
+                let put_h = λ (g: GM): GM =
+                    let xy = (math.conv.f2f math.f16 x, math.conv.f2f math.f16 y);
+                    let addr = λ (a: I64): mem.Ptr (I8, gpu.addr_space_global) =
+                        mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_global)) (global#b), core.wrap.mul 0 (a, 2I64));
+                    let g = dloop @GM (0I64, core.select (ok, 1I64, 0I64), 1I64, g) (λ (_: I64, g: GM): GM =
+                        gpu.vstore2 @(H, gpu.addr_space_global) (g, core.bitcast (gpu.GlobalPtr H) (addr i), xy));
+                    dloop @GM (0I64, core.select (ok, 0I64, 1I64), 1I64, g) (λ (_: I64, g: GM): GM =
+                        let g = mem.store (g, core.bitcast (gpu.GlobalPtr H) (addr i), xy#0_2);
+                        mem.store (g, core.bitcast (gpu.GlobalPtr H) (addr j), xy#1_2));
+                ((put_f, put_h)#(half#b) g, s, regs);
+            (scalar, pair)#candidate st;
+
 /// A warp's `mma.sync.aligned.m16n8k8` over the box that `body` loops over: 16 by 8 cells of a product, 8 steps of its reduction.
 /// Lane `l` holds rows `l / 4` and `l / 4 + 8` of the columns `2 (l mod 4)` and `2 (l mod 4) + 1` of the sums, in its registers.
 /// The atom 65 is the same box and the same registers where a thread computes its four sums alone.
@@ -395,7 +479,7 @@ lam mma {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k: Nat
     let (vm, lo_m, _, _, in_m, _) = sched.head body;
     let (vn, lo_n, _, _, in_n, _) = sched.head in_m;
     let (vk, lo_k, _, _, in_k, _) = sched.head in_n;
-    let (cbuf, cidx, val) = accum_of in_k;
+    let (cbuf, cidx, val, _) = accum_of in_k;
     let (fa, fb) = factors val;
     let (abuf, aidx) = load_of fa;
     let (bbuf, bidx) = load_of fb;
@@ -416,14 +500,19 @@ lam mma {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k: Nat
         let at = vars#vk ← core.wrap.add 0 (k0, kk);
         sched.ex_at @nv (at#vn ← n) bidx;
     let my_m = core.wrap.add 0 (m0, row);
+    let my_c = core.wrap.mul 0 (col, 2I64);
+    let c_mem = λ (dm dn: I64)@tt: I64 =
+        let at = vars#vm ← core.wrap.add 0 (my_m, dm);
+        sched.ex_at @nv (at#vn ← core.wrap.add 0 (core.wrap.add 0 (n0, my_c), dn)) cidx;
     let alone = λ (dm dn: I64, st: St r)@tt: St r =
+        let mi = c_mem (dm, dn);
         let j = c_at (dm, dn);
-        let (st, old) = cell_get @(nb, r) bufs (cbuf, j, j, st);
+        let (st, old) = cell_get @(nb, r) bufs (cbuf, mi, j, st);
         let (st, sum) = unroll @[St r, F] (0, 8, 1I64, (st, old), λ (kk: I64, (st: St r, sum: F)): [St r, F] =
             let (st, x) = cell_get @(nb, r) bufs (abuf, a_at (core.wrap.add 0 (my_m, dm), kk), 0I64, st);
-            let (st, y) = cell_get @(nb, r) bufs (bbuf, b_at (kk, core.wrap.add 0 (core.wrap.add 0 (n0, core.wrap.mul 0 (col, 2I64)), dn)), 0I64, st);
+            let (st, y) = cell_get @(nb, r) bufs (bbuf, b_at (kk, core.wrap.add 0 (core.wrap.add 0 (n0, my_c), dn)), 0I64, st);
             (st, math.arith.add 0 (sum, math.arith.mul 0 (x, y))));
-        cell_put @(nb, r) bufs (cbuf, j, j, sum, st);
+        cell_put @(nb, r) bufs (cbuf, mi, j, sum, st);
     let simt = λ (st: St r): St r = alone (8I64, 1I64, alone (8I64, 0I64, alone (0I64, 1I64, alone (0I64, 0I64, st))));
     let warp = λ (st: St r): St r =
         let (st, a0) = cell_get @(nb, r) bufs (abuf, a_at (my_m, col), 0I64, st);
@@ -433,15 +522,16 @@ lam mma {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k: Nat
         let my_n = core.wrap.add 0 (n0, row);
         let (st, b0) = cell_get @(nb, r) bufs (bbuf, b_at (col, my_n), 0I64, st);
         let (st, b1) = cell_get @(nb, r) bufs (bbuf, b_at (core.wrap.add 0 (col, 4I64), my_n), 0I64, st);
+        let (m_0, m_1, m_2, m_3) = (c_mem (0I64, 0I64), c_mem (0I64, 1I64), c_mem (8I64, 0I64), c_mem (8I64, 1I64));
         let (j0, j1, j2, j3) = (c_at (0I64, 0I64), c_at (0I64, 1I64), c_at (8I64, 0I64), c_at (8I64, 1I64));
-        let (st, c0) = cell_get @(nb, r) bufs (cbuf, j0, j0, st);
-        let (st, c1) = cell_get @(nb, r) bufs (cbuf, j1, j1, st);
-        let (st, c2) = cell_get @(nb, r) bufs (cbuf, j2, j2, st);
-        let (st, c3) = cell_get @(nb, r) bufs (cbuf, j3, j3, st);
+        let (st, c0) = cell_get @(nb, r) bufs (cbuf, m_0, j0, st);
+        let (st, c1) = cell_get @(nb, r) bufs (cbuf, m_1, j1, st);
+        let (st, c2) = cell_get @(nb, r) bufs (cbuf, m_2, j2, st);
+        let (st, c3) = cell_get @(nb, r) bufs (cbuf, m_3, j3, st);
         let (g, s, regs) = st;
         let (g, (d0, d1, d2, d3)) = gpu.mma_m16n8k8_tf32 (g, (a0, a1, a2, a3), (b0, b1), (c0, c1, c2, c3));
         let st = (g, s, regs);
-        cell_put @(nb, r) bufs (cbuf, j3, j3, d3, cell_put @(nb, r) bufs (cbuf, j2, j2, d2, cell_put @(nb, r) bufs (cbuf, j1, j1, d1, cell_put @(nb, r) bufs (cbuf, j0, j0, d0, st))));
+        cell_put @(nb, r) bufs (cbuf, m_3, j3, d3, cell_put @(nb, r) bufs (cbuf, m_2, j2, d2, cell_put @(nb, r) bufs (cbuf, m_1, j1, d1, cell_put @(nb, r) bufs (cbuf, m_0, j0, d0, st))));
     (warp, simt)#(core.ncmp.e (k, sched.sm80.mma_m16n8k8_simt)) st;
 
 /// Whether `s` holds an atom that copies with `cp.async`.
@@ -454,6 +544,20 @@ lam asyncs (s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Store (_, _, _, next) => asyncs next
         | Atom (k, body, next) => ((asyncs next, tt)#(asyncs body), tt)#(core.ncmp.e (k, sched.sm80.fill_16))
         | Accum (_, _, _, _, next) => asyncs next;
+
+/// Destination of a single copy nest recognized by fills. Only global-to-shared
+/// fill_16 atoms may be issued together before the first consumer.
+lam async_dest {nb: Nat} (kind: «nb; Nat», wide: Bool, s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    match s with
+        | Nil => nb
+        | For (_, _, _, _, _, _, _, _, _, _, body, _) => async_dest @nb (kind, wide, body)
+        | When (_, _, _) => nb
+        | Init (_, _, _, _) => nb
+        | Store (dst, _, val, _) =>
+            let (src, _) = load_of val;
+            (nb, dst)#(core.bit2.and 2 (wide, core.ncmp.e (kind#(core.idx 0 nb src), 0)))
+        | Atom (k, body, _) => async_dest @nb (kind, core.ncmp.e (k, sched.sm80.fill_16), body)
+        | Accum (_, _, _, _, _) => nb;
 
 /// Where the first cell of the box that `s` copies lies in shared memory, and where its source lies in global memory.
 lam fill_at {nv nb: Nat} (vars: «nv; I64», bufs: Bufs nb, s: sched.Stmts)@(core.pe.is_closed s): [mem.Ptr (I8, gpu.addr_space_shared), mem.Ptr (I8, gpu.addr_space_global)] =
@@ -480,7 +584,7 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
     let (vm, lo_m, _, _, in_m, _) = sched.head body;
     let (vn, lo_n, _, _, in_n, _) = sched.head in_m;
     let (vk, lo_k, _, _, in_k, _) = sched.head in_n;
-    let (cbuf, cidx, val) = accum_of in_k;
+    let (cbuf, cidx, val, _) = accum_of in_k;
     let (fa, fb) = factors val;
     let (abuf, aidx) = load_of fa;
     let (bbuf, bidx) = load_of fb;
@@ -503,14 +607,18 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
     let my_m = core.wrap.add 0 (m0, row);
     let my_n = core.wrap.add 0 (n0, row);
     let my_k = core.wrap.mul 0 (col, 2I64);
+    let c_mem = λ (dm dn: I64)@tt: I64 =
+        let at = vars#vm ← core.wrap.add 0 (my_m, dm);
+        sched.ex_at @nv (at#vn ← core.wrap.add 0 (core.wrap.add 0 (n0, my_k), dn)) cidx;
     let alone = λ (dm dn: I64, st: St r)@tt: St r =
+        let mi = c_mem (dm, dn);
         let j = c_at (dm, dn);
-        let (st, old) = cell_get @(nb, r) bufs (cbuf, j, j, st);
+        let (st, old) = cell_get @(nb, r) bufs (cbuf, mi, j, st);
         let (st, sum) = unroll @[St r, F] (0, 16, 1I64, (st, old), λ (kk: I64, (st: St r, sum: F)): [St r, F] =
             let (st, x) = cell_get @(nb, r) bufs (abuf, a_at (core.wrap.add 0 (my_m, dm), kk), 0I64, st);
             let (st, y) = cell_get @(nb, r) bufs (bbuf, b_at (kk, core.wrap.add 0 (core.wrap.add 0 (n0, my_k), dn)), 0I64, st);
             (st, math.arith.add 0 (sum, math.arith.mul 0 (x, y))));
-        cell_put @(nb, r) bufs (cbuf, j, j, sum, st);
+        cell_put @(nb, r) bufs (cbuf, mi, j, sum, st);
     let simt = λ (st: St r): St r = alone (8I64, 1I64, alone (8I64, 0I64, alone (0I64, 1I64, alone (0I64, 0I64, st))));
     let a_pair = λ (dm dk: I64, st: St r)@tt: [St r, «2; H»] =
         let m = core.wrap.add 0 (my_m, dm);
@@ -547,16 +655,69 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
         ((g, s, regs), a4, b2);
     let warp = λ (st: St r): St r =
         let (st, (a0, a1, a2, a3), (b0, b1)) = (pairs, matrices)#(core.ncmp.e (k, sched.sm80.mma_m16n8k16_ldm)) st;
+        let (m_0, m_1, m_2, m_3) = (c_mem (0I64, 0I64), c_mem (0I64, 1I64), c_mem (8I64, 0I64), c_mem (8I64, 1I64));
         let (j0, j1, j2, j3) = (c_at (0I64, 0I64), c_at (0I64, 1I64), c_at (8I64, 0I64), c_at (8I64, 1I64));
-        let (st, c0) = cell_get @(nb, r) bufs (cbuf, j0, j0, st);
-        let (st, c1) = cell_get @(nb, r) bufs (cbuf, j1, j1, st);
-        let (st, c2) = cell_get @(nb, r) bufs (cbuf, j2, j2, st);
-        let (st, c3) = cell_get @(nb, r) bufs (cbuf, j3, j3, st);
+        let (st, c0) = cell_get @(nb, r) bufs (cbuf, m_0, j0, st);
+        let (st, c1) = cell_get @(nb, r) bufs (cbuf, m_1, j1, st);
+        let (st, c2) = cell_get @(nb, r) bufs (cbuf, m_2, j2, st);
+        let (st, c3) = cell_get @(nb, r) bufs (cbuf, m_3, j3, st);
         let (g, s, regs) = st;
         let (g, (d0, d1, d2, d3)) = gpu.mma_m16n8k16_f16 (g, (a0, a1, a2, a3), (b0, b1), (c0, c1, c2, c3));
         let st = (g, s, regs);
-        cell_put @(nb, r) bufs (cbuf, j3, j3, d3, cell_put @(nb, r) bufs (cbuf, j2, j2, d2, cell_put @(nb, r) bufs (cbuf, j1, j1, d1, cell_put @(nb, r) bufs (cbuf, j0, j0, d0, st))));
+        cell_put @(nb, r) bufs (cbuf, m_3, j3, d3, cell_put @(nb, r) bufs (cbuf, m_2, j2, d2, cell_put @(nb, r) bufs (cbuf, m_1, j1, d1, cell_put @(nb, r) bufs (cbuf, m_0, j0, d0, st))));
     (warp, simt)#(core.ncmp.e (k, sched.sm80.mma_m16n8k16_simt)) st;
+
+lam nmax (a b: Nat): Nat = core.select (core.ncmp.g (a, b), a, b);
+
+/// Number of contiguous ring stages for shared buffer `buf` when filled by a batched async pipeline of depth >= 3.
+lam ring_depth {nb: Nat} (kind: «nb; Nat», buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    match s with
+        | Nil => 1
+        | For (_, _, _, _, _, _, _, units, ahead, _, body, next) =>
+            let a = async_dest @nb (kind, ff, body);
+            let b = async_dest @nb (kind, ff, skip (1, body));
+            let batch = core.bit2.and 2 (core.bit2.and 2 (core.ncmp.l (a, nb), core.ncmp.l (b, nb)), core.ncmp.ne (a, b));
+            let hit = core.select (core.ncmp.e (buf, a), tt, core.ncmp.e (buf, b));
+            let ok = core.bit2.and 2 (core.bit2.and 2 (core.ncmp.e (units, 0), core.ncmp.ge (ahead, 3)), core.bit2.and 2 (batch, hit));
+            let here = core.select (ok, ahead, 1);
+            nmax (here, nmax (ring_depth @nb (kind, buf, body), ring_depth @nb (kind, buf, next)))
+        | When (_, body, next) => nmax (ring_depth @nb (kind, buf, body), ring_depth @nb (kind, buf, next))
+        | Init (_, _, _, next) => ring_depth @nb (kind, buf, next)
+        | Store (_, _, _, next) => ring_depth @nb (kind, buf, next)
+        | Atom (_, body, next) => nmax (ring_depth @nb (kind, buf, body), ring_depth @nb (kind, buf, next))
+        | Accum (_, _, _, _, next) => ring_depth @nb (kind, buf, next);
+
+/// The buffers of a thread block: the ones dealt out among its threads are registers, the others lie in shared memory.
+/// One that `body` fills with copies of a buffer of F16 — or feeds into an F16 MMA atom — holds F16 as well.
+lam share {nb: Nat} (s: SM, bufs: Bufs nb, used: Nat, bs: sched.Bufs, body: sched.Stmts)@(core.pe.is_closed bs): [SM, Bufs nb, Nat] =
+    match bs with
+        | End => (s, bufs, used)
+        | Buf (buf, cells, own, next) =>
+            let b = core.idx 0 nb buf;
+            let (kind, off, len, global, shared, half) = bufs;
+            let h = (mma_read (buf, body), tt)#(fed @nb (half, buf, body));
+            let depth = ring_depth @nb (kind, buf, body);
+            let (s2, p) = cps.cps2ds (mem.slot (Cells (core.nat.mul (depth, cells), h), gpu.addr_space_shared)) s;
+            let dealt = core.ncmp.ne (own, 0);
+            share @nb ((s2, s)#dealt,
+                       (((kind#b ← 2, off, len#b ← cells, global, shared#b ← core.bitcast SF p, half#b ← h), (kind#b ← 1, off#b ← used, len#b ← own, global, shared, half))#dealt),
+                       core.nat.add (used, own), next, body);
+
+/// Each lane contributes one item. Only lane zero updates the shared row state.
+lam warp_reduce {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, st: St r, body: sched.Stmts): St r =
+    let (v, lo, _, _, inner, _) = sched.head body;
+    let (buf, idx, val, comb) = accum_of inner;
+    let lane = tid_of thread;
+    let at = vars#(core.idx 0 nv v) ← core.wrap.add 0 (sched.ex_at @nv vars lo, lane);
+    let ((g, s, regs), x) = sc @(nv, nb, r) (at, rel, bufs) (val, st);
+    let merge = λ (off: I32, (g: GM, x: F)): [GM, F] =
+        let (g, y) = gpu.warp_shfl_xor @F (g, x, off);
+        (g, sched.op_combine (comb, x, y));
+    let (g, x) = merge (1I32, merge (2I32, merge (4I32, merge (8I32, merge (16I32, (g, x))))));
+    dloop @(St r) (0I64, core.select (core.icmp.e (lane, 0I64), 1I64, 0I64), 1I64, (g, s, regs)) (λ (_: I64, st: St r): St r =
+        let i = sched.ex_at @nv vars idx;
+        let (st, old) = cell_get @(nb, r) bufs (buf, i, 0I64, st);
+        cell_put @(nb, r) bufs (buf, i, 0I64, sched.op_combine (comb, old, x), st));
 
 lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs: Bufs nb, used: Nat, pipe: Pipe, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
     match s with
@@ -573,6 +734,10 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             let u = (1, units)#shared;
             let n = core.nat.div (n, u);
             let below = fanout @nv ((sched.sm80.cta, sched.sm80.thread)#split, units, vars, body);
+            // If inner lane tiles alone cover a whole team, keep the team
+            // together and stride over those tiles in the inner loop.
+            let full = core.bit2.and 2 (split, core.ncmp.e (units, 1));
+            let below = (below, n)#(core.bit2.and 2 (full, core.ncmp.ge (below, n)));
             let below = (1, below)#(core.ncmp.e (core.nat.rem (n, below), 0));
             let (g, s, regs) = st;
             let (g, group) = core.div.udiv (g, (id, core.bitcast I64 u));
@@ -603,8 +768,13 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             let nf = (nf, 2)#(core.ncmp.g (nf, 2));
             let piped = (ff, (ff, (ff, (ff, core.ncmp.ne (nf, 0))#(core.ncmp.ge (ahead, 2)))#(core.ncmp.e (mode, 0)))#(core.ncmp.e ((0, 1)#dealt, 0)))#(core.ncmp.e ((0, 1)#alone, 0));
             let (filling, using) = (take (nf, body), skip (nf, body));
-            let (s_alt, sh_alt) = twin @nb (lens, halves, s, shs, (sched.Stmts#Nil, filling)#piped);
-            let s = (s, s_alt)#piped;
+            let a_dst = async_dest @nb (kinds, ff, filling);
+            let b_dst = async_dest @nb (kinds, ff, skip (1, filling));
+            let batch = core.bit2.and 2 (core.bit2.and 2 (core.ncmp.l (a_dst, nb), core.ncmp.l (b_dst, nb)), core.ncmp.ne (a_dst, b_dst));
+            let ring = core.bit2.and 2 (piped, core.bit2.and 2 (batch, core.ncmp.ge (ahead, 3)));
+            let need_twin = core.bit2.and 2 (piped, core.select (ring, ff, tt));
+            let (s_alt, sh_alt) = twin @nb (lens, halves, s, shs, (sched.Stmts#Nil, filling)#need_twin);
+            let s = (s, s_alt)#need_twin;
             let stash = inner_used;
             let inner_used = (inner_used, core.nat.add (inner_used, 128))#piped;
             let step_of = λ (t: I64, st: St r): St r =
@@ -626,15 +796,21 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
                     dloop @(St r) (0I64, core.select (core.icmp.sl (t, count), 1I64, 0I64), 1I64, st) (λ (_: I64, st: St r): St r =
                         run @(nv, nb, r) (cta, thread, within, vars#v ← core.wrap.add 0 (base, t), rel, inner, inner_used,
                                           (mode, core.nat.add (core.nat.mul (pos, trips), core.bitcast Nat j), slot, calm), st, body)));
-            let ahead = λ (st: St r): St r =
-                let st = dloop @(St r) (0I64, (count, 1I64)#(core.icmp.sl (1I64, count)), 1I64, st) (λ (_: I64, st: St r): St r =
-                    run @(nv, nb, r) (cta, thread, ff, vars#v ← base, rel, inner, inner_used, (0, 0, 0, ff), st, filling));
+            let prefetch2 = λ (st: St r): St r =
+                let (g, s, regs) = st;
+                let (kind, off, sizes, global, sh_a, half) = inner;
+                let sh_b = sh_alt;
+                let st = dloop @(St r) (0I64, (count, 1I64)#(core.icmp.sl (1I64, count)), 1I64, (g, s, regs)) (λ (_: I64, st: St r): St r =
+                    let (g, s, regs) = run @(nv, nb, r) (cta, thread, ff, vars#v ← base, rel, inner, inner_used, ((0, 1)#batch, 0, stash, ff), st, filling);
+                    let (g0, s0) = gpu.cp_async_commit (g, s);
+                    let (g_ready, s_ready) = gpu.sync_work_items (gpu.cp_async_wait_group 0 (g0, s0));
+                    ((g, s, regs), (g_ready, s_ready, regs))#batch);
                 let (st, _) = dloop @[St r, I64] (0I64, count, step, (st, 0I64)) (λ (t: I64, (st: St r, turn: I64)): [St r, I64] =
                     let odd = core.icmp.ne (turn, 0I64);
-                    let (kind, off, len, global, sh_a, half) = inner;
-                    let sh_b = sh_alt;
-                    let now = (kind, off, len, global, ‹i: nb; core.select (odd, sh_b#i, sh_a#i)›, half);
-                    let then = (kind, off, len, global, ‹i: nb; core.select (odd, sh_a#i, sh_b#i)›, half);
+                    let cur = ‹i: nb; core.select (odd, sh_b#i, sh_a#i)›;
+                    let dst = ‹i: nb; core.select (odd, sh_a#i, sh_b#i)›;
+                    let now = (kind, off, sizes, global, cur, half);
+                    let then = (kind, off, sizes, global, dst, half);
                     let next_t = core.wrap.add 0 (t, step);
                     let more = core.select (core.icmp.sl (next_t, count), 1I64, 0I64);
                     let next_vars = vars#v ← core.wrap.add 0 (base, next_t);
@@ -652,7 +828,49 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
                     let (g, s) = gpu.sync_work_items (g, s);
                     ((g, s, regs), core.wrap.sub 0 (1I64, turn)));
                 st;
-            let st = ((plain, ahead)#piped, staged)#(core.ncmp.ne (mode, 0)) (g, s, regs);
+            let prefetch_ring = λ (st: St r): St r =
+                let (kind, off, sizes, global, sh_base, half) = inner;
+                let prime_n = core.nat.sub (ahead, 1);
+                let pending = core.nat.sub (ahead, 2);
+                let last_s = core.bitcast I64 prime_n;
+                let shift = λ (stage: I64): «nb; SF» =
+                    ‹i: nb;
+                        let hit = core.select (core.ncmp.e (core.idx2nat i, a_dst), tt, core.ncmp.e (core.idx2nat i, b_dst));
+                        let stride = core.bitcast I64 (core.nat.mul (sizes#i, (4, 2)#(half#i)));
+                        let p = core.bitcast SF (mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) (sh_base#i), core.wrap.mul 0 (stage, stride)));
+                        (sh_base#i, p)#hit›;
+                let st = dloop @(St r) (0I64, (count, 1I64)#(core.icmp.sl (1I64, count)), 1I64, st) (λ (_: I64, st: St r): St r =
+                    let (g, s, regs) = unroll @(St r) (0, prime_n, 1I64, st, λ (p: I64, st: St r): St r =
+                        let tp = core.wrap.mul 0 (p, step);
+                        let ok = core.select (core.icmp.sl (tp, count), 1I64, 0I64);
+                        let buf = (kind, off, sizes, global, shift p, half);
+                        let st = dloop @(St r) (0I64, ok, 1I64, st) (λ (_: I64, st: St r): St r =
+                            run @(nv, nb, r) (cta, thread, ff, vars#v ← core.wrap.add 0 (base, tp), rel, buf, inner_used, (1, 0, stash, ff), st, filling));
+                        let (g, s, regs) = st;
+                        let (g, s) = gpu.cp_async_commit (g, s);
+                        (g, s, regs));
+                    let (g, s) = gpu.sync_work_items (gpu.cp_async_wait_group pending (g, s));
+                    (g, s, regs));
+                let (st, _) = dloop @[St r, I64] (0I64, count, step, (st, 0I64)) (λ (t: I64, (st: St r, turn: I64)): [St r, I64] =
+                    let wr = core.select (core.icmp.e (turn, 0I64), last_s, core.wrap.sub 0 (turn, 1I64));
+                    let now = (kind, off, sizes, global, shift turn, half);
+                    let then = (kind, off, sizes, global, shift wr, half);
+                    let next_t = core.wrap.add 0 (t, core.wrap.mul 0 (last_s, step));
+                    let more = core.select (core.icmp.sl (next_t, count), 1I64, 0I64);
+                    let st = dloop @(St r) (0I64, more, 1I64, st) (λ (_: I64, st: St r): St r =
+                        run @(nv, nb, r) (cta, thread, ff, vars#v ← core.wrap.add 0 (base, next_t), rel, then, inner_used, (1, 0, stash, ff), st, filling));
+                    let (g, s, regs) = st;
+                    let (g, s) = gpu.cp_async_commit (g, s);
+                    let st = run @(nv, nb, r) (cta, thread, ff, vars#v ← core.wrap.add 0 (base, t), rel, now, inner_used, (0, 0, 0, tt), (g, s, regs), using);
+                    let (g, s, regs) = st;
+                    let (g, s) = gpu.sync_work_items (gpu.cp_async_wait_group pending (g, s));
+                    let next_turn = core.select (core.icmp.e (turn, last_s), 0I64, core.wrap.add 0 (turn, 1I64));
+                    ((g, s, regs), next_turn));
+                st;
+            let prefetch = (prefetch2, prefetch_ring)#ring;
+            let paired = λ (st: St r): St r = store_pair @(nv, nb, r) (inner, v, base, from_rel, step, vars, rel, body, st, plain);
+            let pair = core.bit2.and 2 (flat, core.ncmp.e (steps, 2));
+            let st = (((plain, paired)#pair, prefetch)#piped, staged)#(core.ncmp.ne (mode, 0)) (g, s, regs);
             let after = (pipe, (mode, pos, core.nat.add (slot, 64), calm))#(core.ncmp.ne (mode, 0));
             run @(nv, nb, r) (all_blocks, all_threads, alone, vars, rel, bufs, used, after, st, next)
         | When (len, body, next) =>
@@ -660,11 +878,23 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
                 run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body));
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Init (buf, cells, comb, next) =>
-            let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =
-                (λ (st: St r): St r = dloop @(St r) (0I64, core.bitcast I64 cells, 1I64, st) (λ (i: I64, st: St r): St r =
-                     cell_put @(nb, r) bufs (buf, i, i, sched.op_identity comb, st)),
-                 λ (st: St r): St r = unroll @(St r) (0, len_of @nb bufs buf, 1I64, st, λ (i: I64, st: St r): St r =
-                     cell_put @(nb, r) bufs (buf, i, i, sched.op_identity comb, st)))#(is_reg @nb bufs buf) st);
+            // Cooperate on a shared initialization only at CTA scope.
+            // Inside a distributed loop each owner still initializes its own cells.
+            let (nt, tid) = thread;
+            let (kinds, _, _, _, _, _) = bufs;
+            let shared = (core.ncmp.e (kinds#(core.idx 0 nb buf), 2), ff)#alone;
+            let initialize = λ (i: I64, st: St r): St r =
+                cell_put @(nb, r) bufs (buf, i, i, sched.op_identity comb, st);
+            let serial = λ (st: St r): St r =
+                once @r (alone, tid, st) (λ (st: St r): St r =
+                    dloop @(St r) (0I64, core.bitcast I64 cells, 1I64, st) initialize);
+            let parallel = λ (st: St r): St r =
+                let (g, s, regs) = dloop @(St r) (tid, core.bitcast I64 cells, core.bitcast I64 nt, st) initialize;
+                let (g, s) = gpu.sync_work_items (g, s);
+                (g, s, regs);
+            let registers = λ (st: St r): St r =
+                unroll @(St r) (0, len_of @nb bufs buf, 1I64, st, initialize);
+            let st = ((serial, parallel)#shared, registers)#(is_reg @nb bufs buf) st;
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Store (buf, idx, val, next) =>
             let (mode, pos, slot, calm) = pipe;
@@ -689,6 +919,8 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             let narrow = λ (st: St r): St r = run @(nv, nb, r) (cta, thread, tt, vars, rel, bufs, used, (0, 0, 0, ff), st, body);
             let wide = (wide, narrow)#(core.ncmp.e (k, sched.sm80.fill_16_simt));
             let fill = (wide, λ (st: St r): St r = st)#(core.ncmp.e (mode, 2));
+            let reduce = λ (st: St r): St r = warp_reduce @(nv, nb, r) (thread, vars, rel, bufs, st, body);
+            let fill = (fill, reduce)#(core.ncmp.e (k, sched.sm80.warp_reduce_32));
             let st = (λ (st: St r): St r = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body),
                       ((λ (st: St r): St r = mma @(nv, nb, r) (thread, vars, rel, bufs, k, st, body),
                         λ (st: St r): St r = mma_half @(nv, nb, r) (thread, vars, rel, bufs, k, st, body))#(core.ncmp.ge (k, 66)), fill)#(core.ncmp.ge (k, 72)))#(core.ncmp.ge (k, 64)) st;
@@ -727,18 +959,20 @@ lam download {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb
             let (m0, m1) = gpu.copy_to_host.block (m0, m1, d, core.bitcast (mem.Ptr0 T) (host#b));
             download @nb (m0, m1, host, dev, half, next);
 
-lam place {nb: Nat} (m1: GM, dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_closed bs): [GM, «nb; GF»] =
+lam place {nb: Nat} (m1: GM, dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): [GM, «nb; GF»] =
     match bs with
         | End => (m1, dev)
         | Buf (buf, cells, _, next) =>
-            let (m1, d) = mem.alloc («cells; F», gpu.addr_space_global) m1;
-            place @nb (m1, dev#(core.idx 0 nb buf) ← core.bitcast GF d, next);
+            let b = core.idx 0 nb buf;
+            let (m1, d) = mem.alloc (Cells (cells, half#b), gpu.addr_space_global) m1;
+            place @nb (m1, dev#b ← core.bitcast GF d, half, next);
 
-lam drop_all {nb: Nat} (m1: GM, dev: «nb; GF», bs: sched.Bufs)@(core.pe.is_closed bs): GM =
+lam drop_all {nb: Nat} (m1: GM, dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): GM =
     match bs with
         | End => m1
         | Buf (buf, cells, _, next) =>
-            drop_all @nb (mem.free (m1, core.bitcast (gpu.GlobalPtr «cells; F») (dev#(core.idx 0 nb buf))), dev, next);
+            let b = core.idx 0 nb buf;
+            drop_all @nb (mem.free (m1, core.bitcast (gpu.GlobalPtr (Cells (cells, half#b))) (dev#b)), dev, half, next);
 
 lam grid {nv nb: Nat} (nt: Nat) (h: Hs, vars: «nv; I64», dev: «nb; GF», half: «nb; Bool», v: Nat, base count step: I64, held: sched.Bufs, body: sched.Stmts): Hs =
     let below = fanout @nv (sched.sm80.cta, 1, vars, body);
@@ -777,10 +1011,10 @@ lam host {nv nb: Nat} (nt: Nat, half: «nb; Bool») (vars: «nv; I64», dev: «n
             let base = sched.ex_at @nv vars lo;
             let count = imax (sched.ex_at @nv vars len, 0I64);
             let (m0, m1, m4) = h;
-            let (m1_own, own) = place @nb (m1, dev, allocs);
+            let (m1_own, own) = place @nb (m1, dev, half, allocs);
             let (m0, m1_done, m4) = dloop @Hs (0I64, count, step, (m0, m1_own, m4)) (λ (t: I64, h: Hs): Hs =
                 host @(nv, nb) (nt, half) (vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, t), own, h, body));
-            let seq = (m0, drop_all @nb (m1_done, own, allocs), m4);
+            let seq = (m0, drop_all @nb (m1_done, own, half, allocs), m4);
             let h = (seq, grid @(nv, nb) nt (h, vars, dev, half, v, base, count, step, allocs, body))#par;
             host @(nv, nb) (nt, half) (vars, dev, h, next)
         | When (len, body, next) =>
@@ -819,7 +1053,7 @@ anx lam get {np: Nat} (p: sched.Prog) (m0: mem.M 0, ps: «np; sched.Flat», dev:
 anx lam drop {np: Nat} (p: sched.Prog) (m0: mem.M 0, dev: «np; GF»): mem.M 0 =
     let (_, _, _, params, _, _) = sched.parts p;
     let (m0, m1, m4) = gpu.auto_init m0;
-    gpu.auto_deinit (m0, drop_all @np (m1, dev, params), m4);
+    gpu.auto_deinit (m0, drop_all @np (m1, dev, ‹np; ff›, params), m4);
 ///
 /// ### exec_dev
 ///
@@ -830,11 +1064,12 @@ anx lam exec_dev_as {np: Nat} (p: sched.Prog, nt: Nat, half: «np; Bool») (m0: 
     let (nv, nb, _, _, allocs, body) = sched.parts p;
     let (m0, m1, m4) = gpu.auto_init m0;
     let dev = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), core.bitcast GF 0I64)›;
-    let halves = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), half#(core.idx 0 np (core.idx2nat i)), ff)›;
-    let (m1, dev) = place @nb (m1, dev, allocs);
+    let halves = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), half#(core.idx 0 np (core.idx2nat i)),
+        (feeds_mma (core.idx2nat i, body, body), tt)#(mma_read (core.idx2nat i, body)))›;
+    let (m1, dev) = place @nb (m1, dev, halves, allocs);
     let (m0, m1, m4) = host @(nv, nb) (nt, halves) (‹nv; 0I64›, dev, (m0, m1, m4), body);
     let (m0, m1) = gpu.stream_sync (m0, m1, gpu.default_stream);
-    gpu.auto_deinit (m0, drop_all @nb (m1, dev, allocs), m4);
+    gpu.auto_deinit (m0, drop_all @nb (m1, dev, halves, allocs), m4);
 
 anx lam exec_dev {np: Nat} (p: sched.Prog, nt: Nat) (m0: mem.M 0, ps: «np; GF»): mem.M 0 = exec_dev_as @np (p, nt, ‹np; ff›) (m0, ps);
 ///

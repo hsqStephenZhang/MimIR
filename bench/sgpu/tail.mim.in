@@ -1,0 +1,6 @@
+let dot: S = sched.reduce (c, sched.sm80.reg, k, sched.lit 1, 0);
+let columns: S = sched.over (sched.tiles (sched.one (sched.tile (n, sched.lit 1))), sched.par (lane, sched.auto), dot);
+let simt: S = sched.rows (m, sched.lit 1, cta, columns);
+let prog = sched.lower (spec, simt, 0, ());
+extern fun gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 =
+    return (sgpu.exec_as (prog, THREADS, (tt, tt, tt)) (m0, (pa, pb, pc)));

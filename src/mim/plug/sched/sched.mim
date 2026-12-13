@@ -465,6 +465,7 @@ pub mod lays
     pub let rows = 0;
     pub lam panel (i w: Nat): Nat = core.nat.add (1, core.nat.add (i, core.nat.mul (8, w)));
     pub lam comb (i w: Nat): Nat = core.nat.add (1048577, core.nat.add (i, core.nat.mul (8, w)));
+    pub let swizzle = 2097152;
 end
 ///
 /// ## Target Data
@@ -530,6 +531,8 @@ pub mod sm80
     pub let mma_m16n8k16_ldm = 68;
     pub let fill_16 = 72;
     pub let fill_16_simt = 73;
+    /// One warp reduces a row of 32 values into an unpartitioned accumulator.
+    pub let warp_reduce_32 = 74;
     pub let ldmatrix_x4 = 1;
     pub let cp_async_16 = 2;
     pub let shfl_xor = 3;
@@ -628,7 +631,8 @@ anx nom Ex =
     | Shr:   [a: Ex, c: I64]
     | Mod:   [a: Ex, c: Nat]
     | Min:   [a b: Ex]
-    | Max:   [a b: Ex];
+    | Max:   [a b: Ex]
+    | Xor:   [a b: Ex];
 
 anx nom Sc =
     | Load: [buf: Nat, idx: Ex]
@@ -708,7 +712,8 @@ lam ex_eval {nv: Nat} (vars: «nv; I64») (e: Ex)@(core.pe.is_closed e): I64 =
         | Shr (a, c) => core.shr.l (ex_eval @nv vars a, c)
         | Mod (a, c) => core.rem c (ex_eval @nv vars a)
         | Min (a, b) => imin (ex_eval @nv vars a, ex_eval @nv vars b)
-        | Max (a, b) => imax (ex_eval @nv vars a, ex_eval @nv vars b);
+        | Max (a, b) => imax (ex_eval @nv vars a, ex_eval @nv vars b)
+        | Xor (a, b) => core.bit2.xor 0 (ex_eval @nv vars a, ex_eval @nv vars b);
 
 lam cell {sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (buf: Nat, idx: Ex): mem.Ptr (F, sp) =
     let bytes = core.bitcast (mem.Ptr (I8, sp)) (bufs#(core.idx 0 nb buf));
@@ -881,7 +886,8 @@ anx lam ex_const (e: Ex)@(core.pe.is_closed e): Bool =
         | Shr (a, _) => ex_const a
         | Mod (a, _) => ex_const a
         | Min (a, b) => (ff, ex_const a)#(ex_const b)
-        | Max (a, b) => (ff, ex_const a)#(ex_const b);
+        | Max (a, b) => (ff, ex_const a)#(ex_const b)
+        | Xor (a, b) => (ff, ex_const a)#(ex_const b);
 /// The operators, combiners and identities of a loop program's scalars.
 anx lam op_apply (op: Nat, x y z: math.F32): math.F32 = apply (op, x, y, z);
 anx lam op_combine (comb: Nat, x y: math.F32): math.F32 = combine (comb, x, y);

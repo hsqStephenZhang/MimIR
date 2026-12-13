@@ -1,39 +1,61 @@
 // RUN: %mim %s -o - | %FileCheck %s
 
-// Design 09 §9.3.2: Welder's plan of its Figure 5, Conv → ReLU → MaxPool, connected in registers and in shared memory.
+// Design 09 §9.3.2 & Design 16 §6.1 #11: Welder's plan of its Figure 5, Conv → ReLU → MaxPool, connected in registers and in shared memory.
 // The level an edge connects at is the level the consumer's prefix keeps the producer in; Welder's tile propagation is the footprint each `keep` derives.
 
 plugin core;
 plugin sched;
 
-let S = sched.Sched (5, 8);
-let (oh, ow, co, ci, kh, kw, ph, pw) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
-let (c, r, p) = (2_5, 3_5, 4_5);
+let S = sched.Sched (5, 10);
+let Val = sched.Val (5, 10);
+let Acc = sched.Access (5, 10);
+let (h, w, co, ci, kh, kw, oh, ow, ph, pw) = (0_10, 1_10, 2_10, 3_10, 4_10, 5_10, 6_10, 7_10, 8_10, 9_10);
+let (x, wt, c, r, p) = (0_5, 1_5, 2_5, 3_5, 4_5);
+let none = sched.list @0 @(Idx 10) ();
 
-// Conv–ReLU in registers: `relu(c)` is applied to the accumulator, so `c` is never kept.
-let acc: S   = sched.carry (sched.one c, sched.sm80.reg, ci);
-let mma: S   = sched.over (sched.tiles (sched.list (sched.tile (ci, sched.hole 3), sched.tile (kh, sched.lit 1), sched.tile (kw, sched.lit 1))), sched.seq,
-    sched.atom (sched.sm80.mma_m16n8k16, c));
-let conv: S  = sched.block (sched.list (acc, mma));
-// ReLU–MaxPool in shared memory: the pool window reads `r` with its overlap.
-let keep_r: S = sched.keep (sched.one r, sched.sm80.smem, conv);
-let pool_acc: S = sched.carry (sched.one p, sched.sm80.reg, ph);
-let pool: S  = sched.over (sched.tiles (sched.list (sched.tile (ph, sched.lit 1), sched.tile (pw, sched.lit 1))), sched.seq, sched.atom (sched.sm80.shfl_xor, p));
-let fig5: S  = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
-    sched.par (sched.view (sched.sm80.cta, 1), sched.auto), sched.block (sched.list (keep_r, pool_acc, pool)));
+// Spec: c[h,w,co] = Σ_{ci,kh,kw} x[h+kh-1,w+kw-1,ci]·wt[co,ci,kh,kw]
+//       r[h,w,co] = relu(c[h,w,co])
+//       p[oh,ow,co] = max_{ph,pw} r[oh+ph, ow+pw, co]
+let vx: Val  = sched.input (sched.list (h, w, ci));
+let vwt: Val = sched.input (sched.list (co, ci, kh, kw));
+let ax: Acc  = sched.padded (x, sched.list (sched.ax_sum (h, kh), sched.ax_sum (w, kw), sched.ax ci), sched.list (1, 1, 0));
+let awt: Acc = sched.access (wt, sched.list (sched.ax co, sched.ax ci, sched.ax kh, sched.ax kw));
+let ac: Acc  = sched.access (c, sched.list (sched.ax h, sched.ax w, sched.ax co));
+let ar: Acc  = sched.padded (r, sched.list (sched.ax_sum (oh, ph), sched.ax_sum (ow, pw), sched.ax co), sched.list (0, 0, 0));
+let vc: Val  = sched.compute (sched.list (h, w, co), sched.ops.mul, sched.list (ax, awt), sched.list (ci, kh, kw), sched.combs.sum);
+let vr: Val  = sched.compute (sched.list (h, w, co), sched.ops.relu, sched.one ac, none, sched.combs.sum);
+let vp: Val  = sched.compute (sched.list (oh, ow, co), sched.ops.id, sched.one ar, sched.list (ph, pw), sched.combs.max);
+let fig5_spec = λ (hh ww cin cout: Nat): sched.Spec (5, 10) =
+    sched.spec (sched.list (hh, ww, cout, cin, 3, 3, hh, ww, 2, 2), sched.list (vx, vwt, vc, vr, vp), sched.one p);
 
-// Welder's first search step tries each level for an edge: for ReLU–MaxPool, global memory is the unfused plan.
-let unfused_r: S = sched.keep (sched.one r, sched.sm80.global, conv);
-let unfused: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
-    sched.par (sched.view (sched.sm80.cta, 1), sched.auto), sched.block (sched.list (unfused_r, pool_acc, pool)));
+let cta  = sched.view (sched.sm80.cta, 1);
+let lane = sched.view (sched.sm80.thread, 1);
+
+// Conv–ReLU in registers: `c` is kept in a thread's register, `relu(c)` writes `r` into the enclosing keep box.
+let conv_cell: S = sched.keep (sched.one c, sched.sm80.reg, sched.reduce (c, sched.sm80.reg, ci, sched.hole 3, 0));
+let relu_cell: S = sched.block (sched.list (conv_cell, sched.atom (0, r)));
+let conv_tile: S = sched.over (sched.tiles (sched.list (sched.tile (h, sched.lit 1), sched.tile (w, sched.lit 1), sched.tile (co, sched.lit 1))),
+    sched.par (lane, sched.auto), relu_cell);
+
+// ReLU–MaxPool in shared memory: the pool window reads `r` with its overlap (halo derived from `ar`).
+let keep_r: S = sched.keep (sched.one r, sched.sm80.smem, conv_tile);
+let pool_cell: S = sched.reduce (p, sched.sm80.reg, ph, sched.lit 1, 0);
+let pool_tile: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.lit 1), sched.tile (ow, sched.lit 1), sched.tile (co, sched.lit 1))),
+    sched.par (lane, sched.auto), pool_cell);
+let fig5: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
+    sched.par (cta, sched.auto), sched.block (sched.list (keep_r, pool_tile)));
+
+// Unfused plan (two top-level CTA launches separated by global memory, obeying G2/G3):
+let k1_conv: S = sched.over (sched.tiles (sched.list (sched.tile (h, sched.hole 0), sched.tile (w, sched.hole 1), sched.tile (co, sched.hole 2))),
+    sched.par (cta, sched.auto), conv_tile);
+let k2_pool: S = sched.over (sched.tiles (sched.list (sched.tile (oh, sched.hole 0), sched.tile (ow, sched.hole 1), sched.tile (co, sched.hole 2))),
+    sched.par (cta, sched.auto), pool_tile);
+let unfused: S = sched.block (sched.list (sched.keep (sched.one r, sched.sm80.global, k1_conv), k2_pool));
 let edge_levels: S = sched.either (fig5, unfused);
 
-// CHECK: extern fun edge_levels_nodes
-// CHECK-NEXT: return 16;
-extern fun edge_levels_nodes (): Nat = return (sched.nodes edge_levels);
 // CHECK: extern fun holes
 // CHECK-NEXT: return 4;
 extern fun holes (): Nat = return (sched.holes fig5);
-// CHECK: extern fun nodes
-// CHECK-NEXT: return 8;
-extern fun nodes (): Nat = return (sched.nodes fig5);
+// CHECK: extern fun runs
+// CHECK-NEXT: return 4;
+extern fun runs (): Nat = return (core.nat.add (core.nat.add (sched.replay (fig5_spec (6, 6, 4, 4), fig5, 4, (2, 2, 2, 2)), sched.replay (fig5_spec (6, 6, 4, 4), unfused, 4, (2, 2, 2, 2))), sched.replay (fig5_spec (6, 6, 4, 4), edge_levels, 4, (2, 2, 2, 2))));

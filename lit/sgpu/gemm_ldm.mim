@@ -2,13 +2,46 @@
 // RUN: %mim -p opt -p gpu %s -p nvptx -X nvptx:sm=86 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
 // RUN: %FileCheck %s --input-file=%t_dev.ll
 
+// RUN: sed 's/let depth = 2;/let depth = 3;/' %s > %t.mim
+// RUN: %mim -p opt -p gpu %t.mim -p nvptx -X nvptx:sm=86 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --check-prefix=RING --input-file=%t_dev.ll
+
+// RUN: sed 's/sched.lays.panel (1, 8)/sched.lays.swizzle/g' %s > %t_swiz.mim
+// RUN: %mim -p opt -p gpu %t_swiz.mim -p nvptx -X nvptx:sm=86 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --check-prefix=SWIZ --input-file=%t_dev.ll
+
+// SWIZ: xor i64
+// SWIZ: call void @llvm.nvvm.cp.async.cg.shared.global.16
+// SWIZ: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16
+// SWIZ: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x2.trans.b16
+// SWIZ: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+
+// RING: call void @llvm.nvvm.cp.async.commit.group
+// RING-NOT: call void @llvm.nvvm.cp.async.wait.group
+// RING: call void @llvm.nvvm.cp.async.commit.group
+// RING-NEXT: call void @llvm.nvvm.cp.async.wait.group(i32 1)
+// RING-NEXT: call void @llvm.nvvm.barrier0
+// RING: call void @llvm.nvvm.cp.async.commit.group
+// RING: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+// RING: call void @llvm.nvvm.cp.async.wait.group(i32 1)
+// RING-NEXT: call void @llvm.nvvm.barrier0
+
 // The product of two arrays of F16 as a device with Tensor Cores runs it: `cp.async` fills the tiles a step ahead, `ldmatrix` loads the operands of `mma.sync`.
+// CHECK: call void @llvm.nvvm.cp.async.cg.shared.global.16
+// CHECK-NOT: call void @llvm.nvvm.cp.async.commit.group
+// CHECK-NOT: call void @llvm.nvvm.barrier0
+// CHECK: call void @llvm.nvvm.cp.async.cg.shared.global.16
+// CHECK: call void @llvm.nvvm.cp.async.commit.group
+// CHECK-NEXT: call void @llvm.nvvm.cp.async.wait.group(i32 0)
+// CHECK-NEXT: call void @llvm.nvvm.barrier0
 // CHECK: call void @llvm.nvvm.cp.async.cg.shared.global.16
 // CHECK: call void @llvm.nvvm.cp.async.commit.group
 // CHECK: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4.b16
 // CHECK: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x2.trans.b16
 // CHECK: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
 // CHECK: call void @llvm.nvvm.cp.async.wait.group(i32 0)
+// CHECK-NEXT: call void @llvm.nvvm.barrier0
+// CHECK: store <2 x half>
 plugin core;
 plugin mem;
 plugin sched;
@@ -33,7 +66,8 @@ let warp = sched.view (sched.sm80.thread, 32);
 let micro: S = sched.over (T2 (16, 16), sched.par (warp, sched.auto), sched.over (T2 (16, 8), sched.seq, sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq, sched.atom (sched.sm80.mma_m16n8k16_ldm, c))));
 let pack_a: S = sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.panel (1, 8), sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 1), sched.tile (k, sched.lit 8))), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, a)));
 let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.panel (1, 8), sched.over (sched.tiles (sched.list (sched.tile (k, sched.lit 1), sched.tile (n, sched.lit 8))), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, b)));
-let kc: S = sched.pipeline (k, sched.lit 16, sched.lit 2, sched.list (pack_a, pack_b, micro), sched.list @0 @sched.Role ());
+let depth = 2;
+let kc: S = sched.pipeline (k, sched.lit 16, sched.lit depth, sched.list (pack_a, pack_b, micro), sched.list @0 @sched.Role ());
 let simt: S = sched.over (T2 (32, 32), sched.par (cta, sched.auto), sched.block (sched.list (sched.carry (sched.one c, sched.sm80.reg, k), kc)));
 let prog = sched.lower (spec, simt, 0, ());
-extern fun gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec_as (prog, 128, (tt, tt, ff)) (m0, (pa, pb, pc)));
+extern fun gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 = return (sgpu.exec_as (prog, 128, (tt, tt, tt)) (m0, (pa, pb, pc)));

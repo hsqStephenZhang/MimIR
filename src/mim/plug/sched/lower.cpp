@@ -79,6 +79,13 @@ Ex max(Ex a, Ex b) {
     return mk(ExK::Max, 0, a, b);
 }
 
+Ex bxor(Ex a, Ex b) {
+    if (is_cst(a)) std::swap(a, b);
+    if (is_cst(a)) return cst(a->c ^ b->c);
+    if (is_cst(b) && b->c == 0) return a;
+    return mk(ExK::Xor, 0, a, b);
+}
+
 Sc load(size_t buf, Ex idx) {
     auto s = std::make_shared<ScNode>();
     s->k   = ScK::Load;
@@ -191,6 +198,8 @@ struct Bind {
     /// The axis stored innermost as `comb_n` panels of `comb_w` with the offset within a panel major.
     std::optional<size_t> comb;
     Int comb_w = 1, comb_n = 1;
+    /// Bank-conflict-free 16B-granule XOR swizzle for row-major 2D+ tiles (`idx ^ (((idx >> (swiz_shift + 3)) & ((1 << swiz_bits) - 1)) << 3)`).
+    int swiz_bits = 0, swiz_shift = 0;
     /// The tiles of the parallel loops the box is dealt out among: an executor's cells are contiguous.
     std::vector<Int> part, part_in, part_out;
     u64 part_at = 0, part_n = 0;
@@ -212,6 +221,7 @@ struct Step {
     Int ts;
     Ex lo;
     bool par;
+    u64 at = 0, units = 0;
 };
 
 struct SplitRule {
@@ -379,8 +389,18 @@ private:
         b->lanes     = lanes;
         b->lane_axis = lane_axis;
         b->stride.assign(box.size(), 1);
-        constexpr u64 Comb = u64(1) << 20;
-        if (lay && *lay > Comb && (*lay - Comb - 1) % 8 < box.size()) {
+        constexpr u64 Comb    = u64(1) << 20;
+        constexpr u64 Swizzle = u64(1) << 21;
+        if (lay && *lay == Swizzle) {
+            if (box.size() >= 2) {
+                auto cols = u64(std::max<Int>(1, box.back().cap));
+                if (cols >= 16 && std::has_single_bit(cols)) {
+                    int logC      = std::countr_zero(cols);
+                    b->swiz_bits  = std::min(3, logC - 3);
+                    b->swiz_shift = std::max(3, logC - 3);
+                }
+            }
+        } else if (lay && *lay > Comb && (*lay - Comb - 1) % 8 < box.size()) {
             auto w = Int((*lay - Comb - 1) / 8);
             if (w > 1 && (w & (w - 1)) == 0) {
                 b->comb   = (*lay - Comb - 1) % 8;
@@ -455,6 +475,10 @@ private:
             } else {
                 idx = add(idx, mul(x, b.stride[i]));
             }
+        }
+        if (b.swiz_bits > 0) {
+            auto row_bits = mod(div(idx, Int(1) << (b.swiz_shift + 3)), Int(1) << b.swiz_bits);
+            idx           = bxor(idx, mul(row_bits, 8));
         }
         return idx;
     }
@@ -617,21 +641,25 @@ private:
 
     /// Loops over the ranges `r`, innermost last, binding `p[i]`; a range of one point needs no loop.
     template<class F>
-    void nest(const SRs& r, size_t i, std::vector<Ex>& p, F&& leaf) {
+    void nest(const SRs& r, size_t i, std::vector<Ex>& p, F&& leaf, bool threads = false) {
         if (i == r.size()) return leaf();
         if (r[i].size && *r[i].size == 1) {
             p[i] = r[i].lo;
-            return nest(r, i + 1, p, leaf);
+            return nest(r, i + 1, p, leaf, threads);
         }
         Stmt f;
         f.k   = StK::For;
         f.var = vars_++;
         f.lo  = r[i].lo;
         f.hi  = r[i].hi;
-        f.vec = i + 1 == r.size();
+        f.vec = !threads && i + 1 == r.size();
+        if (threads) {
+            f.at   = 2; // sm80.thread
+            f.at_n = 1;
+        }
         p[i]  = var(f.var);
         out_.push_back(&f.body);
-        nest(r, i + 1, p, leaf);
+        nest(r, i + 1, p, leaf, threads);
         out_.pop_back();
         emit(std::move(f));
     }
@@ -640,9 +668,14 @@ private:
         const auto& val = spec_.vals[w];
         if (val.input && bound_[w].empty())
             throw Violation{std::format("an `atom` copies the input v{} where no `keep` holds it", w)};
+        auto& b            = *bound_[w].back();
+        const Bind* staged = nullptr;
+        if (!val.input && b.kind == Kind::Keep && bound_[w].size() >= 2) {
+            const auto* prev = bound_[w][bound_[w].size() - 2];
+            if (prev->kind == Kind::Keep && prev->written) staged = prev;
+        }
         auto axes = val.dims;
-        axes.insert(axes.end(), val.red.begin(), val.red.end());
-        auto& b                 = *bound_[w].back();
+        if (!staged) axes.insert(axes.end(), val.red.begin(), val.red.end());
         const Bind* welford_sum = nullptr;
         if (b.kind == Kind::Carry && bound_[w].size() > 1 && b.count)
             if (auto rule = lifted(w); rule && rule->law == 4 && rule->vs[1] == w) {
@@ -668,16 +701,19 @@ private:
             Sc x;
             if (val.input)
                 x = input(w, q);
+            else if (staged)
+                x = value(*staged, cell(*staged, q));
             else if (welford_sum) {
                 auto mu = op(ScK::Op, 6, {value(*welford_sum, cell(*welford_sum, q)), count(b.count)});
                 x       = op(ScK::Op, 11, {eval_read(val.reads[0], p), std::move(mu)});
             } else
                 x = eval(w, p);
-            if (val.red.empty()) return store(b, c, x, false);
+            if (val.red.empty() || staged) return store(b, c, x, false);
             if (b.lanes > 1) c = add(c, mul(mod(p[b.lane_axis], Int(b.lanes)), b.cells));
             store(b, c, x, true);
         };
-        if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
+        if (!staged)
+            if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
         nest(rs, 0, ps, leaf);
     }
 
@@ -692,6 +728,8 @@ private:
             for (size_t i = 0; i != rs.size(); ++i)
                 whole &= same(b.box[i].lo, rs[i].lo) && same(b.box[i].hi, rs[i].hi);
             if (whole) return &b;
+            if (auto rule = lifted(b.v); rule && rule->law == 3)
+                throw Violation{"a register softmax epilogue must follow the accumulator's fragment"};
         }
         return nullptr;
     }
@@ -825,7 +863,7 @@ private:
             if (n.depth.kind == Size_ctor::Lit) f.ahead = size_of(n.depth, holes_, {0, 1});
             out_.push_back(&f.body);
             if (par) alloc_.push_back(&f.allocs);
-            steps_.push_back({t.d, ts, x.lo, par});
+            steps_.push_back({t.d, ts, x.lo, par, n.at, n.at_n});
             auto v = var(f.var);
             if (exact)
                 body(v, add(v, cst(ts)), ts, ts);
@@ -900,6 +938,16 @@ private:
                 if (n.atom < collective) {
                     atom(n.vs[0], r);
                 } else {
+                    if (n.atom == 74) {
+                        auto v = n.vs[0];
+                        const auto& val = spec_.vals[v];
+                        if (steps_.empty() || steps_.back().at != 2 || steps_.back().units != 32
+                            || val.red.size() != 1 || r[val.red.front()].size != 32 || val.comb > 1
+                            || !std::ranges::all_of(val.dims, [&](auto d) { return r[d].size == 1; })
+                            || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
+                            || bound_[v].back()->lanes != 1 || !bound_[v].back()->part.empty())
+                            throw Violation{"warp_reduce_32 needs a warp per row and 32 inputs for a shared sum or max"};
+                    }
                     Stmt a;
                     a.k  = StK::Atom;
                     a.at = n.atom;
@@ -943,6 +991,28 @@ private:
         return nullptr;
     }
 
+    // A cooperative merge belongs to the CTA, outside any lane or warp loop.
+    bool in_cta() const {
+        for (auto it = steps_.rbegin(); it != steps_.rend(); ++it)
+            if (it->units) return it->at == 1;
+        return false;
+    }
+
+    // Follow only the path that produces this MMA result. Earlier sibling
+    // loops may distribute unrelated reductions over individual lanes.
+    const Node* warp_dealer(size_t v, const SRs& box, std::span<const NodeP> kids) {
+        for (const auto& k : kids) {
+            if (!names(v, *k)) continue;
+            if (k->kind == Sched_ctor::Over && k->par) {
+                if (k->at != 2 || k->at_n != 32) return nullptr;
+                return dealer(v, box, {&k, 1});
+            }
+            if (k->kind == Sched_ctor::Block || k->kind == Sched_ctor::Over)
+                return warp_dealer(v, box, k->kids);
+        }
+        return nullptr;
+    }
+
     void merge(const LiftRule& rule, const std::vector<Bind*>& group) {
         if (rule.law == 4) return merge_moments(rule, group);
         auto lead = std::ranges::find(group, rule.vs[0], &Bind::v);
@@ -951,12 +1021,13 @@ private:
         auto& bm   = **lead;
         auto& lm   = *bound_[bm.v][bound_[bm.v].size() - 2];
         auto mdims = spec_.vals[bm.v].dims;
+        bool threads = rule.law == 3 && in_cta();
         for (auto b : group) {
             if (b == &bm) continue;
             auto& low        = *bound_[b->v][bound_[b->v].size() - 2];
             const auto& dims = spec_.vals[b->v].dims;
             std::vector<Ex> q(b->box.size());
-            nest(b->box, 0, q, [&] {
+            auto combine = [&] {
                 std::vector<Ex> qm;
                 for (auto d : mdims) {
                     auto i = std::ranges::find(dims, d);
@@ -970,15 +1041,28 @@ private:
                 auto lc = cell(low, q);
                 store(low, lc, op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
                       false);
-            });
+            };
+            if (!low.part.empty()
+                && (low.part != b->part || low.frag_p != b->frag_p || low.frag_g != b->frag_g
+                    || low.part_at != b->part_at || low.part_n != b->part_n
+                    || !std::ranges::equal(low.box, b->box, [](const auto& a, const auto& b) {
+                           return same(a.lo, b.lo) && same(a.hi, b.hi);
+                       })))
+                throw Violation{"online_softmax requires matching accumulator ownership"};
+            if (!b->part.empty()) {
+                auto tile = b->box;
+                part_nest(*b, tile, 0, q, combine);
+            } else {
+                nest(b->box, 0, q, combine, threads);
+            }
         }
         std::vector<Ex> q(bm.box.size());
-        nest(bm.box, 0, q, [&] { store(lm, cell(lm, q), value(bm, cell(bm, q)), true); });
+        nest(bm.box, 0, q, [&] { store(lm, cell(lm, q), value(bm, cell(bm, q)), true); }, threads);
     }
 
-    /// How many nodes below `n` name `v`.
+    /// How many computing atoms below `n` produce `v`.
     size_t names(size_t v, const Node& n) const {
-        size_t res = std::ranges::find(n.vs, v) != n.vs.end();
+        size_t res = n.kind == Sched_ctor::Atom && std::ranges::find(n.vs, v) != n.vs.end();
         for (const auto& k : n.kids)
             res += names(v, *k);
         return res;
@@ -989,6 +1073,12 @@ private:
         for (size_t w = 0; w != spec_.vals.size(); ++w) {
             const auto& reads = spec_.vals[w].reads;
             if (std::ranges::none_of(reads, [&](const Access& a) { return a.v == v; })) continue;
+            // An inlined epilogue has no Atom of its own. Its consumers
+            // determine whether the reduction has to escape the block.
+            if (facts_.inlined[w]) {
+                if (!local(w)) return false;
+                continue;
+            }
             size_t in = 0;
             for (const auto& k : blocks_.back())
                 in += names(w, *k);
@@ -1015,8 +1105,16 @@ private:
                 if (g == groups.end()) g = groups.insert(g, {rule, {}});
                 g->second.push_back(b.get());
             }
-        for (const auto& [rule, group] : groups)
+        for (const auto& [rule, group] : groups) {
+            // An enclosing CTA that also normalizes the entire state needs no global scratch merge.
+            if (rule->law == 3 && in_cta() && group.size() == rule->vs.size()
+                && std::ranges::all_of(group, [&](const Bind* b) {
+                       return bound_[b->v].size() == 2 && bound_[b->v].front()->kind == Kind::Global
+                           && std::ranges::find(spec_.outs, b->v) == spec_.outs.end() && local(b->v);
+                   }))
+                continue;
             merge(*rule, group);
+        }
         for (auto it = scope.rbegin(); it != scope.rend(); ++it) {
             auto& b = **it;
             if (b.cnt_buf && !touched_[*b.cnt_buf]) {
@@ -1031,17 +1129,23 @@ private:
             if (b.kind != Kind::Carry && !(b.kind == Kind::Keep && out)) continue;
             if (b.kind == Kind::Carry && !b.written) continue;
             if (b.kind == Kind::Carry && !out && below.kind == Kind::Global && local(b.v)) continue;
-            auto rs = b.box;
+            auto rs      = b.box;
+            bool covered = true;
             if (below.kind != Kind::Global)
                 for (size_t i = 0; i != rs.size(); ++i) {
+                    bool same_box = same(rs[i].lo, below.box[i].lo) && same(rs[i].hi, below.box[i].hi);
+                    bool inside   = is_cst(below.box[i].lo) && is_cst(below.box[i].hi)
+                                 && below.box[i].lo->c <= rs[i].bound.lo && rs[i].bound.hi <= below.box[i].hi->c;
+                    if (same_box || inside) continue;
                     rs[i].lo   = max(rs[i].lo, below.box[i].lo);
                     rs[i].hi   = min(rs[i].hi, below.box[i].hi);
                     rs[i].size = std::nullopt;
+                    covered    = false;
                 }
             std::vector<Ex> q(rs.size());
-            bool acc   = b.kind == Kind::Carry && !(below.kind == Kind::Global && complete(b));
+            bool acc   = b.kind == Kind::Carry && !complete(b);
             auto flush = [&] { store(below, cell(below, q), value(b, cell(b, q)), acc); };
-            if (!b.part.empty() && below.kind == Kind::Global)
+            if (!b.part.empty() && covered)
                 part_nest(b, rs, 0, q, flush);
             else
                 nest(rs, 0, q, flush);
@@ -1156,8 +1260,22 @@ private:
                     if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
-            auto dealt = lanes == 1 && !lifted(v) ? dealer(v, box, rest) : nullptr;
+            auto rule = lifted(v);
+            auto dealt = lanes == 1 && !rule ? dealer(v, box, rest) : nullptr;
+            if (lanes == 1 && rule && rule->law == 3 && n.mem == 0 && in_cta()
+                && rule->vs.size() >= 3 && rule->vs[2] == v && !fragment(atom_of(v, rest)).empty())
+                dealt = warp_dealer(v, box, rest);
             auto frag  = dealt ? fragment(atom_of(v, rest)) : std::vector<std::pair<Int, Int>>{};
+            if (!frag.empty() && frag.size() < box.size()) {
+                std::vector<std::pair<Int, Int>> padded;
+                size_t fi = 0;
+                for (const auto& bx : box)
+                    if (box.size() - padded.size() > frag.size() - fi && bx.size && *bx.size == 1)
+                        padded.push_back({1, 1});
+                    else if (fi < frag.size())
+                        padded.push_back(frag[fi++]);
+                if (padded.size() == box.size() && fi == frag.size()) frag = std::move(padded);
+            }
             if (!frag.empty() && frag.size() != box.size()) throw Violation{"an atom's fragment has other axes than what it accumulates"};
             scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag));
             auto& b = *scopes_.back().back();
@@ -1240,6 +1358,12 @@ private:
     }
 
     void foot_reads(size_t v, FootBox& box, size_t w, const SRs& r) {
+        if (w == v) {
+            const auto& dims = spec_.vals[v].dims;
+            for (size_t i = 0; i != dims.size(); ++i)
+                box[i] = box[i] ? hull(*box[i], r[dims[i]]) : r[dims[i]];
+            return;
+        }
         for (const auto& a : spec_.vals[w].reads) {
             const auto& u = spec_.vals[a.v];
             if (a.v == v) {
@@ -1298,6 +1422,7 @@ struct Machine {
             case ExK::Mod: return ex(e->a) - floor_div(ex(e->a), e->c) * e->c;
             case ExK::Min: return std::min(ex(e->a), ex(e->b));
             case ExK::Max: return std::max(ex(e->a), ex(e->b));
+            case ExK::Xor: return ex(e->a) ^ ex(e->b);
         }
         return 0;
     }

@@ -291,11 +291,21 @@ private:
         const auto& val = spec_.vals[w];
         if (val.input && bound_[w].empty())
             throw Violation{std::format("an `atom` copies the input v{} where no `keep` holds it", w)};
+        auto& b              = *bound_[w].back();
+        const Binding* staged = nullptr;
+        if (!val.input && b.kind == Kind::Keep && bound_[w].size() >= 2) {
+            const auto* prev = bound_[w][bound_[w].size() - 2];
+            if (prev->kind == Kind::Keep) {
+                Point q0;
+                for (auto d : val.dims)
+                    q0.push_back(r[d].lo);
+                if (prev->cells.contains(q0) && complete(*prev, prev->cells.at(q0))) staged = prev;
+            }
+        }
         auto axes = val.dims;
-        axes.insert(axes.end(), val.red.begin(), val.red.end());
+        if (!staged) axes.insert(axes.end(), val.red.begin(), val.red.end());
         for (auto d : axes)
             if (r[d].empty()) return;
-        auto& b                    = *bound_[w].back();
         const Binding* welford_sum = nullptr;
         u64 tile_n                 = 1;
         for (auto d : val.red)
@@ -317,17 +327,25 @@ private:
             double x;
             if (val.input)
                 x = input(w, q);
-            else if (welford_sum && welford_sum->cells.contains(q)
+            else if (staged) {
+                if (!staged->cells.contains(q))
+                    throw Violation{std::format("v{} is staged at {} outside the box its outer `keep` holds", w, show(q))};
+                auto sc = staged->cells.at(q);
+                if (!complete(*staged, sc))
+                    throw Violation{std::format("v{} is staged at {} before its outer `keep` is complete", w, show(q))};
+                x = staged->raw ? settled(*staged, sc, q) : value(*staged, sc);
+            } else if (welford_sum && welford_sum->cells.contains(q)
                      && welford_sum->cnt[welford_sum->cells.at(q)] == tile_n) {
                 auto mu    = apply(6, {value(*welford_sum, welford_sum->cells.at(q)), double(tile_n)});
                 x          = apply(11, {eval_read(val.reads[0], p), mu});
                 b.centered = true;
             } else
                 x = eval(w, p);
-            if (val.red.empty()) {
+            if (val.red.empty() || staged) {
                 stamp(b, c, q);
                 b.val[c]  = x;
                 b.done[c] = 1;
+                if (staged) b.cnt[c] = b.need;
             } else {
                 contribute(b, c, q, b.lanes > 1 ? size_t(p[b.lane_axis]) % b.lanes : 0, x, 1);
             }

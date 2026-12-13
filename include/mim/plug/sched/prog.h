@@ -9,7 +9,7 @@
 /// It is what the reference semantics does on every tile, with the tiles as loops.
 namespace mim::plug::sched::ir {
 
-enum class ExK { Const, Var, Add, Sub, Mul, Div, Mod, Min, Max };
+enum class ExK { Const, Var, Add, Sub, Mul, Div, Mod, Min, Max, Xor };
 
 /// An index expression; `Mul`, `Div` and `Mod` take `c` as their right operand.
 struct ExNode;

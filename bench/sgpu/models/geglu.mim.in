@@ -1,0 +1,52 @@
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (8, 3);
+let Val = sched.Val (8, 3);
+let Acc = sched.Access (8, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (x, w1, b1, w3, g, a, u, y) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let none = sched.list @0 @(Idx 3) ();
+
+let vx: Val  = sched.input (sched.list (m, k));
+let vw1: Val = sched.input (sched.list (k, n));
+let vb1: Val = sched.input (sched.one n);
+let vw3: Val = sched.input (sched.list (k, n));
+
+let ax: Acc  = sched.access (x,  sched.list (sched.ax m, sched.ax k));
+let aw1: Acc = sched.access (w1, sched.list (sched.ax k, sched.ax n));
+let ab1: Acc = sched.access (b1, sched.one (sched.ax n));
+let aw3: Acc = sched.access (w3, sched.list (sched.ax k, sched.ax n));
+let ag: Acc  = sched.access (g,  sched.list (sched.ax m, sched.ax n));
+let aa: Acc  = sched.access (a,  sched.list (sched.ax m, sched.ax n));
+let au: Acc  = sched.access (u,  sched.list (sched.ax m, sched.ax n));
+
+let vg: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (ax, aw1), sched.one k, sched.combs.sum);
+let va: Val = sched.compute (sched.list (m, n), sched.ops.gelu_tanh_add, sched.list (ag, ab1), none,        sched.combs.sum);
+let vu: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (ax, aw3), sched.one k, sched.combs.sum);
+let vy: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (aa, au),  none,        sched.combs.sum);
+let sp = sched.spec (sched.list (2048, 1024, 512), sched.list (vx, vw1, vb1, vw3, vg, va, vu, vy), sched.one y);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let warp = sched.view (sched.sm80.thread, 32);
+let lane = sched.view (sched.sm80.thread, 1);
+
+let pack2 = λ (v: Idx 8, r c: Idx 3): S =
+    sched.keep_as (sched.one v, sched.sm80.smem, sched.lays.swizzle,
+        sched.over (sched.tiles (sched.list (sched.tile (r, sched.lit 1), sched.tile (c, sched.lit 8))),
+            sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, v)));
+let mma_of = λ (v: Idx 8): S =
+    sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 16), sched.tile (n, sched.lit 32))), sched.par (warp, sched.auto),
+        sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 16), sched.tile (n, sched.lit 8))), sched.seq,
+            sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq,
+                sched.atom (sched.sm80.mma_m16n8k16_ldm, v))));
+let shared_k: S = sched.pipeline (k, sched.lit 32, sched.lit 3, sched.list (pack2 (x, m, k), pack2 (w1, k, n), pack2 (w3, k, n), mma_of g, mma_of u), sched.list @0 @sched.Role ());
+let epi: S = sched.atom (0, y);
+let fused: S = sched.over (sched.tiles (sched.list (sched.tile (m, sched.lit 64), sched.tile (n, sched.lit 64))),
+    sched.par (cta, sched.auto),
+    sched.block (sched.list (sched.carry (sched.list (g, u), sched.sm80.reg, k), shared_k, epi)));
+
+extern fun geglu (m0: mem.M 0, px pw1 pb1 pw3 py: sched.Flat): mem.M 0 =
+    return (sgpu.exec_as (sched.lower (sp, fused, 0, ()), 256, (tt, tt, ff, tt, tt)) (m0, (px, pw1, pb1, pw3, py)));
