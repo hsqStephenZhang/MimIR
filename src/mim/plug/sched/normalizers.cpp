@@ -32,9 +32,10 @@ std::optional<Input> gather(const Def* c, const Def* spec, const Def* s, const D
     return Input{std::move(*sp), std::move(rt), std::move(*hs)};
 }
 
-void reject(const Def* arg, std::string_view axm, const ir::Violation& v) {
+const Def* reject(const Def* type, const Def* arg, std::string_view axm, const ir::Violation& v) {
     auto& e = arg->blame("`{}` rejects the schedule: {}", axm, v.what);
     if (arg->world().driver().arg_nat("sched", "strict").value_or(0)) e.bail();
+    return type->world().bot(type);
 }
 
 } // namespace
@@ -47,8 +48,7 @@ const Def* normalize_replay(const Def* type, const Def* c, const Def* arg) {
     try {
         return w.lit_nat(ir::replay(in->spec, *in->root, in->holes, math_spec(w.driver())));
     } catch (const ir::Violation& v) {
-        reject(arg, "sched.replay", v);
-        return nullptr;
+        return reject(type, arg, "sched.replay", v);
     }
 }
 
@@ -61,8 +61,7 @@ const Def* normalize_peak(const Def* type, const Def* c, const Def* arg) {
     try {
         return w.lit_nat(ir::peak(in->spec, ir::facts(in->spec, *in->root), *in->root, in->holes, *m));
     } catch (const ir::Violation& v) {
-        reject(arg, "sched.peak", v);
-        return nullptr;
+        return reject(type, arg, "sched.peak", v);
     }
 }
 
@@ -72,8 +71,7 @@ const Def* normalize_spec_of(const Def* type, const Def* c, const Def* arg) {
     try {
         return bridge(type->world(), arg, *V, *X);
     } catch (const ir::Violation& v) {
-        reject(arg, "sched.spec_of", v);
-        return nullptr;
+        return reject(type, arg, "sched.spec_of", v);
     }
 }
 
@@ -106,8 +104,7 @@ const Def* lower_impl(const Def* type,
         return encode(type->world(), type, ir::lower(in->spec, *in->root, in->holes, {}, lanes, collapse_par), ms,
                       lanes);
     } catch (const ir::Violation& v) {
-        reject(arg, axm, v);
-        return nullptr;
+        return reject(type, arg, axm, v);
     }
 }
 
@@ -129,8 +126,7 @@ naive_impl(const Def* type, const Def* c, const Def* arg, const Def* spec, MathS
         auto lanes = cpu_lanes(type->world().driver());
         return encode(type->world(), type, ir::lower(*sp, root, {}, {}, lanes), ms, lanes);
     } catch (const ir::Violation& v) {
-        reject(arg, axm, v);
-        return nullptr;
+        return reject(type, arg, axm, v);
     }
 }
 
@@ -141,8 +137,7 @@ const Def* normalize_lower(const Def* type, const Def* c, const Def* arg) {
     try {
         return lower_impl(type, c, arg, spec, s, h, holes, math_spec(type->world().driver()), "sched.lower");
     } catch (const ir::Violation& v) {
-        reject(arg, "sched.lower", v);
-        return nullptr;
+        return reject(type, arg, "sched.lower", v);
     }
 }
 
@@ -151,10 +146,7 @@ const Def* normalize_lower_with(const Def* type, const Def* c, const Def* arg) {
     auto ms_nat                      = Lit::isa(ms_def);
     if (!ms_nat) return nullptr;
     auto ms = math_spec_from_nat(*ms_nat);
-    if (!ms) {
-        reject(arg, "sched.lower_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
-        return nullptr;
-    }
+    if (!ms) return reject(type, arg, "sched.lower_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
     return lower_impl(type, c, arg, spec, s, h, holes, *ms, "sched.lower_with");
 }
 
@@ -162,8 +154,7 @@ const Def* normalize_naive(const Def* type, const Def* c, const Def* spec) {
     try {
         return naive_impl(type, c, spec, spec, math_spec(type->world().driver()), "sched.naive");
     } catch (const ir::Violation& v) {
-        reject(spec, "sched.naive", v);
-        return nullptr;
+        return reject(type, spec, "sched.naive", v);
     }
 }
 
@@ -196,10 +187,7 @@ const Def* normalize_naive_with(const Def* type, const Def* c, const Def* arg) {
     auto ms_nat         = Lit::isa(ms_def);
     if (!ms_nat) return nullptr;
     auto ms = math_spec_from_nat(*ms_nat);
-    if (!ms) {
-        reject(arg, "sched.naive_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
-        return nullptr;
-    }
+    if (!ms) return reject(type, arg, "sched.naive_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
     return naive_impl(type, c, arg, spec, *ms, "sched.naive_with");
 }
 
