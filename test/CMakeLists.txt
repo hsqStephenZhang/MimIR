@@ -82,11 +82,12 @@ add_mim_test(mim-sched-test
     SOURCES
         sched.cpp
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/elab.cpp>
-        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/lower.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/math_spec.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/run.cpp>
     PRIVATE
         salg
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:mim_sched_lower>
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:mim_sched_machine>
 )
 
 mim_extra_plugins(test MIM_EXTRA_PLUGINS)
