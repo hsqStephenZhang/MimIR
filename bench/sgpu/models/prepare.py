@@ -1,4 +1,4 @@
-"""Generate the three fused-model benchmarks from Mim schedules for SM86."""
+"""Generate the fused-model benchmarks from Mim schedules for SM80 or SM86."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -11,20 +11,27 @@ import subprocess
 HERE = Path(__file__).resolve().parent
 
 
-def generate(build, payload, name):
+def generate(build, payload, name, sm):
     work = payload.parent / name
     work.mkdir(parents=True, exist_ok=True)
     if name.startswith("fa"):
         seq = int(name[2:])
-        width = 64 if seq == 256 else 32
+        if sm == 80:
+            br, bc, nt = (64, 64, 256) if seq == 1024 else (32, 64, 128)
+        else:
+            br, bc, nt = (32, 64, 128) if seq == 256 else (32, 32, 128)
         spec = (HERE / "attention.mim.in").read_text()
         spec = (
             spec.replace("SEQ", str(seq))
-            .replace("BCW", str(width))
-            .replace("WCW", str(width // 2))
+            .replace("BRW", str(br))
+            .replace("BCW", str(bc))
+            .replace("WCW", str(bc // 2))
+            .replace("NTW", str(nt))
         )
     else:
         spec = (HERE / (name + ".mim.in")).read_text()
+        if name == "geglu" and sm == 80:
+            spec = spec.replace("sched.lit 3,", "sched.lit 4,", 1)
     (work / "model.mim").write_text(spec)
     with (work / "compile.log").open("w") as log:
         subprocess.run(
@@ -38,7 +45,7 @@ def generate(build, payload, name):
                 "-p",
                 "nvptx",
                 "-X",
-                "nvptx:sm=86",
+                f"nvptx:sm={sm}",
                 "-X",
                 "nvptx:o=host.ll",
                 "-X",
@@ -84,21 +91,23 @@ def generate(build, payload, name):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
+    parser.add_argument("--sm", type=int, default=86, choices=[80, 86])
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     build = args.build.resolve()
-    payload = build / "sgpu-models" / "payload"
+    payload = build / f"sgpu-models-sm{args.sm}" / "payload"
     payload.mkdir(parents=True, exist_ok=True)
     names = ["fa256", "fa512", "fa1024", "conv", "geglu", "residual"]
     with ThreadPoolExecutor(args.jobs) as pool:
         manifest = dict(
             zip(
                 names,
-                pool.map(lambda name: generate(build, payload, name), names),
+                pool.map(lambda name: generate(build, payload, name, args.sm), names),
                 strict=True,
             )
         )
     (payload / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    (payload / "arch.txt").write_text(f"sm_{args.sm}\n")
     for f in ["bench.py", "mimir_runner.cpp", "run.sh"]:
         shutil.copyfile(HERE / f, payload / f)
     print(payload)

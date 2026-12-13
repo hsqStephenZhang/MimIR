@@ -909,3 +909,111 @@ TEST_CASE("sched: 2D parallel collapse, non-divisible tiles, and SIMD transcende
         CHECK(replay(s, *root, {}) == 1);
     }
 }
+
+TEST_CASE("sched: dead keep Init elimination, fused online_softmax merge, and pipeline WAR barrier") {
+    auto cst = [](Int c) { return std::make_shared<ExNode>(ExNode{ExK::Const, c, {}, {}}); };
+    auto var = [](size_t v) { return std::make_shared<ExNode>(ExNode{ExK::Var, Int(v), {}, {}}); };
+    auto sub = [](Ex a, Ex b) { return std::make_shared<ExNode>(ExNode{ExK::Sub, 0, std::move(a), std::move(b)}); };
+    auto load = [](size_t b, Ex i) {
+        auto n = std::make_shared<ScNode>();
+        n->k   = ScK::Load;
+        n->buf = b;
+        n->idx = std::move(i);
+        return n;
+    };
+    auto add_sc = [](Sc a, Sc b) {
+        auto n  = std::make_shared<ScNode>();
+        n->k    = ScK::Op;
+        n->op   = 2;
+        n->args = {std::move(a), std::move(b)};
+        return n;
+    };
+    auto store = [](size_t b, Ex i, Sc v) {
+        Stmt s;
+        s.k   = StK::Store;
+        s.buf = b;
+        s.idx = std::move(i);
+        s.val = std::move(v);
+        return s;
+    };
+    auto tloop = [&](size_t v, Int hi, Stmt body, bool no_sync = false) {
+        Stmt f;
+        f.k       = StK::For;
+        f.var     = v;
+        f.lo      = cst(0);
+        f.hi      = cst(hi);
+        f.at      = 2;
+        f.at_n    = 1;
+        f.no_sync = no_sync;
+        f.body.push_back(std::move(body));
+        return f;
+    };
+
+    // 1. `keep(s)` whose body immediately carries the full reduction of `s` and overwrites every cell of `s`
+    //    must eliminate the dead `StK::Init` on the kept buffer while replaying identically.
+    {
+        Spec s{
+            {8, 8, 8},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0), // 2: s = a * b
+                compute({0, 1}, 3, {{2, {ax(0), ax(1)}}}),                              // 3: y = relu(s)
+            },
+            {3},
+        };
+        auto score = keep({2}, block(carry(2, 2), atom(2)));
+        auto root  = over({{0, lit(4)}, {1, lit(4)}}, block(std::move(score), atom(3)));
+        auto prog  = lower(s, *root, {});
+        CHECK(replay(s, *root, {}) == 1);
+        size_t inits = 0;
+        auto count_inits = [&](auto& self, const std::vector<Stmt>& ss) -> void {
+            for (const auto& st : ss) {
+                if (st.k == StK::Init) ++inits;
+                self(self, st.body);
+            }
+        };
+        count_inits(count_inits, prog.body);
+        CHECK(inits == 1);
+    }
+
+    // 2. Pipeline WAR-aware barrier under `calm`: a thread loop reading SMEM buffer 3 followed by a sibling
+    //    overwriting buffer 3 must synchronize automatically (passing Machine), whereas dropping that barrier via
+    //    `no_sync` must trigger Machine's SMEM WAR violation.
+    {
+        Spec spec{{4}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
+        auto make_prog = [&](bool drop_war_barrier) {
+            Prog p;
+            p.vars = 3; // 0: cta, 1: k (pipeline), 2: t
+            p.bufs = {{4, 0, 0}, {4, 1, 0}, {4, std::nullopt, 0}, {4, std::nullopt, 0}};
+            auto fill_s = tloop(2, 4, store(2, var(2), load(0, var(2))));
+            auto reader = tloop(2, 4, store(1, var(2), add_sc(load(2, var(2)), load(3, sub(cst(3), var(2))))),
+                                drop_war_barrier);
+            auto writer = tloop(2, 4, store(3, var(2), load(2, var(2))));
+            Stmt pipe;
+            pipe.k     = StK::For;
+            pipe.var   = 1;
+            pipe.lo    = cst(0);
+            pipe.hi    = cst(2);
+            pipe.ahead = 2;
+            pipe.body  = {std::move(fill_s), std::move(reader), std::move(writer)};
+            Stmt init3;
+            init3.k   = StK::Init;
+            init3.buf = 3;
+            Stmt cta;
+            cta.k      = StK::For;
+            cta.var    = 0;
+            cta.lo     = cst(0);
+            cta.hi     = cst(1);
+            cta.par    = true;
+            cta.nt     = 4;
+            cta.allocs = {2, 3};
+            cta.body   = {std::move(init3), std::move(pipe)};
+            p.body.push_back(std::move(cta));
+            return p;
+        };
+        std::vector<std::vector<double>> vals{{1.0, 2.0, 3.0, 4.0}, {}};
+        CHECK_NOTHROW(run(spec, make_prog(false), vals));
+        CHECK_THROWS_AS(run(spec, make_prog(true), vals), Violation);
+    }
+}

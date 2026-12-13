@@ -44,19 +44,21 @@ let mma = λ (a: Idx 9, y z: Idx 5, wn: Nat): S =
             sched.over (sched.tiles (sched.one (sched.tile (z, sched.lit 16))), sched.seq,
                 sched.atom (sched.sm80.mma_m16n8k16_ldm, a))));
 let row = λ (a: Idx 9): S =
-    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (lane, sched.auto), sched.atom (0, a));
+    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (warp, sched.auto),
+        sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit 32))), sched.seq,
+            sched.atom (sched.sm80.warp_reduce_32, a)));
 let score: S = sched.keep (sched.one s, sched.sm80.smem, sched.block (sched.list (
     sched.carry (sched.one s, sched.sm80.reg, d), mma (s, j, d, WCW))));
 let prob: S = sched.keep_as (sched.one p, sched.sm80.smem, sched.lays.swizzle,
     sched.over (T2 (i, j, 1, 1), sched.par (lane, sched.auto), sched.atom (0, p)));
 let state: S = sched.carry (sched.list (mx, l), sched.sm80.smem, j);
 let acc: S = sched.carry (sched.one o, sched.sm80.reg, j);
-let chunk: S = sched.block (sched.list (pack (k, d, j), pack (v, j, e),
-    score, state, acc, row mx, prob, row l, mma (o, e, j, 32)));
-let stream: S = sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit BCW))), sched.seq, chunk);
+let stream: S = sched.pipeline (j, sched.lit BCW, sched.lit 2,
+    sched.list (pack (k, d, j), pack (v, j, e), state, acc, score, row mx, prob, row l, mma (o, e, j, 32)),
+    sched.list @0 @sched.Role ());
 let finish: S = sched.atom (0, out);
 let fa: S = sched.block (sched.list (sched.lift (sched.list (mx, l, o), sched.laws.online_softmax, j),
-    sched.over (T2 (h, i, 1, 32), sched.par (cta, sched.auto),
+    sched.over (T2 (h, i, 1, BRW), sched.par (cta, sched.lit NTW),
         sched.block (sched.list (pack (q, i, d), state, acc, stream, finish)))));
 extern fun attention (m0: mem.M 0, pq pk pv pout: sched.Flat): mem.M 0 =
-    return (sgpu.exec_as (sched.lower (sp, fa, 0, ()), 128, (tt, tt, tt, tt)) (m0, (pq, pk, pv, pout)));
+    return (sgpu.exec_as (sched.lower (sp, fa, 0, ()), NTW, (tt, tt, tt, tt)) (m0, (pq, pk, pv, pout)));

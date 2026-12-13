@@ -300,6 +300,7 @@ public:
                 prog_.bufs.push_back({cells, v});
                 touched_.push_back(true);
                 first_overwrites_.push_back(false);
+                overwritten_.push_back(false);
                 has_raw_acc_.push_back(false);
             }
         }
@@ -346,10 +347,27 @@ private:
             unmark(a, plain);
     }
 
+    static bool reads_or_acc(size_t buf, std::span<const Stmt> ss) {
+        for (const auto& s : ss) {
+            if (s.k == StK::Store && ((s.acc && s.buf == buf) || reads_sc_buf(s.val, buf))) return true;
+            if (reads_or_acc(buf, s.body)) return true;
+        }
+        return false;
+    }
+
+    static bool reads_sc_buf(const Sc& sc, size_t buf) {
+        if (!sc) return false;
+        if (sc->k == ScK::Load && sc->buf == buf) return true;
+        for (const auto& a : sc->args)
+            if (reads_sc_buf(a, buf)) return true;
+        return false;
+    }
+
     size_t scratch(Int cells) {
         prog_.bufs.push_back({std::max<Int>(1, cells), std::nullopt});
         touched_.push_back(false);
         first_overwrites_.push_back(false);
+        overwritten_.push_back(false);
         has_raw_acc_.push_back(false);
         alloc_.back()->push_back(prog_.bufs.size() - 1);
         return prog_.bufs.size() - 1;
@@ -1238,7 +1256,7 @@ private:
                     if (n.atom == 74) {
                         auto v = n.vs[0];
                         const auto& val = spec_.vals[v];
-                        if (steps_.empty() || steps_.back().at != 2 || steps_.back().units != 32
+                        if (!in_warp()
                             || val.red.size() != 1 || r[val.red.front()].size != 32 || val.comb > 1
                             || !std::ranges::all_of(val.dims, [&](auto d) { return r[d].size == 1; })
                             || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
@@ -1295,6 +1313,12 @@ private:
         return false;
     }
 
+    bool in_warp() const {
+        for (auto it = steps_.rbegin(); it != steps_.rend(); ++it)
+            if (it->units) return it->at == 2 && it->units == 32;
+        return false;
+    }
+
     // Follow only the path that produces this MMA result. Earlier sibling
     // loops may distribute unrelated reductions over individual lanes.
     const Node* warp_dealer(size_t v, const SRs& box, std::span<const NodeP> kids) {
@@ -1306,13 +1330,30 @@ private:
         auto lead = std::ranges::find(group, rule.vs[0], &Bind::v);
         if (lead == group.end())
             throw Violation{std::format("the lifted v{} ends without its maximum v{}", group[0]->v, rule.vs[0])};
-        auto& bm   = **lead;
-        auto& lm   = *bound_[bm.v][bound_[bm.v].size() - 2];
-        auto mdims = spec_.vals[bm.v].dims;
+        auto& bm     = **lead;
+        auto& lm     = *bound_[bm.v][bound_[bm.v].size() - 2];
+        auto mdims   = spec_.vals[bm.v].dims;
         bool threads = rule.law == 3 && in_cta();
+        auto same_box = [&](const Bind& a, const Bind& b) {
+            return spec_.vals[a.v].dims == spec_.vals[b.v].dims
+                && std::ranges::equal(a.box, b.box, [](const auto& x, const auto& y) {
+                       return same(x.lo, y.lo) && same(x.hi, y.hi);
+                   });
+        };
+        std::vector<Bind*> fused_with_m;
         for (auto b : group) {
             if (b == &bm) continue;
-            auto& low        = *bound_[b->v][bound_[b->v].size() - 2];
+            auto& low = *bound_[b->v][bound_[b->v].size() - 2];
+            if (!low.owner.empty()
+                && (!low.owner.same_owner(b->owner)
+                    || !std::ranges::equal(low.box, b->box, [](const auto& a, const auto& b) {
+                           return same(a.lo, b.lo) && same(a.hi, b.hi);
+                       })))
+                throw Violation{"online_softmax requires matching accumulator ownership"};
+            if (b->owner.empty() && low.owner.empty() && same_box(*b, bm)) {
+                fused_with_m.push_back(b);
+                continue;
+            }
             const auto& dims = spec_.vals[b->v].dims;
             std::vector<Ex> q(b->box.size());
             auto combine = [&] {
@@ -1330,12 +1371,6 @@ private:
                 store(low, lc, op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
                       false);
             };
-            if (!low.owner.empty()
-                && (!low.owner.same_owner(b->owner)
-                    || !std::ranges::equal(low.box, b->box, [](const auto& a, const auto& b) {
-                           return same(a.lo, b.lo) && same(a.hi, b.hi);
-                       })))
-                throw Violation{"online_softmax requires matching accumulator ownership"};
             if (!b->owner.empty()) {
                 auto tile = b->box;
                 part_nest(*b, tile, 0, q, combine);
@@ -1344,7 +1379,25 @@ private:
             }
         }
         std::vector<Ex> q(bm.box.size());
-        nest(bm.box, 0, q, [&] { store(lm, cell(lm, q), value(bm, cell(bm, q)), true); }, threads);
+        nest(
+            bm.box, 0, q,
+            [&] {
+                auto mc    = cell(lm, q);
+                auto m_old = value(lm, mc), m_loc = value(bm, cell(bm, q));
+                auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
+                if (!fused_with_m.empty()) {
+                    auto keep = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
+                    for (auto b : fused_with_m) {
+                        auto& low = *bound_[b->v][bound_[b->v].size() - 2];
+                        auto lc   = cell(low, q);
+                        store(low, lc,
+                              op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
+                              false);
+                    }
+                }
+                store(lm, mc, m_new, false);
+            },
+            threads);
     }
 
     /// How many computing `atom` nodes below `n` produce `v`.
@@ -1459,6 +1512,7 @@ private:
                     part_nest(b, rs, 0, q, flush);
                 else
                     nest(rs, 0, q, flush);
+                if (!acc && covered) overwritten_[below.buf] = true;
             }
         }
         scopes_.pop_back();
@@ -1498,6 +1552,8 @@ private:
                     held &= inner[dims[i]].cap <= it->second.cap[i];
             }
         if (held) fresh[*n.slide] = unheld(n, rest, r, inner);
+        std::vector<size_t> init_bufs;
+        size_t before_init = out_.back()->size();
         for (auto v : n.vs) {
             const auto& dims = spec_.vals[v].dims;
             SRs box;
@@ -1523,6 +1579,7 @@ private:
             if (spec_.vals[v].red.empty()) continue;
             if (!n.slide) {
                 init(b);
+                init_bufs.push_back(b.buf);
                 continue;
             }
             SRs rs;
@@ -1531,9 +1588,24 @@ private:
             std::vector<Ex> q(dims.size());
             nest(rs, 0, q, [&] { store(b, cell(b, q), op(ScK::Ident, spec_.vals[v].comb, {}), false); });
         }
-        auto saved = std::exchange(fill_, &n.vs);
+        size_t after_init = out_.back()->size();
+        auto saved        = std::exchange(fill_, &n.vs);
         exec(*n.kids[0], fresh);
         fill_ = saved;
+        if (!init_bufs.empty()) {
+            auto& stmts = *out_.back();
+            std::vector<size_t> dead;
+            std::span<const Stmt> body_span(stmts.data() + after_init, stmts.size() - after_init);
+            for (auto buf : init_bufs)
+                if (overwritten_[buf] && !reads_or_acc(buf, body_span)) dead.push_back(buf);
+            for (auto buf : dead)
+                for (size_t k = before_init; k < after_init; ++k)
+                    if (stmts[k].k == StK::Init && stmts[k].buf == buf) {
+                        stmts.erase(stmts.begin() + ptrdiff_t(k));
+                        --after_init;
+                        break;
+                    }
+        }
     }
 
     /// The part of a ring's box along its axis that the previous step of the enclosing loop does not hold.
@@ -1730,6 +1802,7 @@ private:
     size_t vars_ = 0;
     std::vector<bool> touched_;
     std::vector<bool> first_overwrites_;
+    std::vector<bool> overwritten_;
     std::vector<bool> has_raw_acc_;
     int in_peel_ = 0;
     std::map<size_t, SR> var_range_;
@@ -1784,7 +1857,7 @@ struct Machine {
     Team team{};
     Int cta_nt   = 0;
     u64 epoch    = 1;
-    bool kernel  = false, atom = false, in_thread = false, calm = false;
+    bool kernel  = false, atom = false, in_thread = false, calm = false, tail = false;
 
     void barrier() { ++epoch; }
 
@@ -1794,6 +1867,31 @@ struct Machine {
         for (const auto& s : ss) {
             if ((s.k == StK::Store || s.k == StK::Init) && space[s.buf] == Space::Shared) return true;
             if (writes_shared(s.body)) return true;
+        }
+        return false;
+    }
+
+    static bool reads_sc(const Sc& sc, size_t buf) {
+        if (!sc) return false;
+        if (sc->k == ScK::Load && sc->buf == buf) return true;
+        for (const auto& a : sc->args)
+            if (reads_sc(a, buf)) return true;
+        return false;
+    }
+
+    static bool reads_buf(const std::vector<Stmt>& ss, size_t buf) {
+        for (const auto& s : ss) {
+            if (s.k == StK::Store && reads_sc(s.val, buf)) return true;
+            if (reads_buf(s.body, buf)) return true;
+        }
+        return false;
+    }
+
+    bool writes_shared_read_by(const std::vector<Stmt>& reader, std::span<const Stmt> writer) const {
+        for (const auto& s : writer) {
+            if ((s.k == StK::Store || s.k == StK::Init) && space[s.buf] == Space::Shared && reads_buf(reader, s.buf))
+                return true;
+            if (writes_shared_read_by(reader, s.body)) return true;
         }
         return false;
     }
@@ -1949,11 +2047,14 @@ struct Machine {
     }
 
     void run(const std::vector<Stmt>& ss) {
-        for (const auto& s : ss) {
+        for (size_t idx = 0; idx != ss.size(); ++idx) {
+            const auto& s = ss[idx];
+            bool is_last  = idx + 1 == ss.size();
             switch (s.k) {
                 case StK::For: {
                     auto saved       = team;
                     auto saved_nt    = cta_nt;
+                    bool saved_tail  = tail;
                     bool launch      = !kernel && s.par;
                     bool enters_thr  = kernel && !in_thread && s.at == thread && s.at_n > 0;
                     bool is_pipeline = kernel && !in_thread && s.at == 0 && s.ahead >= 2;
@@ -1981,32 +2082,50 @@ struct Machine {
                         if (is_pipeline) {
                             std::vector<Stmt> filling(s.body.begin(), s.body.begin() + ptrdiff_t(nf));
                             std::vector<Stmt> using_ss(s.body.begin() + ptrdiff_t(nf), s.body.end());
+                            tail = false;
                             run(filling);
                             barrier();
                             bool prev_calm = std::exchange(calm, true);
+                            tail           = true;
                             run(using_ss);
                             calm = prev_calm;
+                            tail = saved_tail;
                             barrier();
                         } else {
+                            tail = false;
                             run(s.body);
+                            tail = saved_tail;
                         }
                         in_thread = prev_thr;
                     }
                     team   = saved;
                     cta_nt = saved_nt;
-                    if (enters_thr && !s.no_sync && (!calm || writes_shared(s.body))) barrier();
+                    tail   = saved_tail;
+                    if (enters_thr && !s.no_sync) {
+                        std::span<const Stmt> rest(ss.data() + idx + 1, ss.size() - idx - 1);
+                        bool hazard    = writes_shared(s.body) || writes_shared_read_by(s.body, rest);
+                        bool calm_sync = !(tail && is_last) && hazard;
+                        if (!calm || calm_sync) barrier();
+                    }
                     if (launch) kernel = false;
                     break;
                 }
                 case StK::When:
-                    if (ex(s.lo) < ex(s.hi)) run(s.body);
+                    if (ex(s.lo) < ex(s.hi)) {
+                        bool saved_tail = std::exchange(tail, tail && is_last);
+                        run(s.body);
+                        tail = saved_tail;
+                    }
                     break;
-                case StK::Init:
+                case StK::Init: {
                     std::ranges::fill(bufs[s.buf], identity(s.comb));
                     std::ranges::fill(held[s.buf], Team{});
                     std::ranges::fill(sync[s.buf], CellSync{});
-                    if (kernel && !in_thread && space[s.buf] == Space::Shared) barrier();
+                    bool next_sh_init = !is_last && ss[idx + 1].k == StK::Init && ss[idx + 1].buf != s.buf
+                                     && space[ss[idx + 1].buf] == Space::Shared;
+                    if (kernel && !in_thread && space[s.buf] == Space::Shared && !next_sh_init) barrier();
                     break;
+                }
                 case StK::Atom: {
                     auto saved = std::exchange(atom, true);
                     run(s.body);
