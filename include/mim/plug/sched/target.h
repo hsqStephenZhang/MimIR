@@ -112,7 +112,10 @@ struct TargetSpec {
     std::vector<AtomSpec> atoms;
 
     const AtomSpec* find_atom(u64 id) const;
-    bool is_collective(u64 id) const { return find_atom(id) != nullptr; }
+    bool is_collective(u64 id) const {
+        const auto* a = find_atom(id);
+        return a != nullptr && a->kind != AtomKind::Scalar;
+    }
 };
 
 /// Built-in Ampere (SM80 / SM86) target specification matching `sched.sm80`.

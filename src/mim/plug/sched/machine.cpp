@@ -45,7 +45,7 @@ struct Machine {
 
     enum class Space { Global, Shared, Reg };
     struct CellSync {
-        u64 w_epoch = 0, r_epoch = 0;
+        u64 w_epoch = 0, r_epoch = 0, async_epoch = 0;
         Team w_team{}, r_team{};
         bool r_multi     = false;
         bool r_multi_cta = false;
@@ -66,7 +66,7 @@ struct Machine {
     Team team{};
     Int cta_nt  = 0;
     u64 epoch   = 1;
-    bool kernel = false, atom = false, in_thread = false, calm = false, tail = false;
+    bool kernel = false, atom = false, in_async = false, in_thread = false, calm = false, tail = false;
 
     void barrier() { ++epoch; }
 
@@ -145,6 +145,9 @@ struct Machine {
     void check_shared_sync(size_t buf, Int i, const Team& t, bool read, bool write) {
         auto& c = sync[buf][size_t(i)];
         if (read) {
+            if (c.async_epoch == epoch)
+                throw Violation{std::format("{} read shared cell {} of buffer {} with pending async copy (missing wait/barrier)",
+                                            show(t), i, buf)};
             if (c.w_epoch == epoch && !t.within(c.w_team))
                 throw Violation{std::format("{} read shared cell {} of buffer {} written by {} without a barrier",
                                             show(t), i, buf, show(c.w_team))};
@@ -157,6 +160,9 @@ struct Machine {
             }
         }
         if (write) {
+            if (c.async_epoch == epoch)
+                throw Violation{std::format("{} overwrote shared cell {} of buffer {} while async copy is still pending",
+                                            show(t), i, buf)};
             if (c.r_epoch == epoch && (c.r_multi || !same_team(t, c.r_team)))
                 throw Violation{std::format("{} overwrote shared cell {} of buffer {} read by {} without a barrier",
                                             show(t), i, buf, show(c.r_team))};
@@ -165,6 +171,7 @@ struct Machine {
                                             show(t), i, buf, show(c.w_team))};
             c.w_epoch = epoch;
             c.w_team  = t;
+            if (in_async) c.async_epoch = epoch;
         }
     }
 
@@ -497,14 +504,16 @@ struct Machine {
                     break;
                 }
                 case StK::Atom: {
-                    if (const auto* spec = target.find_atom(s.at);
-                        spec && spec->kind == AtomKind::CollectiveReduce && !spec->out_frag.empty()) {
+                    const auto* spec = target.find_atom(s.at);
+                    if (spec && spec->kind == AtomKind::CollectiveReduce && !spec->out_frag.empty()) {
                         run_replicated_reduce(s, *spec);
                         break;
                     }
-                    auto saved = std::exchange(atom, true);
+                    auto saved       = std::exchange(atom, true);
+                    auto saved_async = std::exchange(in_async, spec && spec->is_async);
                     run(s.body);
-                    atom = saved;
+                    in_async = saved_async;
+                    atom     = saved;
                     break;
                 }
                 case StK::Store: {

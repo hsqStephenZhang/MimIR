@@ -34,6 +34,11 @@ const TargetSpec& sm80_target() {
         const OperandContract copy_16b_in{P::Any, {}, 8, 8};
 
         t.atoms = {
+            // 0..3: scalar / SIMT elementwise & CPU-portable atom placeholders (`vfmadd231ps`..`vmovups_store`)
+            {0, "scalar", AtomKind::Scalar, 0, 0, {}, {}, {}, 0, {1, 1}, false},
+            {1, "scalar_broadcast", AtomKind::Scalar, 0, 0, {}, {}, {}, 0, {1, 1}, false},
+            {2, "scalar_load", AtomKind::Scalar, 0, 0, {}, {}, {}, 0, {1, 1}, false},
+            {3, "scalar_store", AtomKind::Scalar, 0, 0, {}, {}, {}, 0, {1, 1}, false},
             // 64: mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32
             {64, "mma_m16n8k8_tf32", AtomKind::Mma, 2, 32, {16, 8, 8}, mma_frag, {any_op, any_op}, 0, {1, 1}, false},
             // 65: SIMT reference of m16n8k8

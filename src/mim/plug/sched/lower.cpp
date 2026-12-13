@@ -187,6 +187,7 @@ SR image(const Spec& spec, const Access& a, size_t i, const SRs& r) {
 }
 
 enum class Kind { Global, Keep, Carry };
+enum class MemSpace { Global, Shared, Reg };
 
 /// Distributed register ownership layout of a `Bind` (tile partitioning, loop axis order, and collective fragment).
 struct OwnerLayout {
@@ -231,6 +232,8 @@ struct Bind {
     int swiz_bits = 0, swiz_shift = 0;
     /// Distributed register ownership layout, if the buffer is dealt out among parallel executors.
     OwnerLayout owner;
+    /// Physical memory space where this binding resides (`Global`, `Shared`, or `Reg`).
+    MemSpace space = MemSpace::Global;
     /// Axis storage order from outermost to innermost for plain/carry layouts.
     std::vector<size_t> order;
     /// Non-negative expression that is 0 on the first outer sequential reduction slice and > 0 on subsequent slices.
@@ -385,6 +388,7 @@ private:
             b->owner                 = inherit_owner->owner;
             b->v                     = v;
             b->kind                  = kind;
+            b->space                 = MemSpace::Reg;
             b->lanes                 = lanes;
             b->stride.assign(box.size(), 1);
             b->cells                 = inherit_owner->cells;
@@ -463,6 +467,7 @@ private:
             ow.units                 = dealt->at_n;
             b->v                     = v;
             b->kind                  = kind;
+            b->space                 = MemSpace::Reg;
             b->lanes                 = lanes;
             b->stride.assign(n, 1);
             b->box                   = std::move(box);
@@ -552,6 +557,12 @@ private:
         }
         b->box = std::move(box);
         b->buf = kind == Kind::Global && param_[v] ? *param_[v] : scratch(b->cells * Int(lanes));
+        if (kind == Kind::Global || !has_cta())
+            b->space = MemSpace::Global;
+        else if (!b->owner.empty() || has_thread_view())
+            b->space = MemSpace::Reg;
+        else
+            b->space = MemSpace::Shared;
         return b;
     }
 
@@ -1025,21 +1036,10 @@ private:
         emit(std::move(f));
     }
 
-    /// The fragment by which the threads of an executor share what the atom `k` accumulates, per axis `(p, g)`.
-    static std::vector<std::pair<Int, Int>> fragment(u64 k) {
-        // `mma.sync.aligned.m16n8k*`: lane `l` holds rows `l / 4` and `l / 4 + 8` of columns `2 (l mod 4)` and `2 (l mod 4) + 1`.
-        if (k >= 64 && k <= 69) return {{8, 1}, {8, 2}};
-        // `quad_reduce_4`: lane `l` holds rows `l / 4` and `l / 4 + 8`, replicated across the 4 lanes of each row's quad.
-        if (k == 75) return {{8, 1}};
-        return {};
-    }
-
-    static Int frag_repl(u64 k) { return k == 75 ? 4 : 1; }
-
     /// The collective atom that computes `v` below `kids`, or 0.
     u64 atom_of(size_t v, std::span<const NodeP> kids) const {
         for (const auto& k : kids) {
-            if (k->kind == Sched_ctor::Atom && k->vs[0] == v && k->atom >= collective) return k->atom;
+            if (k->kind == Sched_ctor::Atom && k->vs[0] == v && target_.is_collective(k->atom)) return k->atom;
             if (auto a = atom_of(v, k->kids)) return a;
         }
         return 0;
@@ -1074,14 +1074,17 @@ private:
     }
 
     /// The parallel `Over` along the path producing `v` that splits `box` evenly into its tiles.
-    const Node* dealer(size_t v, const SRs& box, std::span<const NodeP> kids, bool warp_only = false) {
+    const Node* dealer(size_t v,
+                       const SRs& box,
+                       std::span<const NodeP> kids,
+                       std::optional<std::pair<u64, u64>> view_filter = std::nullopt) {
         for (const auto& k : kids) {
             if (!names(v, *k)) continue;
             if (k->kind == Sched_ctor::Block || k->kind == Sched_ctor::Keep
                 || (k->kind == Sched_ctor::Over && !k->par)) {
-                if (auto n = dealer(v, box, k->kids, warp_only)) return n;
+                if (auto n = dealer(v, box, k->kids, view_filter)) return n;
             } else if (k->kind == Sched_ctor::Over) {
-                if (warp_only && (k->at != target_.thread_level || k->at_n != target_.warp_size)) return nullptr;
+                if (view_filter && (k->at != view_filter->first || k->at_n != view_filter->second)) return nullptr;
                 bool any         = false;
                 const auto& dims = spec_.vals[v].dims;
                 for (size_t i = 0; i != dims.size(); ++i) {
@@ -1291,79 +1294,29 @@ private:
                 break;
             case Sched_ctor::Carry: carry(n, r); break;
             case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
-            case Sched_ctor::Atom:
-                if (n.atom < collective) {
+            case Sched_ctor::Atom: {
+                const auto* spec = target_.find_atom(n.atom);
+                if (!spec)
+                    throw Violation{
+                        std::format("unknown target atom id {} for target `{}`", n.atom, target_.name)};
+                if (spec->kind == AtomKind::Scalar) {
                     atom(n.vs[0], r);
-                } else {
-                    if (n.atom == 74) {
-                        auto v = n.vs[0];
-                        const auto& val = spec_.vals[v];
-                        if (!in_warp()
-                            || val.red.size() != 1 || r[val.red.front()].size != 32 || val.comb > 1
-                            || !std::ranges::all_of(val.dims, [&](auto d) { return r[d].size == 1; })
-                            || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
-                            || bound_[v].back()->lanes != 1 || !bound_[v].back()->owner.empty())
-                            throw Violation{"warp_reduce_32 needs a warp per row and 32 inputs for a shared sum or max"};
-                    }
-                    if (n.atom == 75) {
-                        auto v          = n.vs[0];
-                        const auto& val = spec_.vals[v];
-                        if (!in_warp() || val.red.size() != 1 || val.comb > 1 || val.reads.size() != 1
-                            || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
-                            || bound_[v].back()->lanes != 1 || bound_[v].back()->owner.repl != 4)
-                            throw Violation{"quad_reduce_4 needs a warp and a quad-replicated register carry for sum or max"};
-                        auto& b_dst     = *bound_[v].back();
-                        size_t src      = val.reads[0].v;
-                        const auto& sv  = spec_.vals[src];
-                        if (bound_[src].empty())
-                            throw Violation{"quad_reduce_4 needs a register-dealt fragment input"};
-                        const auto& b_src = *bound_[src].back();
-                        if (b_src.owner.frag_p.empty())
-                            throw Violation{"quad_reduce_4 needs an MMA fragment-dealt register input"};
-                        auto red_it = std::ranges::find(sv.dims, val.red.front());
-                        if (red_it == sv.dims.end())
-                            throw Violation{"quad_reduce_4 input lacks the reduction axis"};
-                        size_t red_pos = size_t(red_it - sv.dims.begin());
-                        if (b_src.owner.frag_p[red_pos] != 8 || b_src.owner.frag_g[red_pos] != 2)
-                            throw Violation{"quad_reduce_4 requires a 4-lane fragment (p=8, g=2) along the reduction axis"};
-                        SRs tile_src;
-                        for (size_t j = 0; j != sv.dims.size(); ++j) {
-                            auto d = sv.dims[j];
-                            if (!r[d].size || *r[d].size != b_src.owner.part[j])
-                                throw Violation{"quad_reduce_4 tile must match the input fragment's warp tile"};
-                            tile_src.push_back(r[d]);
-                        }
-                        Stmt a;
-                        a.k    = StK::Atom;
-                        a.at   = 75;
-                        a.buf  = b_dst.buf;
-                        a.comb = val.comb;
-                        out_.push_back(&a.body);
-                        std::vector<Ex> ex(tile_src.size()), q_src(tile_src.size());
-                        frag_nest(b_src, tile_src, 0, 0, ex, q_src, [&] {
-                            std::vector<Ex> q_dst;
-                            q_dst.reserve(val.dims.size());
-                            for (auto d : val.dims) {
-                                auto it = std::ranges::find(sv.dims, d);
-                                if (it == sv.dims.end())
-                                    throw Violation{"quad_reduce_4 input lacks an output axis"};
-                                q_dst.push_back(q_src[size_t(it - sv.dims.begin())]);
-                            }
-                            store(b_dst, cell(b_dst, q_dst), value(b_src, cell(b_src, q_src)), true);
-                        });
-                        out_.pop_back();
-                        emit(std::move(a));
-                        break;
-                    }
-                    Stmt a;
-                    a.k  = StK::Atom;
-                    a.at = n.atom;
-                    out_.push_back(&a.body);
-                    atom(n.vs[0], r);
-                    out_.pop_back();
-                    emit(std::move(a));
+                    break;
                 }
+                if (spec->kind == AtomKind::CollectiveReduce) {
+                    lower_collective_reduce(*spec, n.vs[0], r);
+                    break;
+                }
+                check_atom_contracts(*spec, n.vs[0], r);
+                Stmt a;
+                a.k  = StK::Atom;
+                a.at = spec->id;
+                out_.push_back(&a.body);
+                atom(n.vs[0], r);
+                out_.pop_back();
+                emit(std::move(a));
                 break;
+            }
             case Sched_ctor::Either: {
                 auto it = choice_.find(&n);
                 exec(*n.kids[it == choice_.end() ? 0 : it->second], r);
@@ -1398,6 +1351,15 @@ private:
         return nullptr;
     }
 
+    bool has_cta() const {
+        return std::ranges::any_of(steps_, [&](const Step& st) { return st.at == target_.cta_level && st.units > 0; });
+    }
+
+    bool has_thread_view() const {
+        return std::ranges::any_of(steps_,
+                                   [&](const Step& st) { return st.at == target_.thread_level && st.units > 0; });
+    }
+
     // A cooperative merge belongs to the CTA, outside any lane or warp loop.
     bool in_cta() const {
         for (auto it = steps_.rbegin(); it != steps_.rend(); ++it)
@@ -1411,12 +1373,178 @@ private:
         return false;
     }
 
-    bool in_warp() const { return in_view(target_.thread_level, target_.warp_size); }
+    void check_operand_contract(const AtomSpec& spec, size_t op_idx, size_t rv, const OperandContract& contract) const {
+        using P         = OperandContract::Placement;
+        const Bind* bin = bound_[rv].empty() ? nullptr : bound_[rv].back();
+        bool is_reg     = bin && bin->space == MemSpace::Reg && !bin->owner.empty();
+        bool is_shared  = bin && bin->space == MemSpace::Shared;
 
-    // Follow only the path that produces this MMA result. Earlier sibling
-    // loops may distribute unrelated reductions over individual lanes.
-    const Node* warp_dealer(size_t v, const SRs& box, std::span<const NodeP> kids) {
-        return dealer(v, box, kids, /*warp_only=*/true);
+        if (contract.space == P::Shared && !is_shared)
+            throw Violation{std::format("`{}` operand {} (v{}) must reside in shared memory", spec.name, op_idx, rv)};
+        if (contract.space == P::Reg) {
+            if (!is_reg)
+                throw Violation{
+                    std::format("`{}` operand {} (v{}) must reside in a register fragment", spec.name, op_idx, rv)};
+            if (!contract.reg_frag.empty()
+                && !contract.reg_frag.matches_trailing(bin->owner.frag_p, bin->owner.frag_g, bin->owner.repl))
+                throw Violation{
+                    std::format("`{}` operand {} (v{}) register fragment violates target contract", spec.name, op_idx, rv)};
+        }
+        if (contract.space == P::RegOrShared) {
+            if (!is_reg && !is_shared)
+                throw Violation{std::format("`{}` operand {} (v{}) must reside in registers or shared memory",
+                                            spec.name, op_idx, rv)};
+            if (is_reg && !contract.reg_frag.empty()
+                && !contract.reg_frag.matches_trailing(bin->owner.frag_p, bin->owner.frag_g, bin->owner.repl))
+                throw Violation{
+                    std::format("`{}` operand {} (v{}) register fragment violates target contract", spec.name, op_idx, rv)};
+        }
+        if (is_shared && (contract.align_elems > 1 || contract.min_row_stride > 1)) {
+            if (bin->box.empty() || bin->box.back().cap < contract.min_row_stride
+                || bin->box.back().cap % contract.align_elems != 0)
+                throw Violation{
+                    std::format("`{}` operand {} (v{}) shared row width {} violates stride >= {} / alignment {}",
+                                spec.name, op_idx, rv, bin->box.empty() ? Int(0) : bin->box.back().cap,
+                                contract.min_row_stride, contract.align_elems)};
+        }
+    }
+
+    void check_atom_contracts(const AtomSpec& spec, size_t v, const SRs& r) const {
+        if (spec.units > 0 && !in_view(spec.level, spec.units))
+            throw Violation{std::format("`{}` requires execution view (level={}, units={})", spec.name, spec.level,
+                                        spec.units)};
+        const auto& val = spec_.vals[v];
+        const Bind* dst = bound_[v].empty() ? nullptr : bound_[v].back();
+        if (!dst) throw Violation{std::format("`{}` has no bound destination buffer for v{}", spec.name, v)};
+
+        if (spec.kind == AtomKind::Mma) {
+            if (val.dims.size() < 2 || val.red.size() != 1)
+                throw Violation{std::format("`{}` requires a 2D+ matrix reduction (got {} dims, {} reds)", spec.name,
+                                            val.dims.size(), val.red.size())};
+            size_t lead = val.dims.size() - 2;
+            for (size_t i = 0; i != lead; ++i)
+                if (!r[val.dims[i]].size || *r[val.dims[i]].size != 1)
+                    throw Violation{std::format("`{}` requires unit batch extent along leading dim {}", spec.name, i)};
+            if (spec.tile_shape.size() == 3) {
+                auto dm = val.dims[lead], dn = val.dims[lead + 1], dk = val.red[0];
+                if (r[dm].size != spec.tile_shape[0] || r[dn].size != spec.tile_shape[1]
+                    || r[dk].size != spec.tile_shape[2])
+                    throw Violation{std::format("`{}` requires tile shape {}x{}x{}", spec.name, spec.tile_shape[0],
+                                                spec.tile_shape[1], spec.tile_shape[2])};
+            }
+            if (!spec.out_frag.empty()) {
+                if (dst->owner.empty()
+                    || !spec.out_frag.matches_trailing(dst->owner.frag_p, dst->owner.frag_g, dst->owner.repl))
+                    throw Violation{std::format("`{}` output v{} accumulator layout violates target fragment contract",
+                                                spec.name, v)};
+            }
+            if (val.reads.size() != spec.in_contracts.size())
+                throw Violation{std::format("`{}` expects {} operands (got {})", spec.name, spec.in_contracts.size(),
+                                            val.reads.size())};
+            for (size_t i = 0; i != spec.in_contracts.size(); ++i)
+                check_operand_contract(spec, i, val.reads[i].v, spec.in_contracts[i]);
+            return;
+        }
+
+        if (spec.kind == AtomKind::Copy) {
+            if (dst->space != MemSpace::Shared)
+                throw Violation{std::format("`{}` destination v{} must reside in shared memory", spec.name, v)};
+            if (!spec.tile_shape.empty()) {
+                if (val.dims.size() < spec.tile_shape.size())
+                    throw Violation{std::format("`{}` requires at least {} dimensions", spec.name,
+                                                spec.tile_shape.size())};
+                size_t lead = val.dims.size() - spec.tile_shape.size();
+                for (size_t i = 0; i != lead; ++i)
+                    if (!r[val.dims[i]].size || *r[val.dims[i]].size != 1)
+                        throw Violation{
+                            std::format("`{}` requires unit extent along leading dim {}", spec.name, i)};
+                for (size_t i = 0; i != spec.tile_shape.size(); ++i)
+                    if (r[val.dims[lead + i]].size != spec.tile_shape[i])
+                        throw Violation{std::format("`{}` copy tile dim {} must be {}", spec.name, i,
+                                                    spec.tile_shape[i])};
+            }
+            if (!spec.in_contracts.empty()
+                && (spec.in_contracts[0].align_elems > 1 || spec.in_contracts[0].min_row_stride > 1)) {
+                const auto& c = spec.in_contracts[0];
+                if (dst->box.empty() || dst->box.back().cap < c.min_row_stride
+                    || dst->box.back().cap % c.align_elems != 0)
+                    throw Violation{
+                        std::format("`{}` destination v{} shared row width {} violates stride >= {} / alignment {}",
+                                    spec.name, v, dst->box.empty() ? Int(0) : dst->box.back().cap, c.min_row_stride,
+                                    c.align_elems)};
+            }
+        }
+    }
+
+    void lower_collective_reduce(const AtomSpec& spec, size_t v, const SRs& r) {
+        const auto& val = spec_.vals[v];
+        if (spec.units > 0 && !in_view(spec.level, spec.units))
+            throw Violation{std::format("`{}` requires execution view (level={}, units={})", spec.name, spec.level,
+                                        spec.units)};
+        if (val.red.size() != 1 || val.comb > 1 || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
+            || bound_[v].back()->lanes != 1)
+            throw Violation{std::format("`{}` requires a single-axis sum/max carry", spec.name)};
+        auto& b_dst = *bound_[v].back();
+
+        if (spec.out_frag.empty()) {
+            if (r[val.red.front()].size != spec.reduce_group
+                || !std::ranges::all_of(val.dims, [&](auto d) { return r[d].size == 1; }) || !b_dst.owner.empty())
+                throw Violation{std::format("`{}` requires {} inputs per unit row into an unpartitioned carry",
+                                            spec.name, spec.reduce_group)};
+            Stmt a;
+            a.k  = StK::Atom;
+            a.at = spec.id;
+            out_.push_back(&a.body);
+            atom(v, r);
+            out_.pop_back();
+            emit(std::move(a));
+            return;
+        }
+
+        if (val.reads.size() != 1
+            || !spec.out_frag.matches_trailing(b_dst.owner.frag_p, b_dst.owner.frag_g, b_dst.owner.repl))
+            throw Violation{
+                std::format("`{}` requires a {}-replicated register carry matching its target output fragment",
+                            spec.name, spec.out_frag.repl)};
+        size_t src     = val.reads[0].v;
+        const auto& sv = spec_.vals[src];
+        if (!spec.in_contracts.empty()) check_operand_contract(spec, 0, src, spec.in_contracts[0]);
+        if (bound_[src].empty() || bound_[src].back()->owner.frag_p.empty())
+            throw Violation{std::format("`{}` requires a fragment-dealt register input", spec.name)};
+        const auto& b_src = *bound_[src].back();
+        auto red_it       = std::ranges::find(sv.dims, val.red.front());
+        if (red_it == sv.dims.end()) throw Violation{std::format("`{}` input lacks the reduction axis", spec.name)};
+        size_t red_pos = size_t(red_it - sv.dims.begin());
+        if (b_src.owner.frag_p[red_pos] != spec.reduce_axis.period
+            || b_src.owner.frag_g[red_pos] != spec.reduce_axis.group)
+            throw Violation{std::format("`{}` requires fragment (p={}, g={}) along the reduction axis", spec.name,
+                                        spec.reduce_axis.period, spec.reduce_axis.group)};
+        SRs tile_src;
+        for (size_t j = 0; j != sv.dims.size(); ++j) {
+            auto d = sv.dims[j];
+            if (!r[d].size || *r[d].size != b_src.owner.part[j])
+                throw Violation{std::format("`{}` tile must match the input fragment's team tile", spec.name)};
+            tile_src.push_back(r[d]);
+        }
+        Stmt a;
+        a.k    = StK::Atom;
+        a.at   = spec.id;
+        a.buf  = b_dst.buf;
+        a.comb = val.comb;
+        out_.push_back(&a.body);
+        std::vector<Ex> ex(tile_src.size()), q_src(tile_src.size());
+        frag_nest(b_src, tile_src, 0, 0, ex, q_src, [&] {
+            std::vector<Ex> q_dst;
+            q_dst.reserve(val.dims.size());
+            for (auto d : val.dims) {
+                auto it = std::ranges::find(sv.dims, d);
+                if (it == sv.dims.end()) throw Violation{std::format("`{}` input lacks an output axis", spec.name)};
+                q_dst.push_back(q_src[size_t(it - sv.dims.begin())]);
+            }
+            store(b_dst, cell(b_dst, q_dst), value(b_src, cell(b_src, q_src)), true);
+        });
+        out_.pop_back();
+        emit(std::move(a));
     }
 
     void merge(const LiftRule& rule, const std::vector<Bind*>& group) {
@@ -1835,15 +1963,20 @@ private:
                     if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
-            auto rule  = lifted(v);
-            auto ak    = atom_of(v, rest);
-            bool has_f = !fragment(ak).empty();
-            auto dealt = lanes == 1 && !rule ? dealer(v, box, rest) : nullptr;
-            if (lanes == 1 && !rule && n.mem == 0 && in_cta() && has_f) dealt = warp_dealer(v, box, rest);
-            if (lanes == 1 && rule && rule->law == 3 && n.mem == 0 && in_cta() && has_f)
-                dealt = warp_dealer(v, box, rest);
-            auto frag = dealt ? fragment(ak) : std::vector<std::pair<Int, Int>>{};
-            auto repl = dealt ? frag_repl(ak) : Int(1);
+            auto rule         = lifted(v);
+            auto ak           = atom_of(v, rest);
+            const auto* aspec = ak ? target_.find_atom(ak) : nullptr;
+            bool has_f        = aspec && !aspec->out_frag.empty();
+            auto dealt        = lanes == 1 && !rule && n.mem == target_.reg_mem ? dealer(v, box, rest) : nullptr;
+            if (has_f && lanes == 1 && n.mem == target_.reg_mem && in_cta() && (!rule || rule->law == 3))
+                dealt = dealer(v, box, rest, std::pair{aspec->level, aspec->units});
+            std::vector<std::pair<Int, Int>> frag;
+            Int repl = 1;
+            if (dealt && has_f) {
+                for (const auto& ax : aspec->out_frag.axes)
+                    frag.emplace_back(ax.period, ax.group);
+                repl = aspec->out_frag.repl;
+            }
             if (!frag.empty() && frag.size() < box.size()) {
                 std::vector<std::pair<Int, Int>> padded;
                 size_t fi = 0;
@@ -1982,8 +2115,6 @@ private:
     }
 
     static constexpr Int peel_below = 64;
-    /// From this id on, an atom computes its box at once and lowering keeps the box as one statement.
-    static constexpr u64 collective = 64;
 
     const Spec& spec_;
     const Facts& facts_;

@@ -1132,3 +1132,349 @@ TEST_CASE("sched FA2: single-accumulator in-place online_softmax, quad_reduce_4,
         CHECK_THROWS_AS(lower(s, *bad_root, {}), Violation);
     }
 }
+
+TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Lean-witness hazards") {
+    auto par_over = [](std::vector<Tile> ts, u64 at, u64 at_n, NodeP body, u64 nt = 0) {
+        auto n       = over(std::move(ts), std::move(body), true);
+        n->at        = at;
+        n->at_n      = at_n;
+        n->par_units = nt ? lit(nt) : Size{sched::Size_ctor::Auto, 0, 0};
+        return n;
+    };
+    auto atom_k = [](u64 k, size_t v) {
+        auto n  = atom(v);
+        n->atom = k;
+        return n;
+    };
+    auto carry_mem = [](std::vector<size_t> vs, size_t axis, u64 mem) {
+        auto n = carry(std::move(vs), axis);
+        n->mem = mem;
+        return n;
+    };
+    auto pack_smem = [&](size_t v, size_t x, size_t y, u64 copy_atom = 72, u64 at_n = 1, Int wy = 8) {
+        auto n = keep({v}, par_over({{x, lit(1)}, {y, lit(wy)}}, 2, at_n, atom_k(copy_atom, v)));
+        n->mem = 1;
+        n->lay = u64(1) << 21;
+        return n;
+    };
+
+    // 1. SM80 AtomSpec table invariants & unknown atom ID rejection.
+    {
+        const auto& sm80 = sm80_target();
+        for (u64 id : {0u, 1u, 2u, 3u}) {
+            REQUIRE(sm80.find_atom(id) != nullptr);
+            CHECK(sm80.find_atom(id)->kind == AtomKind::Scalar);
+            CHECK_FALSE(sm80.is_collective(id));
+        }
+        for (u64 id : {64u, 65u, 66u, 67u, 68u, 69u, 72u, 73u, 74u, 75u}) {
+            REQUIRE(sm80.find_atom(id) != nullptr);
+            CHECK(sm80.is_collective(id));
+        }
+        CHECK(sm80.find_atom(68)->out_frag.team_lanes() == 32);
+        CHECK(sm80.find_atom(75)->out_frag.team_lanes() == 32);
+        CHECK(sm80.find_atom(72)->is_async);
+        CHECK_FALSE(sm80.find_atom(73)->is_async);
+        CHECK(sm80.find_atom(70) == nullptr);
+        CHECK(sm80.find_atom(999) == nullptr);
+
+        Spec s{{16, 8, 16}, {input({0, 2}), input({2, 1}), compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2})}, {2}};
+        auto bad_unknown = par_over({{0, lit(16)}, {1, lit(8)}}, 1, 1, atom_k(999, 2), 32);
+        CHECK_THROWS_AS(lower(s, *bad_unknown, {}), Violation);
+    }
+
+    // 2. Single-attribute AtomSpec contract rejection matrix on GEMM (`mma_m16n8k16_ldm` & `fill_16`).
+    {
+        // C[32, 16] = A[32, 16] * B[16, 16] (2 warps of 16x16 per CTA, nt=64)
+        Spec gemm{
+            {32, 16, 16},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}),
+            },
+            {2},
+        };
+        auto make_gemm = [&](u64 mma_at_n, Int mma_m, Int mma_n, Int mma_k, bool stage_a, bool stage_b, u64 carry_m,
+                             u64 fill_at_n = 1, Int fill_w = 8) {
+            std::vector<NodeP> steps;
+            if (stage_a) steps.push_back(pack_smem(0, 0, 2, 72, fill_at_n, fill_w));
+            if (stage_b) steps.push_back(pack_smem(1, 2, 1, 72, fill_at_n, fill_w));
+            steps.push_back(par_over(
+                {{0, lit(16)}, {1, lit(16)}}, 2, mma_at_n,
+                over({{0, lit(mma_m)}, {1, lit(mma_n)}}, over({{2, lit(mma_k)}}, atom_k(68, 2)))));
+            NodeP body = std::make_unique<Node>();
+            body->kind = sched::Sched_ctor::Block;
+            body->kids.push_back(carry_mem({2}, 2, carry_m));
+            NodeP kstep = std::make_unique<Node>();
+            kstep->kind = sched::Sched_ctor::Block;
+            kstep->kids = std::move(steps);
+            body->kids.push_back(over({{2, lit(16)}}, std::move(kstep)));
+            return par_over({{0, lit(32)}, {1, lit(16)}}, 1, 1, std::move(body), 64);
+        };
+        // Baseline valid schedule passes lower + verify + replay.
+        auto ok = make_gemm(32, 16, 8, 16, true, true, 0);
+        auto p  = lower(gemm, *ok, {});
+        CHECK_NOTHROW(verify(p));
+        CHECK(replay(gemm, *ok, {}) == 1);
+
+        // Wrong execution view for MMA (lane=1 instead of warp=32).
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(1, 16, 8, 16, true, true, 0), {}), Violation);
+        // Wrong execution view for fill_16 (warp=32 instead of lane=1).
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 8, 16, true, true, 0, 32, 8), {}), Violation);
+        // Wrong copy tile width for fill_16 (4 instead of 8).
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 8, 16, true, true, 0, 1, 4), {}), Violation);
+        // Wrong MMA tile shape (16x16x16 passed to mma_m16n8k16_ldm).
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 16, 16, true, true, 0), {}), Violation);
+        // Unstaged Global operand A on RegOrShared contract.
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 8, 16, false, true, 0), {}), Violation);
+        // Unstaged Global operand B on Shared contract.
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 8, 16, true, false, 0), {}), Violation);
+        // Accumulator placed in SMEM instead of register fragment (`out_frag` contract).
+        CHECK_THROWS_AS(lower(gemm, *make_gemm(32, 16, 8, 16, true, true, 1), {}), Violation);
+
+        // Misaligned SMEM row width (N=12 not divisible by 8) rejected by `fill_16` / `ldm`.
+        Spec misalign{
+            {16, 12, 16},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}),
+            },
+            {2},
+        };
+        auto bad_align = par_over({{0, lit(16)}, {1, lit(12)}}, 1, 1, pack_smem(1, 2, 1, 72, 1, 8), 32);
+        CHECK_THROWS_AS(lower(misalign, *bad_align, {}), Violation);
+
+        // Table mutation test: mutating `mma_m16n8k16_ldm` tile shape in TargetSpec rejects the valid schedule.
+        TargetSpec mutated = sm80_target();
+        for (auto& a : mutated.atoms)
+            if (a.id == 68) a.tile_shape = {16, 16, 16};
+        CHECK_THROWS_AS(lower(gemm, *ok, {}, {}, 8, false, mutated), Violation);
+    }
+
+    // 3. Table mutation test on `quad_reduce_4`: mutating `reduce_group` from 4 -> 2 diverges from Spec reference.
+    {
+        // S[32, 16] = A[32, 16] * B[16, 16], M[32] = sum_j S[i, j], Y[32, 16] = S[i, j] + M[i]
+        Spec s{
+            {32, 16, 16},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0), // 2: S
+                compute({0}, 0, {{2, {ax(0), ax(1)}}}, {1}, 0),                         // 3: M = sum_j S
+                compute({0, 1}, 2, {{2, {ax(0), ax(1)}}, {3, {ax(0)}}}),                // 4: Y = S + M
+            },
+            {4},
+        };
+        auto body = block(
+            pack_smem(0, 0, 2), pack_smem(1, 2, 1), carry_mem({2}, 2, 0), carry_mem({3}, 1, 0),
+            par_over({{0, lit(16)}, {1, lit(16)}}, 2, 32, over({{2, lit(16)}}, atom_k(69, 2))),
+            par_over({{0, lit(16)}}, 2, 32, atom_k(75, 3)), atom(4));
+        auto root = par_over({{0, lit(32)}}, 1, 1, std::move(body), 64);
+        auto prog = lower(s, *root, {});
+        CHECK_NOTHROW(verify(prog));
+        std::vector<std::vector<double>> vals(s.vals.size());
+        vals[0].assign(32 * 16, 1.0);
+        vals[1].assign(16 * 16, 1.0);
+        // Each S[i,j] = 16, M[i] = 16 * 16 = 256, so Y[i,j] = 272.
+        auto good_out = run(s, prog, vals)[4];
+        for (double x : good_out)
+            CHECK(x == doctest::Approx(272.0));
+
+        // Mutate `quad_reduce_4` reduce_group = 2 (half-quad): Machine disagrees with independent Spec ground truth!
+        TargetSpec bad_reduce = sm80_target();
+        for (auto& a : bad_reduce.atoms)
+            if (a.id == 75) a.reduce_group = 2;
+        auto bad_out = run(s, prog, vals, bad_reduce)[4];
+        CHECK(bad_out[0] == doctest::Approx(144.0));
+        CHECK(bad_out[0] != doctest::Approx(good_out[0]));
+    }
+
+    // 4. Custom non-SM80 TargetSpec (64-lane wavefront) executes end-to-end with zero edits to lower/machine.
+    {
+        TargetSpec wave64;
+        wave64.name            = "wave64";
+        wave64.cta_level       = 10;
+        wave64.thread_level    = 20;
+        wave64.warp_size       = 64;
+        wave64.max_cta_threads = 512;
+        wave64.reg_mem         = 0;
+        wave64.shared_mem      = 1;
+
+        const FragLayout w64_mma{{{8, 1}, {16, 2}}, 1}; // 8 * 8 = 64 lanes
+        const FragLayout w64_row{{{8, 1}}, 8};          // 8 rows * 8-way repl = 64 lanes
+        REQUIRE(w64_mma.team_lanes() == 64);
+        REQUIRE(w64_row.team_lanes() == 64);
+
+        using P = OperandContract::Placement;
+        wave64.atoms = {
+            {0, "scalar", AtomKind::Scalar, 0, 0, {}, {}, {}, 0, {1, 1}, false},
+            {100, "mma_w64_16x16x16", AtomKind::Mma, 20, 64, {16, 16, 16}, w64_mma,
+             {{P::Any, {}, 1, 1}, {P::Any, {}, 1, 1}}, 0, {1, 1}, false},
+            {101, "oct_reduce_8", AtomKind::CollectiveReduce, 20, 64, {}, w64_row, {{P::Reg, w64_mma, 1, 1}}, 8,
+             {16, 2}, false},
+        };
+
+        // S[32, 16] = A[32, 16] * B[16, 16], M[32] = sum_j S[i, j], Y[32, 16] = S[i, j] + M[i] (2 wavefronts, nt=128).
+        Spec s{
+            {32, 16, 16},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0), // 2: S
+                compute({0}, 0, {{2, {ax(0), ax(1)}}}, {1}, 0),                         // 3: M
+                compute({0, 1}, 2, {{2, {ax(0), ax(1)}}, {3, {ax(0)}}}),                // 4: Y = S + M
+            },
+            {4},
+        };
+        auto body = block(
+            carry_mem({2}, 2, 0), carry_mem({3}, 1, 0),
+            par_over({{0, lit(16)}, {1, lit(16)}}, 20, 64, over({{2, lit(16)}}, atom_k(100, 2))),
+            par_over({{0, lit(16)}}, 20, 64, atom_k(101, 3)), atom(4));
+        auto root = par_over({{0, lit(32)}}, 10, 1, std::move(body), 128);
+
+        auto prog = lower(s, *root, {}, {}, 8, false, wave64);
+        CHECK(declared_nt(prog, wave64) == 128);
+        CHECK_NOTHROW(verify(prog, wave64));
+        std::vector<std::vector<double>> vals(s.vals.size());
+        vals[0].resize(32 * 16);
+        vals[1].resize(16 * 16);
+        for (size_t i = 0; i != 32; ++i)
+            for (size_t k = 0; k != 16; ++k)
+                vals[0][i * 16 + k] = double((i + 1) * (k + 1));
+        for (size_t k = 0; k != 16; ++k)
+            for (size_t j = 0; j != 16; ++j)
+                vals[1][k * 16 + j] = double(j + 1);
+        auto out = run(s, prog, vals, wave64)[4];
+        // Reference: S[i,j] = (i+1)*(j+1)*136, M[i] = (i+1)*136*136 = (i+1)*18496
+        for (size_t i = 0; i != 32; ++i)
+            for (size_t j = 0; j != 16; ++j)
+                CHECK(out[i * 16 + j] == doctest::Approx(double(i + 1) * (double(j + 1) * 136.0 + 18496.0)));
+
+        // Exceeding `wave64.max_cta_threads` (512) must be rejected.
+        auto too_big = par_over({{0, lit(32)}}, 10, 1, atom_k(0, 4), 513);
+        CHECK_THROWS_AS(lower(s, *too_big, {}, {}, 8, false, wave64), Violation);
+    }
+
+    // 5. Lean-witness adversarial hazards: adjacent CTA `3*b+i` collision, intra-CTA global race, and `cp.async` visibility.
+    {
+        auto ex_c   = [](Int c) { return std::make_shared<ExNode>(ExNode{ExK::Const, c, {}, {}}); };
+        auto ex_v   = [](size_t i) { return std::make_shared<ExNode>(ExNode{ExK::Var, Int(i), {}, {}}); };
+        auto ex_add = [](Ex a, Ex b) { return std::make_shared<ExNode>(ExNode{ExK::Add, 0, std::move(a), std::move(b)}); };
+        auto ex_mul = [](Ex a, Int c) { return std::make_shared<ExNode>(ExNode{ExK::Mul, c, std::move(a), {}}); };
+        auto sc_ld  = [](size_t buf, Ex idx) {
+            auto s = std::make_shared<ScNode>();
+            s->k = ScK::Load; s->buf = buf; s->idx = std::move(idx);
+            return s;
+        };
+        auto st_store = [](size_t buf, Ex idx, Sc val) {
+            Stmt s; s.k = StK::Store; s.buf = buf; s.idx = std::move(idx); s.val = std::move(val);
+            return s;
+        };
+
+        // 5a. Adjacent CTA `stride*b + i` write witness: stride=3 collides at cell 3; stride=4 is disjoint.
+        auto make_cta_stride = [&](Int stride) {
+            Prog p;
+            p.vars = 2;
+            p.bufs = {{8, 0}, {8, 1}};
+            Stmt thr;
+            thr.k = StK::For; thr.var = 1; thr.lo = ex_c(0); thr.hi = ex_c(4); thr.at = 2; thr.at_n = 1;
+            auto idx = ex_add(ex_mul(ex_v(0), stride), ex_v(1));
+            thr.body = {st_store(1, idx, sc_ld(0, idx))};
+            Stmt cta;
+            cta.k = StK::For; cta.var = 0; cta.lo = ex_c(0); cta.hi = ex_c(2);
+            cta.par = true; cta.at = 1; cta.at_n = 1; cta.nt = 4;
+            cta.body = {std::move(thr)};
+            p.body   = {std::move(cta)};
+            return p;
+        };
+        Spec s8{{8}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
+        std::vector<std::vector<double>> vals8{{1, 2, 3, 4, 5, 6, 7, 8}, {}};
+        CHECK_NOTHROW(verify(make_cta_stride(4)));
+        CHECK_NOTHROW(run(s8, make_cta_stride(4), vals8));
+        CHECK_THROWS_AS(verify(make_cta_stride(3)), Violation);
+        CHECK_THROWS_AS(run(s8, make_cta_stride(3), vals8), Violation);
+
+        // 5b. Intra-CTA global WAW race: 4 threads write global cell 0 without barrier.
+        {
+            Prog p;
+            p.vars = 2;
+            p.bufs = {{4, 0}, {4, 1}};
+            Stmt thr;
+            thr.k = StK::For; thr.var = 1; thr.lo = ex_c(0); thr.hi = ex_c(4); thr.at = 2; thr.at_n = 1;
+            thr.body = {st_store(1, ex_c(0), sc_ld(0, ex_v(1)))};
+            Stmt cta;
+            cta.k = StK::For; cta.var = 0; cta.lo = ex_c(0); cta.hi = ex_c(1);
+            cta.par = true; cta.at = 1; cta.at_n = 1; cta.nt = 4;
+            cta.body = {std::move(thr)};
+            p.body   = {std::move(cta)};
+            Spec s4{{4}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
+            std::vector<std::vector<double>> vals4{{1, 2, 3, 4}, {}};
+            CHECK_THROWS_AS(verify(p), Violation);
+            CHECK_THROWS_AS(run(s4, p, vals4), Violation);
+        }
+
+        // 5c. `cp.async` (`72`, is_async=true) vs `fill_16_simt` (`73`, is_async=false):
+        //     missing wait/barrier on same-thread read AND premature overwrite are caught for 72,
+        //     while explicit Sync makes 72 pass and synchronous 73 allows same-thread read without barrier.
+        auto make_async_prog = [&](u64 copy_atom, bool insert_sync, bool overwrite_instead_of_read) {
+            Prog p;
+            p.vars = 2;
+            p.bufs = {{4, 0}, {4, 1}, {4, std::nullopt}}; // 0=in, 1=out, 2=smem
+            Stmt cp_atom;
+            cp_atom.k    = StK::Atom;
+            cp_atom.at   = copy_atom;
+            cp_atom.body = {st_store(2, ex_v(1), sc_ld(0, ex_v(1)))};
+            Stmt fill_loop;
+            fill_loop.k       = StK::For;
+            fill_loop.var     = 1;
+            fill_loop.lo      = ex_c(0);
+            fill_loop.hi      = ex_c(4);
+            fill_loop.at      = 2;
+            fill_loop.at_n    = 1;
+            fill_loop.no_sync = true;
+            fill_loop.body    = {std::move(cp_atom)};
+
+            Stmt use_loop;
+            use_loop.k       = StK::For;
+            use_loop.var     = 1;
+            use_loop.lo      = ex_c(0);
+            use_loop.hi      = ex_c(4);
+            use_loop.at      = 2;
+            use_loop.at_n    = 1;
+            use_loop.no_sync = true;
+            use_loop.body    = {overwrite_instead_of_read ? st_store(2, ex_v(1), sc_ld(0, ex_v(1)))
+                                                          : st_store(1, ex_v(1), sc_ld(2, ex_v(1)))};
+
+            Stmt cta;
+            cta.k = StK::For; cta.var = 0; cta.lo = ex_c(0); cta.hi = ex_c(1);
+            cta.par = true; cta.at = 1; cta.at_n = 1; cta.nt = 4;
+            cta.allocs = {2};
+            cta.body.push_back(std::move(fill_loop));
+            if (insert_sync) {
+                Stmt sy; sy.k = StK::Sync;
+                cta.body.push_back(std::move(sy));
+            }
+            cta.body.push_back(std::move(use_loop));
+            p.body = {std::move(cta)};
+            return p;
+        };
+        Spec s4{{4}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
+        std::vector<std::vector<double>> vals4{{10, 20, 30, 40}, {}};
+
+        // Async 72 without wait/sync: same-thread read caught!
+        CHECK_THROWS_AS(verify(make_async_prog(72, false, false)), Violation);
+        CHECK_THROWS_AS(run(s4, make_async_prog(72, false, false), vals4), Violation);
+        // Async 72 without wait/sync: premature overwrite caught!
+        CHECK_THROWS_AS(verify(make_async_prog(72, false, true)), Violation);
+        CHECK_THROWS_AS(run(s4, make_async_prog(72, false, true), vals4), Violation);
+        // Async 72 WITH Sync: passes with exact values!
+        CHECK_NOTHROW(verify(make_async_prog(72, true, false)));
+        auto sync_out = run(s4, make_async_prog(72, true, false), vals4)[1];
+        CHECK(sync_out == std::vector<double>{10, 20, 30, 40});
+        // Synchronous 73 without barrier: same-thread read is immediately visible and passes!
+        CHECK_NOTHROW(verify(make_async_prog(73, false, false)));
+        auto simt_out = run(s4, make_async_prog(73, false, false), vals4)[1];
+        CHECK(simt_out == std::vector<double>{10, 20, 30, 40});
+    }
+}
