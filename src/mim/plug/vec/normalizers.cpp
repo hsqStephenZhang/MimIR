@@ -65,6 +65,22 @@ const Def* normalize_zip(const Def* type, const Def* c, const Def* arg) {
     return w.tuple(res);
 }
 
+const Def* normalize_select(const Def* type, const Def* c, const Def* arg) {
+    if (arg->is_open()) return {};
+    auto& w     = type->world();
+    auto [n, _] = App::uncurry_args<2>(c);
+    auto ln     = Lit::isa(n);
+    if (!ln || *ln >= w.flags().scalarize_threshold) return {};
+
+    auto [cond, t, f] = arg->projs<3>();
+    if (*ln == 1) return w.extract(w.tuple({f, t}), cond);
+
+    auto res = fe::Vector<const Def*, 32>(*ln);
+    for (size_t j = 0; j != *ln; ++j)
+        res[j] = w.extract(w.tuple({f->proj(*ln, j), t->proj(*ln, j)}), cond->proj(*ln, j));
+    return w.tuple(res);
+}
+
 template<scan id>
 const Def* normalize_scan(const Def*, const Def* c, const Def* vec) {
     auto& w        = c->world();
