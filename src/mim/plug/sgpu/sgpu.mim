@@ -244,7 +244,7 @@ lam width (nt cells own: Nat): Nat = core.select (core.ncmp.e (own, 0), cells, p
 lam claim {nb: Nat} (nt: Nat, bufs: Bufs nb, used: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): [Bufs nb, Nat] =
     match bs with
         | End => (bufs, used)
-        | Buf (buf, cells, own, next) =>
+        | Buf (buf, cells, own, _, _, _, next) =>
             let b = core.idx 0 nb buf;
             let (kind, off, len, global, shared, half, r_stride, r_own) = bufs;
             let n = width (nt, cells, own);
@@ -253,7 +253,7 @@ lam claim {nb: Nat} (nt: Nat, bufs: Bufs nb, used: Nat, bs: sched.Bufs)@(core.pe
 lam cells_of (nt n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
     match bs with
         | End => n
-        | Buf (_, cells, own, next) => cells_of (nt, core.nat.add (n, width (nt, cells, own)), next);
+        | Buf (_, cells, own, _, _, _, next) => cells_of (nt, core.nat.add (n, width (nt, cells, own)), next);
 
 /// How a kernel runs the loops that fill a block's buffers: 0 as written; 1 reads what they copy into the registers from `slot` on; 2 writes those registers.
 /// With `calm`, the shared memory that is read is not written before the next barrier; with `tail`, the enclosing pipeline immediately synchronizes after this statement list.
@@ -411,19 +411,7 @@ lam skip (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
 lam dealt_of (nt n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
     match bs with
         | End => n
-        | Buf (_, cells, own, next) => dealt_of (nt, core.nat.add (n, per_thread_regs (nt, cells, own)), next);
-
-lam regs_of (nt: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
-    match s with
-        | Nil => 0
-        | For (_, _, _, _, _, _, _, _, _, allocs, body, next) => core.nat.add (cells_of (nt, 0, allocs), core.nat.add (regs_of (nt, body), regs_of (nt, next)))
-        | When (_, body, next) => core.nat.add (regs_of (nt, body), regs_of (nt, next))
-        | Init (_, _, _, next) => regs_of (nt, next)
-        | Store (_, _, _, next) => regs_of (nt, next)
-        | Atom (_, body, next) => core.nat.add (regs_of (nt, body), regs_of (nt, next))
-        | Accum (_, _, _, _, next) => regs_of (nt, next)
-        | Vec (_, _, _, _, _, _, next) => regs_of (nt, next)
-        | Unroll (_, _, _, body, next) => core.nat.add (regs_of (nt, body), regs_of (nt, next));
+        | Buf (_, cells, own, _, _, _, next) => dealt_of (nt, core.nat.add (n, per_thread_regs (nt, cells, own)), next);
 
 lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
     match e with
@@ -856,6 +844,23 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
 
 lam nmax (a b: Nat): Nat = core.select (core.ncmp.g (a, b), a, b);
 
+/// Peak per-thread register slots needed across nested/sibling scopes (reusing `used` across siblings
+/// and only reserving the 128-slot `prefetch2` stash when a non-async `ahead >= 2` pipeline is present).
+lam regs_of (nt: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    match s with
+        | Nil => 0
+        | For (_, _, _, _, _, _, _, _, ahead, allocs, body, next) =>
+            let stash = (0, 128)#(core.bit2.and 2 (core.ncmp.ge (ahead, 2), core.select (asyncs (take (1, body)), ff, tt)));
+            let here = core.nat.add (cells_of (nt, 0, allocs), core.nat.add (stash, regs_of (nt, body)));
+            nmax (here, regs_of (nt, next))
+        | When (_, body, next) => nmax (regs_of (nt, body), regs_of (nt, next))
+        | Init (_, _, _, next) => regs_of (nt, next)
+        | Store (_, _, _, next) => regs_of (nt, next)
+        | Atom (_, body, next) => nmax (regs_of (nt, body), regs_of (nt, next))
+        | Accum (_, _, _, _, next) => regs_of (nt, next)
+        | Vec (_, _, _, _, _, _, next) => regs_of (nt, next)
+        | Unroll (_, _, _, body, next) => nmax (regs_of (nt, body), regs_of (nt, next));
+
 /// Number of contiguous ring stages for shared buffer `buf` when filled by a batched async pipeline of depth >= 2.
 lam ring_depth {nb: Nat} (kind: «nb; Nat», buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
     match s with
@@ -880,18 +885,28 @@ lam ring_depth {nb: Nat} (kind: «nb; Nat», buf: Nat, s: sched.Stmts)@(core.pe.
 lam share {nb: Nat} (nt: Nat, s: SM, bufs: Bufs nb, used: Nat, bs: sched.Bufs, body: sched.Stmts)@(core.pe.is_closed bs): [SM, Bufs nb, Nat] =
     match bs with
         | End => (s, bufs, used)
-        | Buf (buf, cells, own, next) =>
+        | Buf (buf, cells, own, smem_leader, smem_off, smem_bytes, next) =>
             let b = core.idx 0 nb buf;
             let (kind, off, len, global, shared, half, r_stride, r_own) = bufs;
-            let h = (mma_read (buf, body), tt)#(fed @nb (half, buf, body));
+            let is_h = (mma_read (buf, body), tt)#(fed @nb (half, buf, body));
             let depth = ring_depth @nb (kind, buf, body);
-            let (s2, p) = cps.cps2ds (mem.slot (Cells (core.nat.mul (depth, cells), h), gpu.addr_space_shared)) s;
             let dealt = core.ncmp.ne (own, 0);
+            let is_alias = core.ncmp.ne (buf, smem_leader);
+            let elem_b = core.select (is_h, 2, 4);
+            let alloc_cells = (core.nat.mul (depth, cells), core.nat.div (smem_bytes, elem_b))#(core.ncmp.ne (smem_bytes, 0));
+            let alloc_shared = λ (s: SM): [SM, SF] =
+                let (s2, p) = cps.cps2ds (mem.slot (Cells (alloc_cells, is_h), gpu.addr_space_shared)) s;
+                (s2, core.bitcast SF p);
+            let alias_shared = λ (s: SM): [SM, SF] =
+                let base = shared#(core.idx 0 nb smem_leader);
+                let p = mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) base, core.bitcast I64 smem_off);
+                (s, core.bitcast SF p);
+            let (s_sh, p_sh) = ((alloc_shared, alias_shared)#is_alias, λ (s: SM): [SM, SF] = (s, core.bitcast SF 0I64))#dealt s;
             let reg_n = per_thread_regs (nt, cells, own);
             let nt_own = core.nat.mul (nt, own);
             let stride_val = core.select (core.ncmp.g (cells, nt_own), nt_own, 0);
-            share @nb (nt, (s2, s)#dealt,
-                       (((kind#b ← 2, off, len#b ← cells, global, shared#b ← core.bitcast SF p, half#b ← h, r_stride#b ← 0, r_own#b ← 0),
+            share @nb (nt, s_sh,
+                       (((kind#b ← 2, off, len#b ← cells, global, shared#b ← p_sh, half#b ← is_h, r_stride#b ← 0, r_own#b ← 0),
                          (kind#b ← 1, off#b ← used, len#b ← reg_n, global, shared, half, r_stride#b ← stride_val, r_own#b ← own))#dealt),
                        core.nat.add (used, reg_n), next, body);
 
@@ -1094,7 +1109,8 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             run @(nv, nb, r) (all_blocks, all_threads, alone, vars, rel, bufs, used, after, st, next)
         | When (len, body, next) =>
             let (mode, pos, slot, calm, tail) = pipe;
-            let st = dloop @(St r) (0I64, imax (sched.ex_at @nv vars len, 0I64), 0x4000000000000000I64, st) (λ (_: I64, st: St r): St r =
+            let take_when = core.select (core.icmp.sg (sched.ex_at @nv vars len, 0I64), 1I64, 0I64);
+            let st = dloop @(St r) (0I64, take_when, 1I64, st) (λ (_: I64, st: St r): St r =
                 run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, (mode, pos, slot, calm, core.bit2.and 2 (tail, is_nil next)), st, body));
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Init (buf, cells, comb, next) =>
@@ -1181,7 +1197,7 @@ let Hs = [mem.M 0, GM, gpu.ConstM];
 lam upload {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): [mem.M 0, GM, «nb; GF»] =
     match bs with
         | End => (m0, m1, dev)
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let b = core.idx 0 nb buf;
             let T = Cells (cells, half#b);
             let (m1, d) = mem.alloc (T, gpu.addr_space_global) m1;
@@ -1191,7 +1207,7 @@ lam upload {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb; 
 lam download {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): [mem.M 0, GM] =
     match bs with
         | End => (m0, m1)
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let b = core.idx 0 nb buf;
             let T = Cells (cells, half#b);
             let d = core.bitcast (gpu.GlobalPtr T) (dev#b);
@@ -1201,7 +1217,7 @@ lam download {nb: Nat} (m0: mem.M 0, m1: GM, host: «nb; sched.Flat», dev: «nb
 lam place {nb: Nat} (m1: GM, dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): [GM, «nb; GF»] =
     match bs with
         | End => (m1, dev)
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let b = core.idx 0 nb buf;
             let (m1, d) = mem.alloc (Cells (cells, half#b), gpu.addr_space_global) m1;
             place @nb (m1, dev#b ← core.bitcast GF d, half, next);
@@ -1209,14 +1225,15 @@ lam place {nb: Nat} (m1: GM, dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs
 lam drop_all {nb: Nat} (m1: GM, dev: «nb; GF», half: «nb; Bool», bs: sched.Bufs)@(core.pe.is_closed bs): GM =
     match bs with
         | End => m1
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let b = core.idx 0 nb buf;
             drop_all @nb (mem.free (m1, core.bitcast (gpu.GlobalPtr (Cells (cells, half#b))) (dev#b)), dev, half, next);
 
 lam grid {nv nb: Nat} (nt: Nat) (h: Hs, vars: «nv; I64», dev: «nb; GF», half: «nb; Bool», v: Nat, base count step: I64, held: sched.Bufs, body: sched.Stmts): Hs =
     let below = fanout @nv (sched.sm80.cta, 1, vars, body);
     let groups = core.nat.mul (below, core.nat.div (core.nat.add (core.bitcast Nat count, core.nat.sub (core.bitcast Nat step, 1)), core.bitcast Nat step));
-    let r = core.nat.add (129, core.nat.add (dealt_of (nt, 0, held), regs_of (nt, body)));
+    let r_need = core.nat.add (dealt_of (nt, 0, held), regs_of (nt, body));
+    let r = nmax (1, r_need);
     cps.cps2ds (gpu.launch (groups, nt, gpu.default_stream, ff, ()) kernel dev) h
     where
         con kernel (g: GM, s: SM, c: gpu.ConstM, l: gpu.LocalM, gid: Idx groups, tid: Idx nt, (), ptrs: «nb; GF»,

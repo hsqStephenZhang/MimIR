@@ -186,8 +186,14 @@ public:
 
     const Def* bufs(const std::vector<size_t>& bs) {
         auto res = w_.inj(bufs_, Bufs_ctor::End, w_.tuple());
-        for (auto b : bs | std::views::reverse)
-            res = w_.inj(bufs_, Bufs_ctor::Buf, w_.tuple({w_.lit_nat(b), w_.lit_nat(nat_t(prog_.bufs[b].cells)), w_.lit_nat(nat_t(prog_.bufs[b].own)), res}));
+        for (auto b : bs | std::views::reverse) {
+            const auto& info = prog_.bufs[b];
+            auto leader      = info.smem_bytes > 0 || info.smem_off > 0 || info.smem_leader != 0 ? info.smem_leader : b;
+            res              = w_.inj(bufs_, Bufs_ctor::Buf,
+                                      w_.tuple({w_.lit_nat(b), w_.lit_nat(nat_t(info.cells)), w_.lit_nat(nat_t(info.own)),
+                                                w_.lit_nat(leader), w_.lit_nat(nat_t(info.smem_off)),
+                                                w_.lit_nat(nat_t(info.smem_bytes)), res}));
+        }
         return res;
     }
 

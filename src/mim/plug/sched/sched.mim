@@ -664,7 +664,7 @@ anx nom VStmts (W: Nat) =
 
 anx nom Bufs =
     | End: []
-    | Buf: [buf cells own: Nat, next: Bufs];
+    | Buf: [buf cells own smem_leader smem_off smem_bytes: Nat, next: Bufs];
 
 anx nom Stmts =
     | Nil:    []
@@ -891,7 +891,7 @@ let on_stack = 1024;
 lam allocate {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core.pe.is_closed bs): [mem.M sp, «nb; FlatIn sp»] =
     match bs with
         | End => (m, bufs)
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let heap = λ (m: mem.M sp): [mem.M sp, FlatIn sp] = let (m, p) = mem.alloc («cells; F», sp) m; (m, core.bitcast (FlatIn sp) p);
             let stack = λ (m: mem.M sp): [mem.M sp, FlatIn sp] = let (m, p) = cps.cps2ds (mem.slot («cells; F», sp)) m; (m, core.bitcast (FlatIn sp) p);
             let (m, p) = (heap, stack)#(core.ncmp.le (cells, on_stack)) m;
@@ -900,14 +900,14 @@ lam allocate {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core
 lam release {sp nb: Nat} (m: mem.M sp, bufs: «nb; FlatIn sp», bs: Bufs)@(core.pe.is_closed bs): mem.M sp =
     match bs with
         | End => m
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let m = (mem.free (m, bufs#(core.idx 0 nb buf)), m)#(core.ncmp.le (cells, on_stack));
             release @(sp, nb) (m, bufs, next);
 
 lam cells_of (n: Nat, ps: Bufs)@(core.pe.is_closed ps): Nat =
     match ps with
         | End => n
-        | Buf (_, cells, _, next) => cells_of (core.nat.add (n, cells), next);
+        | Buf (_, cells, _, _, _, _, next) => cells_of (core.nat.add (n, cells), next);
 
 /// Runs a parallel loop of the host as a kernel: the loop's variable, start, length and step, the buffers each step owns, and the body.
 anx lam Launcher (sp nv nb: Nat): * = [mem.M sp, «nv; I64», «nb; FlatIn sp», Nat, I64, I64, I64, Bufs, Stmts] → mem.M sp;
@@ -1035,7 +1035,7 @@ anx lam exec_by {np: Nat} (p: Prog) (launch: Launcher (0, p#nv, p#nb)) (m: mem.M
 lam place {nb: Nat} (base: Flat, bufs: «nb; Flat», off: Nat, ps: Bufs)@(core.pe.is_closed ps): «nb; Flat» =
     match ps with
         | End => bufs
-        | Buf (buf, cells, _, next) =>
+        | Buf (buf, cells, _, _, _, _, next) =>
             let p = core.bitcast Flat (mem.lea (base, core.idx 0 Big off));
             place @nb (base, bufs#(core.idx 0 nb buf) ← p, core.nat.add (off, cells), next);
 

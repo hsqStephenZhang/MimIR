@@ -106,9 +106,12 @@ struct TargetSpec {
     u64 cta_level       = 1;
     u64 thread_level    = 2;
     u64 warp_size       = 32;
-    u64 max_cta_threads = 1024;
-    u64 reg_mem         = 0;
-    u64 shared_mem      = 1;
+    u64 max_cta_threads     = 1024;
+    u64 max_smem_bytes      = 166912; ///< Max shared memory per CTA (163 KiB opt-in on SM80; 99 KiB on SM86; 64 KiB on SM75).
+    u64 max_regs_per_thread = 255;    ///< Architectural per-thread 32-bit register limit.
+    u64 max_regs_per_cta    = 65536;  ///< Per-CTA register file limit (32-bit registers).
+    u64 reg_mem             = 0;
+    u64 shared_mem          = 1;
     std::vector<AtomSpec> atoms;
 
     const AtomSpec* find_atom(u64 id) const;

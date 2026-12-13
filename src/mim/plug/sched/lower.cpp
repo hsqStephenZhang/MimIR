@@ -1903,12 +1903,50 @@ private:
             SRs box;
             for (auto d : dims)
                 box.push_back(inner[d]);
-            const Bind* inh = nullptr;
-            if (n.mem == 0 && !n.slide && !n.lay && in_cta() && n.vs.size() == 1 && spec_.vals[v].red.empty()) {
-                auto h = holder(spec_.vals[v], box);
-                if (h && !h->owner.empty() && h->owner.repl == 1) inh = h;
+            const Bind* inh  = nullptr;
+            const Node* dealt = nullptr;
+            std::vector<std::pair<Int, Int>> frag;
+            Int repl = 1;
+            if (n.mem == target_.reg_mem && !n.slide && !n.lay && in_cta()) {
+                if (n.vs.size() == 1 && spec_.vals[v].red.empty()) {
+                    auto h = holder(spec_.vals[v], box);
+                    if (h && !h->owner.empty() && h->owner.repl == 1) inh = h;
+                }
+                if (!inh) {
+                    std::span<const NodeP> body_span{&n.kids[0], 1};
+                    auto ak           = atom_of(v, body_span);
+                    const auto* aspec = ak ? target_.find_atom(ak) : nullptr;
+                    bool has_f        = aspec && !aspec->out_frag.empty();
+                    dealt             = dealer(v, box, body_span);
+                    if (has_f) dealt  = dealer(v, box, body_span, std::pair{aspec->level, aspec->units});
+                    if (dealt && has_f) {
+                        for (const auto& ax : aspec->out_frag.axes)
+                            frag.emplace_back(ax.period, ax.group);
+                        repl = aspec->out_frag.repl;
+                        if (frag.size() < box.size()) {
+                            std::vector<std::pair<Int, Int>> padded;
+                            size_t fi = 0;
+                            for (const auto& bx : box)
+                                if (box.size() - padded.size() > frag.size() - fi && bx.size && *bx.size == 1)
+                                    padded.push_back({1, 1});
+                                else if (fi < frag.size())
+                                    padded.push_back(frag[fi++]);
+                            if (padded.size() == box.size() && fi == frag.size()) frag = std::move(padded);
+                        }
+                        if (frag.size() != box.size()) {
+                            dealt = nullptr;
+                            frag.clear();
+                            repl = 1;
+                        }
+                    }
+                }
+                if (!inh && !dealt && !has_thread_view())
+                    throw Violation{std::format(
+                        "`keep` of v{} requests registers (`reg`) at CTA scope without thread or fragment ownership; "
+                        "use `smem` or place inside a thread/warp loop",
+                        v)};
             }
-            scopes_.back().push_back(bind(v, Kind::Keep, std::move(box), 1, 0, n.lay, nullptr, {}, 1, inh));
+            scopes_.back().push_back(bind(v, Kind::Keep, std::move(box), 1, 0, n.lay, dealt, frag, repl, inh));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
             if (n.slide) {
@@ -2017,6 +2055,28 @@ private:
                 if (padded.size() == box.size() && fi == frag.size()) frag = std::move(padded);
             }
             if (!frag.empty() && frag.size() != box.size()) throw Violation{"an atom's fragment has other axes than what it accumulates"};
+            // Reuse an immediately enclosing unwritten register-owned `keep v reg` buffer of identical box & fragment
+            // ownership (e.g. `keep(t, reg, block(carry(t, reg), pipe_k1))`) so `t` stays in its warp/lane registers
+            // without allocating a duplicate register file or flushing through SMEM.
+            if (lanes == 1 && !rule && dealt && !bound_[v].empty()) {
+                const auto& below = *bound_[v].back();
+                bool same_box     = below.kind == Kind::Keep && below.space == MemSpace::Reg && !below.written
+                             && !below.owner.empty() && below.box.size() == box.size() && below.owner.at == dealt->at
+                             && below.owner.units == dealt->at_n && below.owner.repl == repl;
+                if (same_box) {
+                    for (size_t i = 0; i != box.size(); ++i)
+                        if (!same(below.box[i].lo, box[i].lo) || !same(below.box[i].hi, box[i].hi)) {
+                            same_box = false;
+                            break;
+                        }
+                }
+                if (same_box && !frag.empty()) {
+                    same_box = below.owner.frag_p.size() == frag.size();
+                    for (size_t i = 0; same_box && i != frag.size(); ++i)
+                        same_box &= below.owner.frag_p[i] == frag[i].first && below.owner.frag_g[i] == frag[i].second;
+                }
+                if (same_box) continue;
+            }
             scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag, repl));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
@@ -2194,8 +2254,10 @@ Prog lower(const Spec& spec,
            const TargetSpec& target) {
     auto all = choice;
     first(root, all);
-    auto f = facts(spec, root, &all);
-    return Lower(spec, f, holes, all, Int(lanes), collapse_par, target).go(root);
+    auto f    = facts(spec, root, &all);
+    auto prog = Lower(spec, f, holes, all, Int(lanes), collapse_par, target).go(root);
+    plan_smem(prog, target);
+    return prog;
 }
 
 } // namespace mim::plug::sched::ir

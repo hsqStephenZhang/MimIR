@@ -16,9 +16,12 @@ const TargetSpec& sm80_target() {
         t.cta_level       = 1;
         t.thread_level    = 2;
         t.warp_size       = 32;
-        t.max_cta_threads = 1024;
-        t.reg_mem         = 0;
-        t.shared_mem      = 1;
+        t.max_cta_threads     = 1024;
+        t.max_smem_bytes      = 166912; // 163 KiB opt-in dynamic SMEM on Ampere SM80
+        t.max_regs_per_thread = 255;
+        t.max_regs_per_cta    = 65536;
+        t.reg_mem             = 0;
+        t.shared_mem          = 1;
 
         // Ampere m16n8k* warp fragment: lane `l` owns rows `l/4, l/4+8` and cols `2*(l%4), 2*(l%4)+1`.
         const FragLayout mma_frag{{{8, 1}, {8, 2}}, 1};

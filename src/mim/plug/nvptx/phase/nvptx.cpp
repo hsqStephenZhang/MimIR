@@ -68,6 +68,7 @@ private:
 
     std::optional<std::string> device_fatbin_file_;
     std::map<std::string, u64> dynamic_shared_;
+    std::map<std::string, u64> kernel_threads_;
     LamMap<int> kernel_ids_;
     bool cu_globals_declared_ = false;
 
@@ -99,6 +100,7 @@ public:
     bool is_using_libdevice() const { return uses_libdevice; }
     bool is_using_wgmma() const { return uses_wgmma_; }
     const std::map<std::string, u64>& dynamic_shared() const { return dynamic_shared_; }
+    const std::map<std::string, u64>& kernel_threads() const { return kernel_threads_; }
     const std::string& get_extra_flags() const { return extra_flags; }
 
 private:
@@ -150,6 +152,7 @@ private:
     DefMap<u64> dynamic_slots_;
     std::string dynamic_array_;
     std::map<std::string, u64> dynamic_shared_;
+    std::map<std::string, u64> kernel_threads_;
     bool kernel_uses_wgmma_ = false;
     bool uses_wgmma_        = false;
     bool uses_libdevice     = false;
@@ -823,6 +826,8 @@ std::string DeviceEmitter::prepare() {
     u64 registers = 0;
 
     auto [m1, m3, m4, m5, group_id, item_id, smem, arg, ret_lam] = kernel->vars<9>();
+    if (auto tid_idx = item_id->type()->isa<App>())
+        if (auto nt = Lit::isa(tid_idx->arg())) kernel_threads_[id(kernel).substr(1)] = *nt;
 
     dynamic_slots_.clear();
     kernel_uses_wgmma_ = false;
@@ -1513,6 +1518,7 @@ DeviceEmitFlags emit_device(World& world, std::ostream& ostream) {
         .uses_libdevice = emitter.is_using_libdevice(),
         .uses_wgmma     = emitter.is_using_wgmma(),
         .dynamic_shared = emitter.dynamic_shared(),
+        .kernel_threads = emitter.kernel_threads(),
     };
 }
 

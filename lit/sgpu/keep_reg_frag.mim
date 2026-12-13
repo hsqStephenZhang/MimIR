@@ -1,0 +1,55 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -X sched:strict=1 -p opt -p gpu %s -p nvptx -X nvptx:sm=80 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll --check-prefix=HOST
+// RUN: %FileCheck %s --input-file=%t_dev.ll --check-prefix=DEV
+
+// P1-4 regression (W15): `keep t reg` wrapping a warp-fragment MMA reduction keeps `t` in warp fragment
+// registers (zero SMEM allocated for `t`, only `a` and `b` in SMEM), instead of silently downgrading to SMEM.
+// HOST-LABEL: define void @run_keep_reg(
+// HOST: cuLaunchKernel_ptsz(ptr {{.*}}, i32 1, i32 1, i32 1, i32 128,
+// HOST-LABEL: define i64 @valid()
+// HOST: ret i64 1
+// DEV-NOT: addrspace(3) global [4096 x float]
+// DEV: define ptx_kernel void @kernel_
+// DEV: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let S = sched.Sched (4, 3);
+let Val = sched.Val (4, 3);
+let Acc = sched.Access (4, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, t, c) = (0_4, 1_4, 2_4, 3_4);
+let none = sched.list @0 @(Idx 3) ();
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let ra: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let rb: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+let rt: Acc = sched.access (t, sched.list (sched.ax m, sched.ax n));
+let vt: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ra, rb), sched.one k, sched.combs.sum);
+let vc: Val = sched.compute (sched.list (m, n), sched.ops.relu, sched.one rt, none, sched.combs.sum);
+let sp = sched.spec (sched.list (64, 64, 32), sched.list (va, vb, vt, vc), sched.one c);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let warp = sched.view (sched.sm80.thread, 32);
+let lane = sched.view (sched.sm80.thread, 1);
+let T2 = λ (x y: Idx 3, sx sy: Nat): sched.Part 3 =
+    sched.tiles (sched.list (sched.tile (x, sched.lit sx), sched.tile (y, sched.lit sy)));
+let pack_a: S = sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.swizzle,
+    sched.over (T2 (m, k, 1, 8), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, a)));
+let pack_b: S = sched.keep_as (sched.one b, sched.sm80.smem, sched.lays.swizzle,
+    sched.over (T2 (k, n, 1, 8), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, b)));
+let micro_t: S = sched.over (T2 (m, n, 32, 32), sched.par (warp, sched.auto),
+    sched.over (T2 (m, n, 16, 8), sched.seq,
+        sched.over (sched.tiles (sched.one (sched.tile (k, sched.lit 16))), sched.seq,
+            sched.atom (sched.sm80.mma_m16n8k16_ldm, t))));
+let carry_t: S = sched.carry (sched.one t, sched.sm80.reg, k);
+let keep_t: S = sched.keep (sched.one t, sched.sm80.reg, sched.block (sched.list (carry_t, pack_a, pack_b, micro_t)));
+let fused: S = sched.over (T2 (m, n, 64, 64), sched.par (cta, sched.auto),
+    sched.block (sched.list (keep_t, sched.atom (0, c))));
+
+extern fun valid (): Nat = return (sched.replay (sp, fused, 0, ()));
+extern fun run_keep_reg (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 =
+    return (sgpu.exec_as (sched.lower (sp, fused, 0, ()), 128, (tt, tt, tt)) (m0, (pa, pb, pc)));

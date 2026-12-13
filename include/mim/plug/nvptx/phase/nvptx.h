@@ -21,6 +21,7 @@ struct DeviceEmitFlags {
     bool uses_libdevice = false;
     bool uses_wgmma     = false;
     std::map<std::string, u64> dynamic_shared;
+    std::map<std::string, u64> kernel_threads;
 };
 
 void emit_host(World&,

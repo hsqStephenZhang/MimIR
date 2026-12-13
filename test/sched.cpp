@@ -1595,3 +1595,103 @@ TEST_CASE("sched P0 regressions: multi-tile lane carry striping and non-divisibl
         CHECK(replay(s, *root, {}) == 1);
     }
 }
+
+TEST_CASE("sched P1 regressions: SMEM lifetime reuse, capacity limits, and keep-reg placement") {
+    auto par_over = [](std::vector<Tile> ts, u64 at, u64 at_n, NodeP body, u64 nt = 0) {
+        auto n       = over(std::move(ts), std::move(body), true);
+        n->at        = at;
+        n->at_n      = at_n;
+        n->par_units = nt ? lit(nt) : Size{sched::Size_ctor::Auto, 0, 0};
+        return n;
+    };
+    auto keep_mem = [](std::vector<size_t> vs, u64 mem, NodeP body) {
+        auto n = keep(std::move(vs), std::move(body));
+        n->mem = mem;
+        return n;
+    };
+    auto carry_mem = [](std::vector<size_t> vs, u64 mem, size_t axis) {
+        auto n = carry(std::move(vs), axis);
+        n->mem = mem;
+        return n;
+    };
+
+    // 1. P1-1: Matmul->Softmax SMEM reuse merges `s`+`p` (in-place elementwise handoff) and `mx`+`l` (disjoint).
+    {
+        // a[32,16], b[16,128], s[32,128], mx[32], p[32,128], l[32], y[32,128]
+        Spec s{
+            {32, 128, 16}, // 0:m, 1:n, 2:k
+            {
+                input({0, 2}),                                                                  // 0: a
+                input({2, 1}),                                                                  // 1: b
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0),         // 2: s
+                compute({0}, 0, {{2, {ax(0), ax(1)}}}, {1}, 1),                                 // 3: mx
+                compute({0, 1}, 5, {{2, {ax(0), ax(1)}}, {3, {ax(0)}}}),                        // 4: p = exp_sub(s, mx)
+                compute({0}, 0, {{4, {ax(0), ax(1)}}}, {1}, 0),                                 // 5: l
+                compute({0, 1}, 4, {{4, {ax(0), ax(1)}}, {5, {ax(0)}}}),                        // 6: y = div(p, l)
+            },
+            {6},
+        };
+        auto cells = [&](NodeP body) { return par_over({{0, lit(1)}, {1, lit(1)}}, 2, 1, std::move(body)); };
+        auto rows  = [&](NodeP body) { return par_over({{0, lit(1)}}, 2, 1, std::move(body)); };
+        auto dot   = cells(block(carry_mem({2}, 0, 2), over({{2, lit(1)}}, atom(2))));
+        auto rmax  = rows(block(carry_mem({3}, 0, 1), over({{1, lit(1)}}, atom(3))));
+        auto expo  = cells(atom(4));
+        auto rsum  = rows(block(carry_mem({5}, 0, 1), over({{1, lit(1)}}, atom(5))));
+        auto divy  = cells(atom(6));
+        auto root  = par_over({{0, lit(32)}}, 1, 1,
+                              block(keep_mem({2}, 1, std::move(dot)), keep_mem({3}, 1, std::move(rmax)),
+                                    keep_mem({4}, 1, std::move(expo)), keep_mem({5}, 1, std::move(rsum)),
+                                    std::move(divy)),
+                              128);
+        auto prog = lower(s, *root, {});
+        // Without reuse: 4096*4 + 32*4 + 4096*4 + 32*4 = 33024 B. With reuse: 4096*4 + 32*4 = 16512 B!
+        CHECK(peak_smem_bytes(prog, sm80_target()) == 16512);
+        CHECK_NOTHROW(verify(prog, sm80_target(), 128));
+        CHECK(replay(s, *root, {}) == 1);
+    }
+
+    // 2. P1-2: Compile-time SMEM limit rejection when packed SMEM exceeds target capacity.
+    {
+        Spec s{
+            {256, 256},
+            {
+                input({0, 1}),
+                compute({0, 1}, 0, {{0, {ax(0), ax(1)}}}),
+                compute({0, 1}, 0, {{1, {ax(0), ax(1)}}}),
+            },
+            {2},
+        };
+        auto fill = par_over({{0, lit(1)}, {1, lit(1)}}, 2, 1, atom(1));
+        auto out  = par_over({{0, lit(1)}, {1, lit(1)}}, 2, 1, atom(2));
+        // 256 * 256 * 4 = 262144 B > sm80 166912 B limit.
+        auto root = par_over({{0, lit(256)}, {1, lit(256)}}, 1, 1,
+                             block(keep_mem({1}, 1, std::move(fill)), std::move(out)), 128);
+        auto prog = lower(s, *root, {});
+        CHECK(peak_smem_bytes(prog, sm80_target()) == 262144);
+        std::string what;
+        try {
+            verify(prog, sm80_target(), 128);
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("bytes of shared memory") != std::string::npos);
+    }
+
+    // 3. P1-4: `keep v reg` at CTA scope without thread/fragment ownership is rejected (never silently downgraded to SMEM).
+    {
+        Spec s{
+            {16, 16},
+            {
+                input({0, 1}),
+                compute({0, 1}, 0, {{0, {ax(0), ax(1)}}}),
+                compute({0, 1}, 0, {{1, {ax(0), ax(1)}}}),
+            },
+            {2},
+        };
+        auto root = par_over({{0, lit(16)}, {1, lit(16)}}, 1, 1,
+                             block(keep_mem({1}, 0, atom(1)), atom(2)), 128);
+        std::string what;
+        try {
+            (void)lower(s, *root, {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("requests registers (`reg`) at CTA scope") != std::string::npos);
+    }
+}

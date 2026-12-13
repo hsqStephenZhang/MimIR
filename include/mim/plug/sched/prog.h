@@ -77,6 +77,13 @@ struct Buf {
     Int execs = 0;
     /// Number of lane replicas per logical cell when a row register buffer is replicated across a fragment quad (`4` for `quad_reduce_4`).
     Int repl = 1;
+    /// Connected-component SMEM arena plan (computed by `plan_smem`):
+    /// - `smem_leader`: buffer id owning the shared `mem.slot` (equals own buffer id when leader or unshared).
+    /// - `smem_off`: 16-byte-aligned byte offset inside `smem_leader`'s shared slot (`0` on leader/unshared).
+    /// - `smem_bytes`: total 16-byte-aligned byte size of `smem_leader`'s shared slot (`0` when unshared).
+    size_t smem_leader = 0;
+    Int smem_off       = 0;
+    Int smem_bytes     = 0;
 };
 
 struct Prog {
@@ -120,6 +127,14 @@ u64 declared_nt(const Prog& prog, const TargetSpec& target = sm80_target());
 
 /// Returns the minimum CTA thread count required by all register-distributed buffers in `prog` (`0` if none).
 u64 required_nt(const Prog& prog);
+
+/// Computes connected-component SMEM lifetime reuse offsets for all CTA kernels in `prog`, updating
+/// `buf.smem_leader`, `buf.smem_off`, and `buf.smem_bytes` (and ordering leaders before followers in `allocs`).
+/// @returns the maximum packed SMEM bytes required by any CTA kernel in `prog`.
+u64 plan_smem(Prog& prog, const TargetSpec& target = sm80_target());
+
+/// Computes the peak packed SMEM bytes across all CTA kernels in `prog` without mutating `prog`.
+u64 peak_smem_bytes(const Prog& prog, const TargetSpec& target = sm80_target());
 
 /// The number of statements of `prog`.
 size_t count(const Prog& prog);

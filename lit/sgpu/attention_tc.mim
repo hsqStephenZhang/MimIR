@@ -2,8 +2,8 @@
 // RUN: %FileCheck %s --input-file=%t_dev.ll --implicit-check-not="addrspace(3) global [2048 x float]"
 
 // The two 32x64 output accumulators stay in their owning lanes.
-// Only the 32x32 scores, row statistics and FP16 panels need shared memory.
-// CHECK: addrspace(3) global [1024 x float]
+// Only the 32x32 scores (reusing a 4 KiB FP16 panel slot), row statistics and FP16 panels need shared memory.
+// CHECK: addrspace(3) global [2048 x half]
 // CHECK: define ptx_kernel void @kernel
 // CHECK: call {{.*}}@llvm.nvvm.mma.m16n8k16.row.col.f32.f32
 // CHECK-COUNT-10: call float @llvm.nvvm.shfl.sync.bfly.f32

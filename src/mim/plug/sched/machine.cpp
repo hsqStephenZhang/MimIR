@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <format>
 #include <limits>
+#include <numeric>
 #include <ranges>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "mim/plug/sched/math_spec.h"
@@ -548,6 +550,501 @@ size_t count_stmts(const std::vector<Stmt>& ss) {
     return n;
 }
 
+// --- Connected-component SMEM lifetime reuse & capacity analysis (single source of truth with sgpu.mim) ---
+
+u64 align16(u64 x) { return (x + 15) / 16 * 16; }
+
+bool ex_eq_ir(const Ex& a, const Ex& b) {
+    if (a == b) return true;
+    if (!a || !b || a->k != b->k || a->c != b->c) return false;
+    return ex_eq_ir(a->a, b->a) && ex_eq_ir(a->b, b->b);
+}
+
+void sc_collect_reads(const Sc& s, std::unordered_set<size_t>& out) {
+    if (!s) return;
+    if (s->k == ScK::Load) out.insert(s->buf);
+    for (const auto& a : s->args)
+        sc_collect_reads(a, out);
+}
+
+void stmt_collect_touches(const Stmt& s, std::unordered_set<size_t>& out) {
+    switch (s.k) {
+        case StK::Init: out.insert(s.buf); break;
+        case StK::Store:
+            out.insert(s.buf);
+            sc_collect_reads(s.val, out);
+            break;
+        case StK::For:
+        case StK::When:
+        case StK::Atom:
+            for (const auto& sub : s.body)
+                stmt_collect_touches(sub, out);
+            break;
+        case StK::Sync: break;
+    }
+}
+
+bool is_f16_tc_mma_id(u64 id, const TargetSpec& target) {
+    const auto* a = target.find_atom(id);
+    return a && a->kind == AtomKind::Mma && (a->id == 66 || a->id == 68 || a->id == 69);
+}
+
+bool stmts_reads_buf(size_t buf, const std::vector<Stmt>& ss) {
+    for (const auto& s : ss) {
+        if (s.k == StK::Store) {
+            std::unordered_set<size_t> rd;
+            sc_collect_reads(s.val, rd);
+            if (rd.contains(buf)) return true;
+        }
+        if (stmts_reads_buf(buf, s.body)) return true;
+    }
+    return false;
+}
+
+bool mma_read_buf(size_t buf, const std::vector<Stmt>& ss, const TargetSpec& target) {
+    for (const auto& s : ss) {
+        if (s.k == StK::Atom && is_f16_tc_mma_id(s.at, target) && stmts_reads_buf(buf, s.body)) return true;
+        if (mma_read_buf(buf, s.body, target)) return true;
+    }
+    return false;
+}
+
+bool stmts_stores_buf(size_t buf, const std::vector<Stmt>& ss) {
+    for (const auto& s : ss) {
+        if (s.k == StK::Store && s.buf == buf) return true;
+        if (stmts_stores_buf(buf, s.body)) return true;
+    }
+    return false;
+}
+
+bool is_async_fill_stmt(const Stmt& s, const std::unordered_set<size_t>& smem_set, const TargetSpec& target) {
+    if (s.k != StK::For || s.at != target.thread_level || s.at_n == 0) return false;
+    bool found_async = false, found_smem_store = false;
+    auto walk = [&](auto& self, const std::vector<Stmt>& body, bool in_async) -> void {
+        for (const auto& st : body) {
+            if (st.k == StK::Atom) {
+                const auto* a = target.find_atom(st.at);
+                bool a_async  = in_async || (a && a->is_async);
+                if (a && a->is_async) found_async = true;
+                self(self, st.body, a_async);
+            } else if (st.k == StK::Store) {
+                if (in_async && smem_set.contains(st.buf)) found_smem_store = true;
+            } else if (!st.body.empty()) {
+                self(self, st.body, in_async);
+            }
+        }
+    };
+    walk(walk, s.body, false);
+    return found_async && found_smem_store;
+}
+
+size_t async_fills_count(const std::vector<Stmt>& ss,
+                         const std::unordered_set<size_t>& smem_set,
+                         const TargetSpec& target) {
+    size_t n = 0;
+    for (const auto& s : ss) {
+        if (!is_async_fill_stmt(s, smem_set, target)) break;
+        ++n;
+    }
+    return n;
+}
+
+bool is_plain_copy_body(const std::vector<Stmt>& ss, const std::unordered_set<size_t>& smem_set) {
+    if (ss.size() != 1) return false;
+    const auto& s = ss[0];
+    if (s.k == StK::For) return is_plain_copy_body(s.body, smem_set);
+    if (s.k == StK::Atom) return is_plain_copy_body(s.body, smem_set);
+    if (s.k == StK::Store) return smem_set.contains(s.buf) && s.val && s.val->k == ScK::Load;
+    return false;
+}
+
+size_t plain_fills_count(const std::vector<Stmt>& ss,
+                         const std::unordered_set<size_t>& smem_set,
+                         const TargetSpec& target) {
+    size_t n = 0;
+    for (const auto& s : ss) {
+        if (s.k != StK::For || s.at != target.thread_level || s.at_n == 0 || !is_plain_copy_body(s.body, smem_set))
+            break;
+        ++n;
+        if (n == 2) break;
+    }
+    return n;
+}
+
+u64 ring_depth_buf(size_t buf,
+                   const std::vector<Stmt>& ss,
+                   const std::unordered_set<size_t>& smem_set,
+                   const TargetSpec& target) {
+    u64 best = 1;
+    for (const auto& s : ss) {
+        if (s.k == StK::For && s.at_n == 0 && s.ahead >= 2) {
+            size_t na = async_fills_count(s.body, smem_set, target);
+            if (na > 0) {
+                for (size_t i = 0; i != na; ++i)
+                    if (stmts_stores_buf(buf, s.body[i].body)) best = std::max(best, s.ahead);
+            }
+        }
+        if (!s.body.empty()) best = std::max(best, ring_depth_buf(buf, s.body, smem_set, target));
+    }
+    return best;
+}
+
+bool is_twin_buf(size_t buf,
+                 const std::vector<Stmt>& ss,
+                 const std::unordered_set<size_t>& smem_set,
+                 const TargetSpec& target) {
+    for (const auto& s : ss) {
+        if (s.k == StK::For && s.at_n == 0 && s.ahead >= 2 && async_fills_count(s.body, smem_set, target) == 0) {
+            size_t nf = plain_fills_count(s.body, smem_set, target);
+            for (size_t i = 0; i != nf; ++i)
+                if (stmts_stores_buf(buf, s.body[i].body)) return true;
+        }
+        if (!s.body.empty() && is_twin_buf(buf, s.body, smem_set, target)) return true;
+    }
+    return false;
+}
+
+bool ends_with_cta_barrier(const std::vector<Stmt>& ss,
+                           size_t idx,
+                           const std::unordered_set<size_t>& smem_set,
+                           const TargetSpec& target) {
+    const auto& s = ss[idx];
+    switch (s.k) {
+        case StK::Sync: return true;
+        case StK::Init:
+            if (!smem_set.contains(s.buf)) return false;
+            return idx + 1 == ss.size() || !(ss[idx + 1].k == StK::Init && smem_set.contains(ss[idx + 1].buf));
+        case StK::For:
+            if (s.at == target.thread_level && s.at_n > 0) return !s.no_sync;
+            if (!s.par && s.at_n == 0 && s.ahead >= 2) return true;
+            if (!s.par && s.at_n == 0 && s.ahead < 2 && !s.body.empty())
+                return ends_with_cta_barrier(s.body, s.body.size() - 1, smem_set, target);
+            return false;
+        case StK::Atom:
+            return !s.body.empty() && ends_with_cta_barrier(s.body, s.body.size() - 1, smem_set, target);
+        case StK::When:
+        case StK::Store: return false;
+    }
+    return false;
+}
+
+bool is_inplace_handoff(size_t src, size_t dst, const Stmt& root) {
+    bool ok        = true;
+    bool saw_store = false;
+    auto check_sc  = [&](auto& self, const Sc& sc, const Ex& dst_idx, bool allow_src_same) -> void {
+        if (!sc || !ok) return;
+        if (sc->k == ScK::Load) {
+            if (sc->buf == dst) {
+                ok = false;
+                return;
+            }
+            if (sc->buf == src) {
+                if (!allow_src_same || !ex_eq_ir(sc->idx, dst_idx)) ok = false;
+                return;
+            }
+        }
+        for (const auto& a : sc->args)
+            self(self, a, dst_idx, allow_src_same);
+    };
+    auto walk = [&](auto& self, const Stmt& s) -> void {
+        if (!ok) return;
+        switch (s.k) {
+            case StK::Init:
+                if (s.buf == src || s.buf == dst) ok = false;
+                break;
+            case StK::Store:
+                if (s.buf == src) {
+                    ok = false;
+                } else if (s.buf == dst) {
+                    if (s.acc) {
+                        ok = false;
+                        return;
+                    }
+                    saw_store = true;
+                    check_sc(check_sc, s.val, s.idx, true);
+                } else {
+                    check_sc(check_sc, s.val, nullptr, false);
+                }
+                break;
+            case StK::Atom:
+                if (s.at != 0) {
+                    std::unordered_set<size_t> t;
+                    stmt_collect_touches(s, t);
+                    if (t.contains(src) || t.contains(dst)) {
+                        ok = false;
+                        return;
+                    }
+                }
+                for (const auto& sub : s.body)
+                    self(self, sub);
+                break;
+            case StK::For:
+            case StK::When:
+                for (const auto& sub : s.body)
+                    self(self, sub);
+                break;
+            case StK::Sync: break;
+        }
+    };
+    walk(walk, root);
+    return ok && saw_store;
+}
+
+struct SmemBufInfo {
+    size_t buf        = 0;
+    u64 elem_bytes    = 4;
+    u64 depth         = 1;
+    u64 aligned_bytes = 0;
+    bool twin         = false;
+};
+
+bool buffers_disjoint_in(const SmemBufInfo& a,
+                         const SmemBufInfo& b,
+                         const Prog& prog,
+                         const std::vector<Stmt>& ss,
+                         const std::unordered_set<size_t>& smem_set,
+                         const TargetSpec& target) {
+    if (a.twin || b.twin) return false;
+    size_t fa = ss.size(), la = 0, fb = ss.size(), lb = 0;
+    for (size_t i = 0; i != ss.size(); ++i) {
+        std::unordered_set<size_t> t;
+        stmt_collect_touches(ss[i], t);
+        if (t.contains(a.buf)) {
+            fa = std::min(fa, i);
+            la = i;
+        }
+        if (t.contains(b.buf)) {
+            fb = std::min(fb, i);
+            lb = i;
+        }
+    }
+    if (fa == ss.size() || fb == ss.size()) return true;
+    auto has_bar_between = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i)
+            if (ends_with_cta_barrier(ss, i, smem_set, target)) return true;
+        return false;
+    };
+    if (la < fb && has_bar_between(la, fb)) return true;
+    if (lb < fa && has_bar_between(lb, fa)) return true;
+    if (la == fb && a.depth == 1 && b.depth == 1 && a.elem_bytes == b.elem_bytes
+        && prog.bufs[b.buf].cells <= prog.bufs[a.buf].cells && (fa == la || has_bar_between(fa, la))
+        && is_inplace_handoff(a.buf, b.buf, ss[la]))
+        return true;
+    if (lb == fa && a.depth == 1 && b.depth == 1 && a.elem_bytes == b.elem_bytes
+        && prog.bufs[a.buf].cells <= prog.bufs[b.buf].cells && (fb == lb || has_bar_between(fb, lb))
+        && is_inplace_handoff(b.buf, a.buf, ss[lb]))
+        return true;
+    if (fa == la && fb == lb && fa == fb) {
+        const auto& sub = ss[fa];
+        bool inner_cta  = sub.k == StK::For && sub.at == target.cta_level && sub.at_n > 0;
+        bool seq_cta    = sub.k == StK::For && !sub.par && sub.at_n == 0 && sub.ahead < 2 && !sub.body.empty()
+                       && ends_with_cta_barrier(sub.body, sub.body.size() - 1, smem_set, target);
+        if (inner_cta || seq_cta) return buffers_disjoint_in(a, b, prog, sub.body, smem_set, target);
+    }
+    return false;
+}
+
+u64 plan_cta_scope_smem(Prog& prog,
+                        std::vector<size_t>& allocs,
+                        const std::vector<Stmt>& body,
+                        const TargetSpec& target,
+                        bool mutate) {
+    std::vector<SmemBufInfo> infos;
+    std::unordered_set<size_t> smem_set;
+    for (auto b : allocs)
+        if (prog.bufs[b].own == 0) smem_set.insert(b);
+    if (smem_set.empty()) return 0;
+
+    for (auto b : allocs) {
+        if (!smem_set.contains(b)) continue;
+        SmemBufInfo info;
+        info.buf           = b;
+        info.elem_bytes    = mma_read_buf(b, body, target) ? 2 : 4;
+        info.depth         = ring_depth_buf(b, body, smem_set, target);
+        info.twin          = is_twin_buf(b, body, smem_set, target);
+        info.aligned_bytes = align16(info.depth * u64(std::max<Int>(1, prog.bufs[b].cells)) * info.elem_bytes);
+        infos.push_back(info);
+    }
+
+    size_t n = infos.size();
+    std::vector<std::vector<bool>> interferes(n, std::vector<bool>(n, false));
+    for (size_t i = 0; i != n; ++i)
+        for (size_t j = i + 1; j != n; ++j)
+            if (!buffers_disjoint_in(infos[i], infos[j], prog, body, smem_set, target))
+                interferes[i][j] = interferes[j][i] = true;
+
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return infos[a].aligned_bytes > infos[b].aligned_bytes; });
+
+    std::vector<u64> off(n, 0);
+    std::vector<bool> placed(n, false);
+    for (auto idx : order) {
+        std::vector<std::pair<u64, u64>> busy;
+        for (size_t j = 0; j != n; ++j)
+            if (placed[j] && interferes[idx][j]) busy.emplace_back(off[j], off[j] + infos[j].aligned_bytes);
+        std::ranges::sort(busy);
+        u64 cand = 0;
+        for (auto [lo, hi] : busy) {
+            if (cand + infos[idx].aligned_bytes <= lo) break;
+            if (hi > cand) cand = align16(hi);
+        }
+        off[idx]    = cand;
+        placed[idx] = true;
+    }
+
+    std::vector<bool> vis(n, false);
+    u64 total_smem = 0;
+    std::unordered_set<size_t> leaders_to_front;
+    for (size_t i = 0; i != n; ++i) {
+        if (vis[i]) continue;
+        std::vector<size_t> comp;
+        std::vector<size_t> stk{i};
+        vis[i] = true;
+        while (!stk.empty()) {
+            auto u = stk.back();
+            stk.pop_back();
+            comp.push_back(u);
+            for (size_t v = 0; v != n; ++v) {
+                if (vis[v]) continue;
+                bool ov = off[u] < off[v] + infos[v].aligned_bytes && off[v] < off[u] + infos[u].aligned_bytes;
+                if (ov) {
+                    vis[v] = true;
+                    stk.push_back(v);
+                }
+            }
+        }
+        u64 min_off = std::numeric_limits<u64>::max(), max_end = 0;
+        for (auto u : comp) {
+            min_off = std::min(min_off, off[u]);
+            max_end = std::max(max_end, off[u] + infos[u].aligned_bytes);
+        }
+        u64 comp_bytes = align16(max_end - min_off);
+        total_smem += comp_bytes;
+        for (auto u : comp)
+            if (infos[u].twin) total_smem += infos[u].aligned_bytes;
+
+        if (!mutate) continue;
+        if (comp.size() == 1) {
+            auto b                   = infos[comp[0]].buf;
+            prog.bufs[b].smem_leader = b;
+            prog.bufs[b].smem_off    = 0;
+            prog.bufs[b].smem_bytes  = 0;
+        } else {
+            size_t leader_idx = comp[0];
+            for (auto u : comp)
+                if (off[u] == min_off) {
+                    leader_idx = u;
+                    break;
+                }
+            size_t leader_buf = infos[leader_idx].buf;
+            leaders_to_front.insert(leader_buf);
+            for (auto u : comp) {
+                auto b                   = infos[u].buf;
+                prog.bufs[b].smem_leader = leader_buf;
+                prog.bufs[b].smem_off    = Int(off[u] - min_off);
+                prog.bufs[b].smem_bytes  = (u == leader_idx) ? Int(comp_bytes) : 0;
+            }
+        }
+    }
+    if (mutate && !leaders_to_front.empty())
+        std::stable_partition(allocs.begin(), allocs.end(), [&](size_t b) { return leaders_to_front.contains(b); });
+    return total_smem;
+}
+
+u64 walk_plan_smem(Prog& prog,
+                   std::vector<Stmt>& ss,
+                   const TargetSpec& target,
+                   bool in_cta,
+                   bool in_thread,
+                   bool mutate) {
+    u64 peak = 0;
+    for (auto& s : ss) {
+        if (s.k == StK::For) {
+            bool is_cta    = s.par && s.at == target.cta_level && s.at_n > 0;
+            bool is_thread = s.at == target.thread_level && s.at_n > 0;
+            bool next_cta  = in_cta || is_cta;
+            bool next_thr  = in_thread || is_thread;
+            u64 here       = 0;
+            if (next_cta && !next_thr && !s.allocs.empty())
+                here = plan_cta_scope_smem(prog, s.allocs, s.body, target, mutate);
+            u64 inner = walk_plan_smem(prog, s.body, target, next_cta, next_thr, mutate);
+            peak      = std::max(peak, here + inner);
+        } else if (!s.body.empty()) {
+            peak = std::max(peak, walk_plan_smem(prog, s.body, target, in_cta, in_thread, mutate));
+        }
+    }
+    return peak;
+}
+
+u64 per_thread_reg_slots(u64 nt, Int cells, Int own) {
+    if (own <= 0 || cells <= 0) return 0;
+    u64 tiles = u64(cells / own);
+    u64 per   = nt > 0 ? (tiles + nt - 1) / nt : tiles;
+    return per * u64(own);
+}
+
+u64 peak_reg_slots_in(const Prog& prog, const std::vector<Stmt>& ss, u64 nt, const TargetSpec& target, bool in_thread) {
+    u64 best = 0;
+    for (const auto& s : ss) {
+        if (s.k == StK::For) {
+            bool next_thr = in_thread || (s.at == target.thread_level && s.at_n > 0);
+            u64 here      = 0;
+            for (auto b : s.allocs) {
+                const auto& info = prog.bufs[b];
+                if (info.own > 0)
+                    here += per_thread_reg_slots(nt, info.cells, info.own);
+                else if (next_thr)
+                    here += u64(std::max<Int>(0, info.cells));
+            }
+            here += peak_reg_slots_in(prog, s.body, nt, target, next_thr);
+            best = std::max(best, here);
+        } else if (!s.body.empty()) {
+            best = std::max(best, peak_reg_slots_in(prog, s.body, nt, target, in_thread));
+        }
+    }
+    return best;
+}
+
+bool has_gpu_thread_or_atom(const std::vector<Stmt>& ss, const TargetSpec& target) {
+    for (const auto& s : ss) {
+        if (s.k == StK::For && (s.at == target.thread_level || s.nt > 0 || s.ahead >= 2)) return true;
+        if (s.k == StK::Atom && target.is_collective(s.at)) return true;
+        if (has_gpu_thread_or_atom(s.body, target)) return true;
+    }
+    return false;
+}
+
+bool is_gpu_prog(const Prog& prog, const TargetSpec& target) {
+    if (!has_gpu_launch(prog.body, target)) return false;
+    if (has_gpu_thread_or_atom(prog.body, target)) return true;
+    for (const auto& b : prog.bufs)
+        if (b.own > 0) return true;
+    return false;
+}
+
+void check_cta_resources(const Prog& prog, const TargetSpec& target, u64 override_nt) {
+    if (!is_gpu_prog(prog, target)) return;
+    u64 smem = peak_smem_bytes(prog, target);
+    if (smem > target.max_smem_bytes)
+        throw Violation{std::format("CTA kernel requires {} bytes of shared memory, exceeding `{}` limit of {} bytes",
+                                    smem, target.name, target.max_smem_bytes)};
+    u64 nt = override_nt ? override_nt : declared_nt(prog, target);
+    if (nt == 0) nt = required_nt(prog);
+    if (nt > 0) {
+        u64 regs = peak_reg_slots_in(prog, prog.body, nt, target, false);
+        if (regs > target.max_regs_per_thread)
+            throw Violation{
+                std::format("CTA kernel requires {} register cells per thread, exceeding `{}` limit of {}", regs,
+                            target.name, target.max_regs_per_thread)};
+        if (regs * nt > target.max_regs_per_cta)
+            throw Violation{std::format(
+                "CTA kernel requires {} register cells per CTA ({} per thread x {} threads), exceeding `{}` limit of {}",
+                regs * nt, regs, nt, target.name, target.max_regs_per_cta)};
+    }
+}
+
 void find_declared_nt(const std::vector<Stmt>& ss, const TargetSpec& target, u64& out) {
     for (const auto& s : ss) {
         if (s.k == StK::For && s.par && s.at == target.cta_level && s.nt > 0) {
@@ -563,6 +1060,7 @@ void find_declared_nt(const std::vector<Stmt>& ss, const TargetSpec& target, u64
 
 std::vector<std::vector<double>>
 run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& vals, const TargetSpec& target) {
+    if (has_gpu_launch(prog.body, target)) check_cta_resources(prog, target, 0);
     Machine m{prog, target, false, 0, std::vector<Int>(prog.vars), std::vector<std::vector<double>>(prog.bufs.size())};
     for (size_t b = 0; b != prog.bufs.size(); ++b)
         if (auto v = prog.bufs[b].param) {
@@ -585,11 +1083,26 @@ run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& 
 
 void verify(const Prog& prog, const TargetSpec& target, u64 override_nt) {
     if (!has_gpu_launch(prog.body, target)) return;
+    check_cta_resources(prog, target, override_nt);
     Machine m{prog, target, true, override_nt, std::vector<Int>(prog.vars), {}};
     for (size_t b = 0; b != prog.bufs.size(); ++b)
         if (prog.bufs[b].own > 0) m.held[b].assign(size_t(prog.bufs[b].cells), Team{});
     m.alloc(prog.allocs);
     m.run(prog.body);
+}
+
+u64 plan_smem(Prog& prog, const TargetSpec& target) {
+    for (size_t b = 0; b != prog.bufs.size(); ++b) {
+        prog.bufs[b].smem_leader = b;
+        prog.bufs[b].smem_off    = 0;
+        prog.bufs[b].smem_bytes  = 0;
+    }
+    return walk_plan_smem(prog, prog.body, target, false, false, true);
+}
+
+u64 peak_smem_bytes(const Prog& prog, const TargetSpec& target) {
+    Prog copy = prog;
+    return walk_plan_smem(copy, copy.body, target, false, false, false);
 }
 
 u64 declared_nt(const Prog& prog, const TargetSpec& target) {

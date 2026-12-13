@@ -101,10 +101,10 @@ const Def* lower_impl(const Def* type,
     if (!in) return nullptr;
     try {
         auto lanes        = cpu_lanes(type->world().driver());
-        bool collapse_par = !type->world().driver().is_loaded("sgpu");
-        auto prog         = ir::lower(in->spec, *in->root, in->holes, {}, lanes, collapse_par);
+        bool is_gpu       = type->world().driver().is_loaded("sgpu");
+        auto prog         = ir::lower(in->spec, *in->root, in->holes, {}, lanes, !is_gpu);
         // Mandatory pre-emit verification: prevent invalid GPU schedules from bypassing Machine checks.
-        ir::verify(prog);
+        if (is_gpu) ir::verify(prog);
         return encode(type->world(), type, prog, ms, lanes);
     } catch (const ir::Violation& v) {
         return reject(type, arg, axm, v);

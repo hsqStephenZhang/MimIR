@@ -1,6 +1,9 @@
 #include "mim/plug/nvptx/phase/nvptx.h"
 
+#include <cstdio>
 #include <fstream>
+#include <regex>
+#include <sstream>
 
 #include <fe/sys.h>
 
@@ -201,10 +204,82 @@ void compile2ptx(const NvptxCompileArgs& c, bool use_opt_bc) {
                                      compile_input, c.dev_ptx_name));
 }
 
-void compile2cubin(const NvptxCompileArgs& c) {
+u64 sm_max_smem_bytes(std::string_view sm) {
+    if (sm == "75") return 65536;
+    if (sm == "80" || sm == "87") return 166912;
+    if (sm == "86" || sm == "89") return 101376;
+    if (sm == "90" || sm == "90a") return 232448;
+    int num = 0;
+    for (char ch : sm) {
+        if (ch >= '0' && ch <= '9')
+            num = num * 10 + (ch - '0');
+        else
+            break;
+    }
+    if (num >= 90) return 232448;
+    if (num >= 86) return 101376;
+    if (num >= 80) return 166912;
+    if (num >= 75) return 65536;
+    return 49152;
+}
+
+void compile2cubin(const NvptxCompileArgs& c, const DeviceEmitFlags& flags) {
     auto ptxas = fe::sys::require_cmd("ptxas");
-    fe::sys::require_run(std::format("{} -arch=sm_{} {} {} -o {}", ptxas, c.compute_cap, c.ptxas_args, c.dev_ptx_name,
-                                     c.dev_cubin_name));
+    auto cmd   = std::format("{} -v -arch=sm_{} {} {} -o {} 2>&1", ptxas, c.compute_cap, c.ptxas_args, c.dev_ptx_name,
+                             c.dev_cubin_name);
+    std::println(std::cout, "{} -arch=sm_{} {} {} -o {}", ptxas, c.compute_cap, c.ptxas_args, c.dev_ptx_name,
+                 c.dev_cubin_name);
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) fe::throwf(MIM_NVPTX_BE "failed to invoke ptxas: {}", cmd);
+    std::string out;
+    char buf[4096];
+    while (size_t n = fread(buf, 1, sizeof(buf), pipe))
+        out.append(buf, n);
+    int rc = pclose(pipe);
+    if (rc != 0) fe::throwf(MIM_NVPTX_BE "ptxas failed (exit {}):\n{}", rc, out);
+
+    // Verify exact hardware SMEM and per-CTA register file limits before embedding cubin.
+    constexpr u64 Max_Regs_Per_Cta = 65536;
+    u64 max_smem                   = sm_max_smem_bytes(c.compute_cap);
+    std::regex re_entry(R"(Compiling entry function '([^']+)')");
+    std::regex re_regs(R"(Used (\d+) registers)");
+    std::regex re_smem(R"((\d+) bytes smem)");
+    std::string cur_entry;
+    std::istringstream iss(out);
+    for (std::string line; std::getline(iss, line);) {
+        std::smatch m;
+        if (std::regex_search(line, m, re_entry)) {
+            cur_entry = m[1].str();
+            if (auto dit = flags.dynamic_shared.find(cur_entry); dit != flags.dynamic_shared.end()) {
+                if (dit->second > max_smem)
+                    fe::throwf(MIM_NVPTX_BE
+                               "kernel `{}` requires {} bytes of dynamic shared memory, exceeding sm_{} limit of {} bytes",
+                               cur_entry, dit->second, c.compute_cap, max_smem);
+            }
+        } else if (!cur_entry.empty()) {
+            if (std::regex_search(line, m, re_regs)) {
+                u64 regs = std::stoull(m[1].str());
+                if (auto tit = flags.kernel_threads.find(cur_entry); tit != flags.kernel_threads.end()) {
+                    u64 nt = tit->second;
+                    if (nt > 0 && regs * nt > Max_Regs_Per_Cta)
+                        fe::throwf(MIM_NVPTX_BE
+                                   "kernel `{}` uses {} registers/thread x {} threads = {} registers/CTA, exceeding {} limit",
+                                   cur_entry, regs, nt, regs * nt, Max_Regs_Per_Cta);
+                }
+            }
+            if (std::regex_search(line, m, re_smem)) {
+                u64 static_smem = std::stoull(m[1].str());
+                u64 dyn_smem    = 0;
+                if (auto dit = flags.dynamic_shared.find(cur_entry); dit != flags.dynamic_shared.end())
+                    dyn_smem = dit->second;
+                u64 total_smem = static_smem + dyn_smem;
+                if (total_smem > max_smem)
+                    fe::throwf(MIM_NVPTX_BE
+                               "kernel `{}` requires {} bytes of shared memory, exceeding sm_{} limit of {} bytes",
+                               cur_entry, total_smem, c.compute_cap, max_smem);
+            }
+        }
+    }
 }
 
 void compile2fatbin(const NvptxCompileArgs& c) {
@@ -281,7 +356,7 @@ public:
                 }
                 if (run_opt) optimize_bytecode(c, device_flags.uses_libdevice);
                 compile2ptx(c, run_opt);
-                compile2cubin(c);
+                compile2cubin(c, device_flags);
                 compile2fatbin(c);
             } catch (const fe::sys::CmdNotFound& e) {
                 log().w("{}; not embedding device code", e.what());
