@@ -53,14 +53,40 @@ let step = λ (wg wu: sched.Part 3): S =
 let fused = λ (wg wu: sched.Part 3): S =
     sched.over (sched.tiles (sched.list (tile (m, 64), tile (n, 64))), sched.par (cta, sched.auto),
         sched.block (sched.list (carry, step (wg, wu), epilogue)));
+let mixed_gS = λ (wg wu: sched.Part 3): S =
+    sched.over (sched.tiles (sched.list (tile (m, 64), tile (n, 64))), sched.par (cta, sched.auto),
+        sched.block (sched.list (
+            sched.carry (sched.one u, sched.sm80.reg, k),
+            sched.keep (sched.one g, sched.sm80.smem,
+                sched.block (sched.list (sched.carry (sched.one g, sched.sm80.reg, k), step (wg, wu)))),
+            epilogue)));
+let mixed_uS = λ (wg wu: sched.Part 3): S =
+    sched.over (sched.tiles (sched.list (tile (m, 64), tile (n, 64))), sched.par (cta, sched.auto),
+        sched.block (sched.list (
+            sched.carry (sched.one g, sched.sm80.reg, k),
+            sched.keep (sched.one u, sched.sm80.smem,
+                sched.block (sched.list (sched.carry (sched.one u, sched.sm80.reg, k), step (wg, wu)))),
+            epilogue)));
 
 // CHECK-DAG: extern fun same
-// CHECK-DAG: return 1;
+// CHECK-DAG: extern fun columns
+// CHECK-DAG: extern fun ab_gS
+// CHECK-DAG: extern fun ab_uS
+// CHECK-DAG: extern fun ac_uS
 extern fun same (): Nat = return (sched.replay (sp, fused (row, row), 0, ()));
+
+// Same tiles dealt out in transposed warp axis order `(n, m)`: now lowered consistently and accepted.
+extern fun columns (): Nat = return (sched.replay (sp, fused (col, col), 0, ()));
+
+// Mixed register + SMEM handoff across incompatible warp tilings (AB and AC): valid and accepted.
+extern fun ab_gS (): Nat = return (sched.replay (sp, mixed_gS (row, tall), 0, ()));
+extern fun ab_uS (): Nat = return (sched.replay (sp, mixed_uS (row, tall), 0, ()));
+extern fun ac_uS (): Nat = return (sched.replay (sp, mixed_uS (row, col), 0, ()));
 
 // No thread holds both a cell of g and the same cell of u.
 // CHECK-DAG: error: `sched.replay` rejects the schedule: threads [0, 1) of block 0 read register cell {{[0-9]+}} of buffer {{[0-9]+}}, which threads [32, 33) of block 0 hold
 extern fun apart (): Nat = return (sched.replay (sp, fused (row, tall), 0, ()));
 
+// Same tile shape but transposed warp axis order between g and u without SMEM handoff: rejected.
 // CHECK-DAG: error: `sched.replay` rejects the schedule: threads [32, 33) of block 0 read register cell {{[0-9]+}} of buffer {{[0-9]+}}, which threads [128, 129) of block 0 hold
-extern fun columns (): Nat = return (sched.replay (sp, fused (col, col), 0, ()));
+extern fun order_mismatch (): Nat = return (sched.replay (sp, fused (row, col), 0, ()));

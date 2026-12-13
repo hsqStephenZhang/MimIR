@@ -34,7 +34,7 @@ struct ScNode {
     const Def* fn = nullptr;
 };
 
-enum class StK { For, When, Init, Store, Atom };
+enum class StK { For, When, Init, Store, Atom, Sync };
 
 /// - `For`: `var` from `lo` below `hi` in steps of `step`; a parallel one owns the buffers `allocs`.
 ///   With `at_n` units at `at`, its steps are dealt out among teams of `at_n` units: each step goes to a team of its own as long as the units suffice.
@@ -52,6 +52,10 @@ struct Stmt {
     /// The depth of the pipeline the loop is, if it is one.
     u64 ahead = 0;
     u64 at = 0, at_n = 0;
+    /// Explicit thread count per CTA if declared on a CTA launch `For` (`0` means `auto`).
+    u64 nt = 0;
+    /// When true, a thread-distributed `For` omits the trailing CTA barrier (verified by `Machine`).
+    bool no_sync = false;
     std::vector<size_t> allocs;
     std::vector<Stmt> body;
     size_t buf = 0;

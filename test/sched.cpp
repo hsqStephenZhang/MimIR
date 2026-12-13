@@ -327,6 +327,143 @@ TEST_CASE("sched L: a register cell is read by the threads that hold it only") {
     CHECK(what == "threads [0, 32) of block 0 read register cell 1 of buffer 0, which threads [32, 64) of block 0 hold");
 }
 
+TEST_CASE("sched L: SMEM RAW/WAR/WAW hazards and CTA thread-count / wraparound checks") {
+    auto cst   = [](Int c) -> Ex { return std::make_shared<ExNode>(ExNode{ExK::Const, c, {}, {}}); };
+    auto var   = [](size_t i) -> Ex { return std::make_shared<ExNode>(ExNode{ExK::Var, Int(i), {}, {}}); };
+    auto store = [](size_t buf, Ex idx, Sc val) {
+        Stmt s;
+        s.buf = buf;
+        s.idx = std::move(idx);
+        s.val = std::move(val);
+        return s;
+    };
+    auto load_sc = [](size_t buf, Ex idx) {
+        auto s = std::make_shared<ScNode>();
+        s->k   = ScK::Load;
+        s->buf = buf;
+        s->idx = std::move(idx);
+        return s;
+    };
+    auto tloop = [&](size_t v, Int n, Stmt body, bool no_sync = false) {
+        Stmt f;
+        f.k       = StK::For;
+        f.var     = v;
+        f.lo      = cst(0);
+        f.hi      = cst(n);
+        f.at      = 2;
+        f.at_n    = 1;
+        f.no_sync = no_sync;
+        f.body    = {std::move(body)};
+        return f;
+    };
+    auto spec = gemm(4, 4, 4);
+
+    // 1. SMEM RAW hazard when writer loop omits trailing barrier (`no_sync = true`); fixed by `StK::Sync`.
+    auto make_raw = [&](bool with_sync) {
+        Prog p;
+        p.bufs = {{2, std::nullopt, 0}, {2, std::nullopt, 0}};
+        p.vars = 3;
+        auto w = tloop(0, 2, store(0, var(0), std::make_shared<ScNode>()), /*no_sync=*/true);
+        auto r = tloop(1, 2, store(1, var(1), load_sc(0, std::make_shared<ExNode>(ExNode{ExK::Sub, 0, cst(1), var(1)}))));
+        Stmt launch;
+        launch.k      = StK::For;
+        launch.var    = 2;
+        launch.lo     = cst(0);
+        launch.hi     = cst(1);
+        launch.par    = true;
+        launch.nt     = 32;
+        launch.allocs = {0, 1};
+        launch.body.push_back(std::move(w));
+        if (with_sync) {
+            Stmt syn;
+            syn.k = StK::Sync;
+            launch.body.push_back(std::move(syn));
+        }
+        launch.body.push_back(std::move(r));
+        p.body.push_back(std::move(launch));
+        return p;
+    };
+    {
+        std::string what;
+        try {
+            run(spec, make_raw(false), {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("read shared cell") != std::string::npos);
+        CHECK(what.find("without a barrier") != std::string::npos);
+        CHECK_NOTHROW(run(spec, make_raw(true), {}));
+    }
+
+    // 2. SMEM WAR hazard when reader loop omits release barrier before overwrite.
+    {
+        Prog p;
+        p.bufs = {{2, std::nullopt, 0}, {2, std::nullopt, 0}};
+        p.vars = 4;
+        auto w1 = tloop(0, 2, store(0, var(0), std::make_shared<ScNode>()), /*no_sync=*/false);
+        auto r1 = tloop(1, 2, store(1, var(1), load_sc(0, std::make_shared<ExNode>(ExNode{ExK::Sub, 0, cst(1), var(1)}))),
+                        /*no_sync=*/true);
+        auto w2 = tloop(2, 2, store(0, var(2), std::make_shared<ScNode>()), /*no_sync=*/false);
+        Stmt launch;
+        launch.k      = StK::For;
+        launch.var    = 3;
+        launch.lo     = cst(0);
+        launch.hi     = cst(1);
+        launch.par    = true;
+        launch.nt     = 32;
+        launch.allocs = {0, 1};
+        launch.body   = {std::move(w1), std::move(r1), std::move(w2)};
+        p.body.push_back(std::move(launch));
+        std::string what;
+        try {
+            run(spec, p, {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("overwrote shared cell") != std::string::npos);
+    }
+
+    // 3. SMEM WAW hazard when two threads write the same shared cell concurrently.
+    {
+        Prog p;
+        p.bufs = {{1, std::nullopt, 0}};
+        p.vars = 2;
+        auto w = tloop(0, 2, store(0, cst(0), std::make_shared<ScNode>()));
+        Stmt launch;
+        launch.k      = StK::For;
+        launch.var    = 1;
+        launch.lo     = cst(0);
+        launch.hi     = cst(1);
+        launch.par    = true;
+        launch.nt     = 32;
+        launch.allocs = {0};
+        launch.body   = {std::move(w)};
+        p.body.push_back(std::move(launch));
+        std::string what;
+        try {
+            run(spec, p, {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("also written by") != std::string::npos);
+    }
+
+    // 4. Register wraparound when CTA thread count is smaller than the number of register executors.
+    {
+        Prog p;
+        p.bufs = {{64, std::nullopt, 1}};
+        p.vars = 1;
+        Stmt launch;
+        launch.k      = StK::For;
+        launch.var    = 0;
+        launch.lo     = cst(0);
+        launch.hi     = cst(1);
+        launch.par    = true;
+        launch.nt     = 48;
+        launch.allocs = {0};
+        p.body.push_back(std::move(launch));
+        std::string what;
+        try {
+            run(spec, p, {});
+        } catch (const Violation& v) { what = v.what; }
+        CHECK(what.find("exceeding CTA's 48 threads") != std::string::npos);
+    }
+}
+
 namespace {
 
 bool same_double(double a, double b) {

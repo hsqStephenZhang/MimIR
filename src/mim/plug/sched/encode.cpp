@@ -751,6 +751,7 @@ public:
                                 : w_.inj(stmts_, Stmts_ctor::Store, w_.tuple({buf, ex(s.idx), sc(s.val), res}));
                     all_unrolled = false;
                     break;
+                case StK::Sync: break;
             }
         }
         return {res, all_unrolled, total_ops};

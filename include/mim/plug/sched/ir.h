@@ -44,6 +44,8 @@ struct Node {
     bool par       = false;
     /// The view a parallel `Over` runs at: a level of the target and how many of its units form one executor.
     u64 at = 0, at_n = 0;
+    /// Optional unit count of `Mode#Par (view, units)` (e.g., CTA thread count).
+    Size par_units;
     nat_t order    = Order_ctor::Lex;
     size_t order_d = 0;
     Size group;
