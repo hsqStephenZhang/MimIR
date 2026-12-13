@@ -4,6 +4,7 @@
 #include <span>
 
 #include "mim/plug/sched/elab.h"
+#include "mim/plug/sched/target.h"
 
 /// L, first half: a schedule lowered to a deterministic loop program over flat buffers.
 /// It is what the reference semantics does on every tile, with the tiles as loops.
@@ -100,10 +101,25 @@ Prog lower(const Spec& spec,
            std::span<const u64> holes,
            const std::map<const Node*, size_t>& choice = {},
            u64 lanes                                   = 8,
-           bool collapse_par                           = false);
+           bool collapse_par                           = false,
+           const TargetSpec& target                    = sm80_target());
 
 /// Runs `prog` with `vals[v]` as the buffer of every input `v`; @returns the buffers of all parameters by value id.
-std::vector<std::vector<double>> run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& vals);
+std::vector<std::vector<double>> run(const Spec& spec,
+                                     const Prog& prog,
+                                     const std::vector<std::vector<double>>& vals,
+                                     const TargetSpec& target = sm80_target());
+
+/// Fast structural verification of `prog` for pre-emit safety: validates register ownership, CTA thread counts,
+/// SMEM & Global RAW/WAR/WAW synchronization, and cross-CTA global write disjointness on bounded grid windows
+/// without evaluating floating-point scalar operations.
+void verify(const Prog& prog, const TargetSpec& target = sm80_target(), u64 override_nt = 0);
+
+/// Returns the explicit CTA thread count declared in `prog` (`0` if `auto` or no GPU kernel launch).
+u64 declared_nt(const Prog& prog, const TargetSpec& target = sm80_target());
+
+/// Returns the minimum CTA thread count required by all register-distributed buffers in `prog` (`0` if none).
+u64 required_nt(const Prog& prog);
 
 /// The number of statements of `prog`.
 size_t count(const Prog& prog);

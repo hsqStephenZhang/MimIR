@@ -681,7 +681,13 @@ anx nom Stmts =
 ///
 /// A loop program over `nv` loop variables and `nb` buffers, the first `np` of which are the inputs and outputs of the specification in the order of their ids, listed with their sizes in `params`.
 ///
-anx nom Prog = [nv nb np: Nat, params allocs: Bufs, body: Stmts];
+anx nom Prog = [nv nb np nt min_nt: Nat, params allocs: Bufs, body: Stmts];
+///
+/// ### check_launch
+///
+/// Validates that a device launch's CTA thread count `nt` agrees with the schedule's declared and required counts and target bounds.
+///
+axm check_launch: [p: Prog, nt: Nat] → Prog, normalize_check_launch;
 ///
 /// ### lower
 ///

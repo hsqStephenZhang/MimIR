@@ -1,4 +1,5 @@
 #include <mim/driver.h>
+#include <mim/nom.h>
 #include <mim/world.h>
 
 #include <mim/plug/ll/ll.h>
@@ -101,8 +102,10 @@ const Def* lower_impl(const Def* type,
     try {
         auto lanes        = cpu_lanes(type->world().driver());
         bool collapse_par = !type->world().driver().is_loaded("sgpu");
-        return encode(type->world(), type, ir::lower(in->spec, *in->root, in->holes, {}, lanes, collapse_par), ms,
-                      lanes);
+        auto prog         = ir::lower(in->spec, *in->root, in->holes, {}, lanes, collapse_par);
+        // Mandatory pre-emit verification: prevent invalid GPU schedules from bypassing Machine checks.
+        ir::verify(prog);
+        return encode(type->world(), type, prog, ms, lanes);
     } catch (const ir::Violation& v) {
         return reject(type, arg, axm, v);
     }
@@ -189,6 +192,33 @@ const Def* normalize_naive_with(const Def* type, const Def* c, const Def* arg) {
     auto ms = math_spec_from_nat(*ms_nat);
     if (!ms) return reject(type, arg, "sched.naive_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
     return naive_impl(type, c, arg, spec, *ms, "sched.naive_with");
+}
+
+const Def* normalize_check_launch(const Def* type, const Def*, const Def* arg) {
+    auto [p, nt_def] = arg->projs<2>();
+    if (p->isa<Bot>()) return p;
+    auto caller_nt = Lit::isa(nt_def);
+    if (!caller_nt) return nullptr;
+    const Def* inner = p->isa<Name>() ? p->as<Name>()->op() : p;
+    auto tup         = inner->isa<Tuple>();
+    if (!tup || tup->num_ops() < 5) return nullptr;
+    auto sched_nt = Lit::isa(tup->op(3));
+    auto min_nt   = Lit::isa(tup->op(4));
+    if (!sched_nt || !min_nt) return nullptr;
+    const auto& target = ir::sm80_target();
+    if (*caller_nt == 0 || *caller_nt > target.max_cta_threads)
+        return reject(type, arg, "sched.check_launch",
+                      ir::Violation{std::format("CTA launch requests {} threads (must be in 1..{})", *caller_nt,
+                                                target.max_cta_threads)});
+    if (*sched_nt > 0 && *caller_nt != *sched_nt)
+        return reject(type, arg, "sched.check_launch",
+                      ir::Violation{std::format("CTA launch requests {} threads where schedule declares {}",
+                                                *caller_nt, *sched_nt)});
+    if (*min_nt > 0 && *caller_nt < *min_nt)
+        return reject(type, arg, "sched.check_launch",
+                      ir::Violation{std::format("CTA launch provides {} threads but schedule requires at least {}",
+                                                *caller_nt, *min_nt)});
+    return p;
 }
 
 MIM_sched_NORMALIZER_IMPL

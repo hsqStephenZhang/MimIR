@@ -86,6 +86,7 @@ add_mim_test(mim-sched-test
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/run.cpp>
     PRIVATE
         salg
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:mim_sched_target>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:mim_sched_lower>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:mim_sched_machine>
 )

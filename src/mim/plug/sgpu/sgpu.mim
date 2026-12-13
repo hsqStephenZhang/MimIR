@@ -1253,6 +1253,7 @@ anx lam drop {np: Nat} (p: sched.Prog) (m0: mem.M 0, dev: «np; GF»): mem.M 0 =
 /// Each parallel loop of the host is a kernel with `nt` threads in a block; a statement of the host outside such a loop is a kernel of its own.
 ///
 anx lam exec_dev_as {np: Nat} (p: sched.Prog, nt: Nat, half: «np; Bool») (m0: mem.M 0, ps: «np; GF»): mem.M 0 =
+    let p = sched.check_launch (p, nt);
     let (nv, nb, _, _, allocs, body) = sched.parts p;
     let (m0, m1, m4) = gpu.auto_init m0;
     let dev = ‹i: nb; core.select (core.ncmp.l (core.idx2nat i, np), ps#(core.idx 0 np (core.idx2nat i)), core.bitcast GF 0I64)›;
@@ -1270,6 +1271,7 @@ anx lam exec_dev {np: Nat} (p: sched.Prog, nt: Nat) (m0: mem.M 0, ps: «np; GF»
 /// Runs a loop program like `sched.exec`: the parameters go to the device, the program runs there, and they come back.
 ///
 anx lam exec_as {np: Nat} (p: sched.Prog, nt: Nat, half: «np; Bool») (m0: mem.M 0, ps: «np; sched.Flat»): mem.M 0 =
+    let p = sched.check_launch (p, nt);
     let (m0, dev) = put_as @np (p, half) (m0, ps);
     let m0 = exec_dev_as @np (p, nt, half) (m0, dev);
     let m0 = get_as @np (p, half) (m0, ps, dev);

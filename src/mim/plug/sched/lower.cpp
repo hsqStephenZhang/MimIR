@@ -272,13 +272,15 @@ public:
           std::span<const u64> holes,
           const std::map<const Node*, size_t>& choice,
           Int target_lanes,
-          bool collapse_par)
+          bool collapse_par,
+          const TargetSpec& target)
         : spec_(spec)
         , facts_(facts)
         , holes_(holes)
         , choice_(choice)
         , target_lanes_(std::max<Int>(1, target_lanes))
         , collapse_par_(collapse_par)
+        , target_(target)
         , bound_(spec.vals.size())
         , param_(spec.vals.size()) {}
 
@@ -790,7 +792,7 @@ private:
         f.hi  = r[i].hi;
         f.vec = !threads && i + 1 == r.size();
         if (threads) {
-            f.at   = 2; // sm80.thread
+            f.at   = target_.thread_level;
             f.at_n = 1;
         }
         p[i]  = var(f.var);
@@ -1079,7 +1081,7 @@ private:
                 || (k->kind == Sched_ctor::Over && !k->par)) {
                 if (auto n = dealer(v, box, k->kids, warp_only)) return n;
             } else if (k->kind == Sched_ctor::Over) {
-                if (warp_only && (k->at != 2 || k->at_n != 32)) return nullptr;
+                if (warp_only && (k->at != target_.thread_level || k->at_n != target_.warp_size)) return nullptr;
                 bool any         = false;
                 const auto& dims = spec_.vals[v].dims;
                 for (size_t i = 0; i != dims.size(); ++i) {
@@ -1192,10 +1194,11 @@ private:
             f.step = ts;
             f.par  = par;
             if (n.par) f.at = n.at, f.at_n = n.at_n;
-            if (par && n.at == 1 && n.par_units.kind != Size_ctor::Auto) {
+            if (par && n.at == target_.cta_level && n.par_units.kind != Size_ctor::Auto) {
                 auto nt = size_of(n.par_units, holes_, {0, 1});
-                if (nt == 0 || nt > 1024)
-                    throw Violation{std::format("CTA launch requests {} threads (must be in 1..1024)", nt)};
+                if (nt == 0 || nt > target_.max_cta_threads)
+                    throw Violation{std::format("CTA launch requests {} threads (must be in 1..{})", nt,
+                                                target_.max_cta_threads)};
                 f.nt = nt;
             }
             if (n.depth.kind == Size_ctor::Lit) f.ahead = size_of(n.depth, holes_, {0, 1});
@@ -1398,15 +1401,17 @@ private:
     // A cooperative merge belongs to the CTA, outside any lane or warp loop.
     bool in_cta() const {
         for (auto it = steps_.rbegin(); it != steps_.rend(); ++it)
-            if (it->units) return it->at == 1;
+            if (it->units) return it->at == target_.cta_level;
         return false;
     }
 
-    bool in_warp() const {
+    bool in_view(u64 level, u64 units) const {
         for (auto it = steps_.rbegin(); it != steps_.rend(); ++it)
-            if (it->units) return it->at == 2 && it->units == 32;
+            if (it->units) return it->at == level && it->units == units;
         return false;
     }
+
+    bool in_warp() const { return in_view(target_.thread_level, target_.warp_size); }
 
     // Follow only the path that produces this MMA result. Earlier sibling
     // loops may distribute unrelated reductions over individual lanes.
@@ -1986,6 +1991,7 @@ private:
     const std::map<const Node*, size_t>& choice_;
     Int target_lanes_  = 8;
     bool collapse_par_ = false;
+    const TargetSpec& target_;
     Prog prog_;
     size_t vars_ = 0;
     std::vector<bool> touched_;
@@ -2024,11 +2030,12 @@ Prog lower(const Spec& spec,
            std::span<const u64> holes,
            const std::map<const Node*, size_t>& choice,
            u64 lanes,
-           bool collapse_par) {
+           bool collapse_par,
+           const TargetSpec& target) {
     auto all = choice;
     first(root, all);
     auto f = facts(spec, root, &all);
-    return Lower(spec, f, holes, all, Int(lanes), collapse_par).go(root);
+    return Lower(spec, f, holes, all, Int(lanes), collapse_par, target).go(root);
 }
 
 } // namespace mim::plug::sched::ir

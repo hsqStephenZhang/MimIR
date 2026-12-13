@@ -783,8 +783,10 @@ const Def* encode(World& w, const Def* type, const ir::Prog& prog, MathSpec spec
     for (size_t b = 0; b != prog.bufs.size(); ++b)
         if (prog.bufs[b].param) params.push_back(b);
     auto body = e.stmts(prog.body).def;
-    return w.inj(type, w.tuple({w.lit_nat(e.vars()), w.lit_nat(prog.bufs.size()), w.lit_nat(np), e.bufs(params),
-                                e.bufs(prog.allocs), body}));
+    auto nt   = ir::declared_nt(prog);
+    auto mnt  = ir::required_nt(prog);
+    return w.inj(type, w.tuple({w.lit_nat(e.vars()), w.lit_nat(prog.bufs.size()), w.lit_nat(np), w.lit_nat(nt),
+                                w.lit_nat(mnt), e.bufs(params), e.bufs(prog.allocs), body}));
 }
 
 } // namespace mim::plug::sched
