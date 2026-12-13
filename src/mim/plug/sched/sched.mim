@@ -628,7 +628,8 @@ anx nom Ex =
     | Shr:   [a: Ex, c: I64]
     | Mod:   [a: Ex, c: Nat]
     | Min:   [a b: Ex]
-    | Max:   [a b: Ex];
+    | Max:   [a b: Ex]
+    | Div:   [a: Ex, c: I64];
 
 anx nom Sc =
     | Load: [buf: Nat, idx: Ex]
@@ -640,18 +641,34 @@ anx nom Sc =
     | Count: Ex
     | None: [];
 
+anx nom VSc (W: Nat) =
+    | VLoad:  [buf: Nat, idx: Ex]
+    | VSplat: Sc
+    | VCall:  [f: «3; «W; math.F32»» → «W; math.F32», a b c: VSc W]
+    | VComb:  [comb: Nat, a b: VSc W]
+    | VUnit:  Nat
+    | VGuard: [e: Ex, n: I64, a: VSc W]
+    | VNone:  [];
+
+anx nom VStmts (W: Nat) =
+    | VNil:   []
+    | VStore: [buf: Nat, idx: Ex, val: VSc W, next: VStmts W]
+    | VAccum: [buf: Nat, idx: Ex, val: VSc W, comb: Nat, next: VStmts W];
+
 anx nom Bufs =
     | End: []
     | Buf: [buf cells own: Nat, next: Bufs];
 
 anx nom Stmts =
-    | Nil:   []
-    | For:   [var: Nat, lo len: Ex, step: I64, par simd: Bool, at units ahead: Nat, allocs: Bufs, body next: Stmts]
-    | When:  [len: Ex, body next: Stmts]
-    | Init:  [buf cells comb: Nat, next: Stmts]
-    | Store: [buf: Nat, idx: Ex, val: Sc, next: Stmts]
-    | Accum: [buf: Nat, idx: Ex, val: Sc, comb: Nat, next: Stmts]
-    | Atom:  [k: Nat, body next: Stmts];
+    | Nil:    []
+    | For:    [var: Nat, lo len: Ex, step: I64, par simd: Bool, at units ahead: Nat, allocs: Bufs, body next: Stmts]
+    | When:   [len: Ex, body next: Stmts]
+    | Init:   [buf cells comb: Nat, next: Stmts]
+    | Store:  [buf: Nat, idx: Ex, val: Sc, next: Stmts]
+    | Accum:  [buf: Nat, idx: Ex, val: Sc, comb: Nat, next: Stmts]
+    | Atom:   [k: Nat, body next: Stmts]
+    | Vec:    [W: Nat, var: Nat, lo len: Ex, trips: Nat, body: VStmts W, next: Stmts]
+    | Unroll: [var: Nat, lo: Ex, trips: Nat, body next: Stmts];
 ///
 /// ### Prog
 ///
@@ -687,6 +704,7 @@ axm naive_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X)] → Prog, normalize_
 /// ### exec
 ///
 /// Runs a loop program on the buffers `ps` of its inputs and outputs, each a row-major array of `F32`.
+/// Output buffers must not alias each other or any input buffer (disjoint-buffer contract).
 ///
 let Big = 1099511627776;
 anx let Flat = mem.Ptr0 «1099511627776; math.F32»;
@@ -708,7 +726,8 @@ lam ex_eval {nv: Nat} (vars: «nv; I64») (e: Ex)@(core.pe.is_closed e): I64 =
         | Shr (a, c) => core.shr.l (ex_eval @nv vars a, c)
         | Mod (a, c) => core.rem c (ex_eval @nv vars a)
         | Min (a, b) => imin (ex_eval @nv vars a, ex_eval @nv vars b)
-        | Max (a, b) => imax (ex_eval @nv vars a, ex_eval @nv vars b);
+        | Max (a, b) => imax (ex_eval @nv vars a, ex_eval @nv vars b)
+        | Div (a, c) => (core.div.sdiv (⊥:(mem.M 0), (ex_eval @nv vars a, c)))#1_2;
 
 lam cell {sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (buf: Nat, idx: Ex): mem.Ptr (F, sp) =
     let bytes = core.bitcast (mem.Ptr (I8, sp)) (bufs#(core.idx 0 nb buf));
@@ -773,6 +792,58 @@ lam sc_eval {sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (s: Sc,
             let (m, x) = sc_eval @(sp, nv, nb) (vars, bufs) (a, m);
             (m, (0.0:F, x)#(core.icmp.ul (ex_eval @nv vars e, n)))
         | None => (m, 0.0:F);
+
+lam vcell {W sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (buf: Nat, idx: Ex): mem.Ptr («W; F», sp) =
+    core.bitcast (mem.Ptr («W; F», sp)) (cell @(sp, nv, nb) (vars, bufs) (buf, idx));
+
+lam vcombine {W: Nat} (comb: Nat, a b: «W; F»): «W; F» =
+    (vec.zip (math.arith.add fm @math.f32) (a, b),
+     vec.zip (math.extrema.ieee754max math.mode.nsz @math.f32) (a, b),
+     vec.zip (math.arith.add 0 @math.f32) (a, b),
+     vec.zip (math.extrema.ieee754max 0 @math.f32) (a, b),
+     vec.zip (math.arith.add 0b1011100 @math.f32) (a, b),
+     vec.zip (math.extrema.fmax 0 @math.f32) (a, b))#(core.idx 0 6 comb);
+
+lam veval {W sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (s: VSc W, m: mem.M sp)@(core.pe.is_closed s): [mem.M sp, «W; F»] =
+    match s with
+        | VLoad (buf, idx) => mem.load (m, vcell @(W, sp, nv, nb) (vars, bufs) (buf, idx))
+        | VSplat sc =>
+            let (m, x) = sc_eval @(sp, nv, nb) (vars, bufs) (sc, m);
+            (m, ‹W; x›)
+        | VCall (f, a, b, c) =>
+            let (m, x) = veval @(W, sp, nv, nb) (vars, bufs) (a, m);
+            let (m, y) = veval @(W, sp, nv, nb) (vars, bufs) (b, m);
+            let (m, z) = veval @(W, sp, nv, nb) (vars, bufs) (c, m);
+            (m, f (x, y, z))
+        | VComb (comb, a, b) =>
+            let (m, x) = veval @(W, sp, nv, nb) (vars, bufs) (a, m);
+            let (m, y) = veval @(W, sp, nv, nb) (vars, bufs) (b, m);
+            (m, vcombine @W (comb, x, y))
+        | VUnit comb => (m, ‹W; identity comb›)
+        | VGuard (e, n, a) =>
+            let (m, x) = veval @(W, sp, nv, nb) (vars, bufs) (a, m);
+            (m, (‹W; 0.0:F›, x)#(core.icmp.ul (ex_eval @nv vars e, n)))
+        | VNone => (m, ‹W; 0.0:F›);
+
+lam vrun {W sp nv nb: Nat} (m: mem.M sp, vars: «nv; I64», bufs: «nb; FlatIn sp», s: VStmts W)@(core.pe.is_closed s): mem.M sp =
+    match s with
+        | VNil => m
+        | VStore (buf, idx, val, next) =>
+            let (m, x) = veval @(W, sp, nv, nb) (vars, bufs) (val, m);
+            let m = mem.store (m, vcell @(W, sp, nv, nb) (vars, bufs) (buf, idx), x);
+            vrun @(W, sp, nv, nb) (m, vars, bufs, next)
+        | VAccum (buf, idx, val, comb, next) =>
+            let (m, x) = veval @(W, sp, nv, nb) (vars, bufs) (val, m);
+            let p = vcell @(W, sp, nv, nb) (vars, bufs) (buf, idx);
+            let (m, old) = mem.load (m, p);
+            let m = mem.store (m, p, vcombine @W (comb, old, x));
+            vrun @(W, sp, nv, nb) (m, vars, bufs, next);
+
+lam times {sp: Nat} (i n: Nat, step: I64, m: mem.M sp, body: [I64, mem.M sp] → mem.M sp)@(core.ncmp.l (i, n)): mem.M sp =
+    let m = body (core.wrap.mul 0 (core.bitcast I64 i, step), m);
+    let j = core.nat.add (i, 1);
+    (λ (m: mem.M sp): mem.M sp = m,
+     λ (m: mem.M sp): mem.M sp = times @sp (j, n, step, m, body))#(core.ncmp.l (j, n)) m;
 
 /// The loops that enclose a vector loop: 0 leaves them to LLVM, 2 forbids vectorizing them.
 let outer = 2;
@@ -861,6 +932,22 @@ lam run {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launcher (sp, 
             let p = cell @(sp, nv, nb) (vars, bufs) (buf, idx);
             let (m, old) = mem.load (m, p);
             let m = mem.store (m, p, combine (comb, old, x));
+            run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next)
+        | Vec (W, v, lo, len, trips, body, next) =>
+            let base = ex_eval @nv vars lo;
+            let step = core.bitcast I64 W;
+            let one = λ (off: I64, m: mem.M sp): mem.M sp =
+                vrun @(W, sp, nv, nb) (m, vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, off), bufs, body);
+            let unrolled = λ (m: mem.M sp): mem.M sp = times @sp (0, trips, step, m, one);
+            let looped = λ (m: mem.M sp): mem.M sp =
+                loop @sp (core.select (core.ncmp.e (sp, 0), 2, 0)) (0I64, imax (ex_eval @nv vars len, 0I64), step, m) one;
+            let m = (looped, unrolled)#(core.ncmp.ne (trips, 0)) m;
+            run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next)
+        | Unroll (v, lo, trips, body, next) =>
+            let base = ex_eval @nv vars lo;
+            let one = λ (off: I64, m: mem.M sp): mem.M sp =
+                run @(sp, nv, nb) (par_range, dev, launch) (m, vars#(core.idx 0 nv v) ← core.wrap.add 0 (base, off), bufs, body);
+            let m = times @sp (0, trips, 1I64, m, one);
             run @(sp, nv, nb) (par_range, dev, launch) (m, vars, bufs, next);
 
 /// Runs the statements `s` in the address space `sp`; `par_range` executes their parallel loops, unless `dev` hands them to `launch`.
@@ -881,7 +968,8 @@ anx lam ex_const (e: Ex)@(core.pe.is_closed e): Bool =
         | Shr (a, _) => ex_const a
         | Mod (a, _) => ex_const a
         | Min (a, b) => (ff, ex_const a)#(ex_const b)
-        | Max (a, b) => (ff, ex_const a)#(ex_const b);
+        | Max (a, b) => (ff, ex_const a)#(ex_const b)
+        | Div (a, _) => ex_const a;
 /// The operators, combiners and identities of a loop program's scalars.
 anx lam op_apply (op: Nat, x y z: math.F32): math.F32 = apply (op, x, y, z);
 anx lam op_combine (comb: Nat, x y: math.F32): math.F32 = combine (comb, x, y);
@@ -897,7 +985,9 @@ anx lam head (s: Stmts)@(core.pe.is_closed s): [v: Nat, lo len: Ex, step: I64, b
         | Init (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Store (_, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
         | Atom (_, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
-        | Accum (_, _, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil);
+        | Accum (_, _, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
+        | Vec (_, _, _, _, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil)
+        | Unroll (_, _, _, _, _) => (0, Ex#Const 0I64, Ex#Const 0I64, 1I64, Stmts#Nil, Stmts#Nil);
 /// The value of the index expression `e` under `vars`.
 anx lam ex_at {nv: Nat} (vars: «nv; I64») (e: Ex): I64 = ex_eval @nv vars e;
 

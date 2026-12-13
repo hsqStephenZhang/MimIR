@@ -93,6 +93,12 @@ public:
     }
 
     void reads(size_t w, const Ranges& ranges) {
+        if (w == v_) {
+            const auto& dims = spec_.vals[v_].dims;
+            for (size_t i = 0; i != dims.size(); ++i)
+                box_[i] = hull(box_[i], ranges[dims[i]]);
+            return;
+        }
         for (const auto& a : spec_.vals[w].reads) {
             const auto& u = spec_.vals[a.v];
             if (a.v == v_) {

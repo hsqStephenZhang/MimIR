@@ -263,34 +263,34 @@ extern con cli_default (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
 // LLVM IR checks in emitted alphabetical function order.
 //
 // IR-LABEL: define void @call_fast(
-// IR: fadd nsz arcp contract reassoc float
-// IR: call float @llvm.rint.f32(
-// IR: call float @llvm.maxnum.f32(
+// IR: fadd nsz arcp contract reassoc <4 x float>
+// IR: call <4 x float> @llvm.rint.v4f32(
+// IR: call <4 x float> @llvm.maxnum.v4f32(
 // IR: ret void
 //
 // IR-LABEL: define void @call_strict(
-// IR: fadd float
+// IR: fadd <4 x float>
 // IR-NOT: contract
 // IR: call float @llvm.exp.f32(
-// IR: call float @llvm.maximum.f32(
+// IR: call <4 x float> @llvm.maximum.v4f32(
 // IR: ret void
 //
 // IR-LABEL: define void @call_torch(
-// IR: fadd contract float
-// IR: call double @llvm.rint.f64(
-// IR: call nsz float @llvm.maximum.f32(
+// IR: fadd contract <4 x float>
+// IR: call <4 x double> @llvm.rint.v4f64(
+// IR: call nsz <4 x float> @llvm.maximum.v4f32(
 // IR: ret void
 //
 // IR-LABEL: define void @fma_strict(
-// IR: fmul float
+// IR: fmul <2 x float>
 // IR-NOT: contract
-// IR: fadd float
+// IR: fadd <2 x float>
 // IR-NOT: contract
 // IR: ret void
 //
 // IR-LABEL: define void @fma_torch(
-// IR: fmul contract float
-// IR: fadd contract float
+// IR: fmul contract <2 x float>
+// IR: fadd contract <2 x float>
 // IR: ret void
 //
 // IR-LABEL: define void @gelu_fast(

@@ -87,7 +87,9 @@ Ex span(const Ex& lo, const Ex& hi);
 Prog lower(const Spec& spec,
            const Node& root,
            std::span<const u64> holes,
-           const std::map<const Node*, size_t>& choice = {});
+           const std::map<const Node*, size_t>& choice = {},
+           u64 lanes                                   = 8,
+           bool collapse_par                           = false);
 
 /// Runs `prog` with `vals[v]` as the buffer of every input `v`; @returns the buffers of all parameters by value id.
 std::vector<std::vector<double>> run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& vals);

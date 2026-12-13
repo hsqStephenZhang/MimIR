@@ -296,6 +296,11 @@ private:
         for (auto d : axes)
             if (r[d].empty()) return;
         auto& b                    = *bound_[w].back();
+        const Binding* staged      = nullptr;
+        if (!val.input && val.red.empty() && b.kind == Kind::Keep && bound_[w].size() > 1) {
+            const auto& prev = *bound_[w][bound_[w].size() - 2];
+            if (prev.kind != Kind::Global) staged = &prev;
+        }
         const Binding* welford_sum = nullptr;
         u64 tile_n                 = 1;
         for (auto d : val.red)
@@ -317,6 +322,8 @@ private:
             double x;
             if (val.input)
                 x = input(w, q);
+            else if (staged && staged->cells.contains(q) && staged->done[staged->cells.at(q)])
+                x = value(*staged, staged->cells.at(q));
             else if (welford_sum && welford_sum->cells.contains(q)
                      && welford_sum->cnt[welford_sum->cells.at(q)] == tile_n) {
                 auto mu    = apply(6, {value(*welford_sum, welford_sum->cells.at(q)), double(tile_n)});
