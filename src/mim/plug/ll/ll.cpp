@@ -951,6 +951,9 @@ std::optional<std::string> Emitter::emit_mem(BB& bb, const std::string& name, co
         if (bytes && *bytes >= 2 << 20 && rt_module_.contains("@mim_alloc_huge(")) {
             declare_rt("noalias i8* @mim_alloc_huge(i64)");
             i8ptr = bb.assign(name + "i8", "call i8* @mim_alloc_huge(i64 {})", *bytes);
+        } else if (bytes && *bytes > 4096 && rt_module_.contains("@mim_alloc_ws(")) {
+            declare_rt("noalias i8* @mim_alloc_ws(i64)");
+            i8ptr = bb.assign(name + "i8", "call i8* @mim_alloc_ws(i64 {})", *bytes);
         } else if (bytes && *bytes >= 4096) {
             declare("noalias i8* @aligned_alloc(i64, i64)");
             i8ptr = bb.assign(name + "i8", "call i8* @aligned_alloc(i64 64, i64 {})", (*bytes + 63) / 64 * 64);
@@ -966,16 +969,24 @@ std::optional<std::string> Emitter::emit_mem(BB& bb, const std::string& name, co
         return bb.assign(name, "bitcast {} {} to {}", i8ptr_t, i8ptr, ptr_t);
     } else if (auto free = Axm::isa<mem::free>(def)) {
         auto address_space = free->decurry()->arg(2, 1);
-        declare("void @free(i8*)");
-        auto [m, p] = free->args<2>();
+        auto as_val        = Lit::expect(address_space, "an address space");
+        auto [m, p]        = free->args<2>();
         emit_unsafe(m);
         auto ptr   = emit(p);
         auto ptr_t = convert(Axm::expect<mem::Ptr>(p->type(), "a `mem.Ptr`"));
 
         auto i8ptr = bb.assign(name + "i8", "bitcast {} {} to i8 addrspace({})*", ptr_t, ptr, address_space);
-        if (Lit::expect(address_space, "an address space") != 0)
+        if (as_val != 0) {
             i8ptr = bb.assign(name + "i8conv", "addrspacecast i8 addrspace({})* {} to i8*", address_space, i8ptr);
-        bb.tail("call void @free(i8* {})", i8ptr);
+            declare("void @free(i8*)");
+            bb.tail("call void @free(i8* {})", i8ptr);
+        } else if (rt_module_.contains("@mim_free_buf(")) {
+            declare_rt("void @mim_free_buf(i8*)");
+            bb.tail("call void @mim_free_buf(i8* {})", i8ptr);
+        } else {
+            declare("void @free(i8*)");
+            bb.tail("call void @free(i8* {})", i8ptr);
+        }
         return std::string();
     } else if (auto load = Axm::isa<mem::load>(def)) {
         auto [m, ptr] = load->args<2>();
