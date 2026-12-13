@@ -20,8 +20,10 @@ static void mim_keep_heap(void) {
 #endif
 }
 
-/// Runs `body` over `[begin, end)` with stride `step`, handing every thread one contiguous chunk `[lo, hi)`.
-/// Each thread's chunk holds the same number of iterations (up to one), so a uniform loop nest stays balanced.
+/// Runs `body` over `[begin, end)` with stride `step`, using hybrid-aware guided work-stealing.
+/// Small-to-medium tile counts dispatch 1 tile at a time so fast P-cores claim more tiles than slower E-cores
+/// (and uneven workloads like causal attention stay balanced); large iteration counts use guided chunks to keep
+/// dispatch overhead O(log n).
 void mim_par_for(int64_t begin, int64_t end, int64_t step, void (*body)(void*, int64_t, int64_t), void* env) {
     if (step <= 0 || begin >= end) return;
     mim_keep_heap();
@@ -31,14 +33,41 @@ void mim_par_for(int64_t begin, int64_t end, int64_t step, void (*body)(void*, i
         return;
     }
 
+    _Atomic int64_t next = 0;
 #pragma omp parallel
     {
-        int64_t t     = omp_get_thread_num();
-        int64_t nt    = omp_get_num_threads();
-        int64_t chunk = n / nt;
-        int64_t rem   = n % nt;
-        int64_t lo    = t * chunk + (t < rem ? t : rem);
-        int64_t hi    = lo + chunk + (t < rem ? 1 : 0);
-        if (lo < hi) body(env, begin + lo * step, hi == n ? end : begin + hi * step);
+        int64_t tid = omp_get_thread_num();
+        int64_t nt  = omp_get_num_threads();
+        if (tid < n) {
+            int64_t hi = tid + 1;
+            body(env, begin + tid * step, hi == n ? end : begin + hi * step);
+        }
+        int64_t rem_total = n - nt;
+        if (rem_total > 0) {
+            if (n <= 4 * nt) {
+                for (;;) {
+                    int64_t off = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+                    if (off >= rem_total) break;
+                    int64_t cur = nt + off;
+                    int64_t hi  = cur + 1;
+                    body(env, begin + cur * step, hi == n ? end : begin + hi * step);
+                }
+            } else {
+                for (;;) {
+                    int64_t off = atomic_load_explicit(&next, memory_order_relaxed);
+                    if (off >= rem_total) break;
+                    int64_t rem   = rem_total - off;
+                    int64_t chunk = rem / (3 * nt);
+                    if (chunk < 1) chunk = 1;
+                    if (atomic_compare_exchange_weak_explicit(&next, &off, off + chunk, memory_order_relaxed,
+                                                              memory_order_relaxed)) {
+                        int64_t cur = nt + off;
+                        int64_t hi  = cur + chunk;
+                        if (hi > n) hi = n;
+                        body(env, begin + cur * step, hi == n ? end : begin + hi * step);
+                    }
+                }
+            }
+        }
     }
 }

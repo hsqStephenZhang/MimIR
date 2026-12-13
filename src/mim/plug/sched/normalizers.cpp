@@ -10,7 +10,7 @@
 
 namespace mim::plug::sched {
 
-const Def* encode(World& w, const Def* type, const ir::Prog& prog, MathSpec spec = MathSpec::Torch);
+const Def* encode(World& w, const Def* type, const ir::Prog& prog, MathSpec spec = MathSpec::Torch, u64 lanes = 8);
 const Def* bridge(World& w, const Def* fn, size_t V, size_t X);
 
 namespace {
@@ -101,7 +101,10 @@ const Def* lower_impl(const Def* type,
     auto in = gather(c, spec_def, s, h, holes);
     if (!in) return nullptr;
     try {
-        return encode(type->world(), type, ir::lower(in->spec, *in->root, in->holes), ms);
+        auto lanes        = cpu_lanes(type->world().driver());
+        bool collapse_par = !type->world().driver().is_loaded("sgpu");
+        return encode(type->world(), type, ir::lower(in->spec, *in->root, in->holes, {}, lanes, collapse_par), ms,
+                      lanes);
     } catch (const ir::Violation& v) {
         reject(arg, axm, v);
         return nullptr;
@@ -123,7 +126,8 @@ naive_impl(const Def* type, const Def* c, const Def* arg, const Def* spec, MathS
             root.kids.back()->vs   = {v};
         }
     try {
-        return encode(type->world(), type, ir::lower(*sp, root, {}), ms);
+        auto lanes = cpu_lanes(type->world().driver());
+        return encode(type->world(), type, ir::lower(*sp, root, {}, {}, lanes), ms, lanes);
     } catch (const ir::Violation& v) {
         reject(arg, axm, v);
         return nullptr;

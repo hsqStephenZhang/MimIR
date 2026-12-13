@@ -151,7 +151,9 @@ lam fed {nb: Nat} (half: «nb; Bool», buf: Nat, s: sched.Stmts)@(core.pe.is_clo
         | Init (_, _, _, next) => fed @nb (half, buf, next)
         | Store (dst, _, val, next) => (fed @nb (half, buf, next), (fed @nb (half, buf, next), tt)#(src_half @nb (half, val)))#(core.ncmp.e (dst, buf))
         | Atom (_, body, next) => (fed @nb (half, buf, next), tt)#(fed @nb (half, buf, body))
-        | Accum (_, _, _, _, next) => fed @nb (half, buf, next);
+        | Accum (_, _, _, _, next) => fed @nb (half, buf, next)
+        | Vec (_, _, _, _, _, _, next) => fed @nb (half, buf, next)
+        | Unroll (_, _, _, body, next) => (fed @nb (half, buf, next), tt)#(fed @nb (half, buf, body));
 
 /// Whether scalar expression `s` reads from buffer `buf`.
 lam sc_reads (buf: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
@@ -174,7 +176,9 @@ lam stmts_reads (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Init (_, _, _, next) => stmts_reads (buf, next)
         | Store (_, _, val, next) => (stmts_reads (buf, next), tt)#(sc_reads (buf, val))
         | Atom (_, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body))
-        | Accum (_, _, val, _, next) => (stmts_reads (buf, next), tt)#(sc_reads (buf, val));
+        | Accum (_, _, val, _, next) => (stmts_reads (buf, next), tt)#(sc_reads (buf, val))
+        | Vec (_, _, _, _, _, _, next) => stmts_reads (buf, next)
+        | Unroll (_, _, _, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body));
 
 /// Whether `s` reads `buf` inside an F16 tensor-core MMA atom (`mma_m16n8k16_f16` or `mma_m16n8k16_ldm`).
 lam mma_read (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
@@ -188,7 +192,9 @@ lam mma_read (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
             let is_f16 = core.select (core.ncmp.e (k, sched.sm80.mma_m16n8k16_f16), tt, core.ncmp.e (k, sched.sm80.mma_m16n8k16_ldm));
             let here = core.bit2.and 2 (is_f16, stmts_reads (buf, body));
             (mma_read (buf, next), tt)#((mma_read (buf, body), tt)#here)
-        | Accum (_, _, _, _, next) => mma_read (buf, next);
+        | Accum (_, _, _, _, next) => mma_read (buf, next)
+        | Vec (_, _, _, _, _, _, next) => mma_read (buf, next)
+        | Unroll (_, _, _, body, next) => (mma_read (buf, next), tt)#(mma_read (buf, body));
 
 /// Whether `s` copies `buf` into a buffer read by an F16 MMA atom.
 lam feeds_mma (buf: Nat, root s: sched.Stmts)@(core.pe.is_closed s): Bool =
@@ -201,7 +207,9 @@ lam feeds_mma (buf: Nat, root s: sched.Stmts)@(core.pe.is_closed s): Bool =
             let hit = core.bit2.and 2 (sc_reads (buf, val), mma_read (dst, root));
             (feeds_mma (buf, root, next), tt)#hit
         | Atom (_, body, next) => (feeds_mma (buf, root, next), tt)#(feeds_mma (buf, root, body))
-        | Accum (_, _, _, _, next) => feeds_mma (buf, root, next);
+        | Accum (_, _, _, _, next) => feeds_mma (buf, root, next)
+        | Vec (_, _, _, _, _, _, next) => feeds_mma (buf, root, next)
+        | Unroll (_, _, _, body, next) => (feeds_mma (buf, root, next), tt)#(feeds_mma (buf, root, body));
 
 lam width (cells own: Nat): Nat = core.select (core.ncmp.e (own, 0), cells, own);
 
@@ -231,7 +239,9 @@ lam is_nil (s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Init (_, _, _, _) => ff
         | Store (_, _, _, _) => ff
         | Atom (_, _, _) => ff
-        | Accum (_, _, _, _, _) => ff;
+        | Accum (_, _, _, _, _) => ff
+        | Vec (_, _, _, _, _, _, _) => ff
+        | Unroll (_, _, _, _, _) => ff;
 
 lam is_load (s: sched.Sc)@(core.pe.is_closed s): Bool =
     match s with
@@ -253,7 +263,9 @@ lam copies {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): 
         | Init (_, _, _, _) => ff
         | Store (buf, _, val, next) => (ff, (ff, is_load val)#(is_nil next))#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
         | Atom (_, body, next) => (ff, copies @nb (kind, body))#(is_nil next)
-        | Accum (_, _, _, _, _) => ff;
+        | Accum (_, _, _, _, _) => ff
+        | Vec (_, _, _, _, _, _, _) => ff
+        | Unroll (_, _, _, _, _) => ff;
 
 /// How many loops at the head of `s` fill buffers in shared memory by copying, shared out among the threads.
 lam fills {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): Nat =
@@ -266,7 +278,9 @@ lam fills {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): N
         | Init (_, _, _, _) => 0
         | Store (_, _, _, _) => 0
         | Atom (_, _, _) => 0
-        | Accum (_, _, _, _, _) => 0;
+        | Accum (_, _, _, _, _) => 0
+        | Vec (_, _, _, _, _, _, _) => 0
+        | Unroll (_, _, _, _, _) => 0;
 
 /// Whether `s` writes a buffer in shared memory.
 lam shares {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): Bool =
@@ -277,7 +291,9 @@ lam shares {nb: Nat} (kind: «nb; Nat», s: sched.Stmts)@(core.pe.is_closed s): 
         | Init (buf, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
         | Store (buf, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
         | Atom (_, body, next) => (shares @nb (kind, next), tt)#(shares @nb (kind, body))
-        | Accum (buf, _, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2));
+        | Accum (buf, _, _, _, next) => (shares @nb (kind, next), tt)#(core.ncmp.e (kind#(core.idx 0 nb buf), 2))
+        | Vec (_, _, _, _, _, _, next) => shares @nb (kind, next)
+        | Unroll (_, _, _, body, next) => (shares @nb (kind, next), tt)#(shares @nb (kind, body));
 
 /// The buffers `s` stores to, a second time.
 lam twin {nb: Nat} (len: «nb; Nat», half: «nb; Bool», sm: SM, shared: «nb; SF», s: sched.Stmts)@(core.pe.is_closed s): [SM, «nb; SF»] =
@@ -297,7 +313,11 @@ lam twin {nb: Nat} (len: «nb; Nat», half: «nb; Bool», sm: SM, shared: «nb; 
         | Atom (_, body, next) =>
             let (sm, shared) = twin @nb (len, half, sm, shared, body);
             twin @nb (len, half, sm, shared, next)
-        | Accum (_, _, _, _, next) => twin @nb (len, half, sm, shared, next);
+        | Accum (_, _, _, _, next) => twin @nb (len, half, sm, shared, next)
+        | Vec (_, _, _, _, _, _, next) => twin @nb (len, half, sm, shared, next)
+        | Unroll (_, _, _, body, next) =>
+            let (sm, shared) = twin @nb (len, half, sm, shared, body);
+            twin @nb (len, half, sm, shared, next);
 
 lam take (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
     match s with
@@ -308,7 +328,9 @@ lam take (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
         | Init (_, _, _, _) => sched.Stmts#Nil
         | Store (_, _, _, _) => sched.Stmts#Nil
         | Atom (_, _, _) => sched.Stmts#Nil
-        | Accum (_, _, _, _, _) => sched.Stmts#Nil;
+        | Accum (_, _, _, _, _) => sched.Stmts#Nil
+        | Vec (_, _, _, _, _, _, _) => sched.Stmts#Nil
+        | Unroll (_, _, _, _, _) => sched.Stmts#Nil;
 
 lam skip (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
     match s with
@@ -318,7 +340,9 @@ lam skip (n: Nat, s: sched.Stmts)@(core.pe.is_closed s): sched.Stmts =
         | Init (_, _, _, _) => s
         | Store (_, _, _, _) => s
         | Atom (_, _, _) => s
-        | Accum (_, _, _, _, _) => s;
+        | Accum (_, _, _, _, _) => s
+        | Vec (_, _, _, _, _, _, _) => s
+        | Unroll (_, _, _, _, _) => s;
 
 lam dealt_of (n: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
     match bs with
@@ -333,7 +357,9 @@ lam regs_of (s: sched.Stmts)@(core.pe.is_closed s): Nat =
         | Init (_, _, _, next) => regs_of next
         | Store (_, _, _, next) => regs_of next
         | Atom (_, body, next) => core.nat.add (regs_of body, regs_of next)
-        | Accum (_, _, _, _, next) => regs_of next;
+        | Accum (_, _, _, _, next) => regs_of next
+        | Vec (_, _, _, _, _, _, next) => regs_of next
+        | Unroll (_, _, _, body, next) => core.nat.add (regs_of body, regs_of next);
 
 lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
     match e with
@@ -346,7 +372,8 @@ lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
         | Mod (a, _) => ex_has (v, a)
         | Min (a, b) => (ex_has (v, a), tt)#(ex_has (v, b))
         | Max (a, b) => (ex_has (v, a), tt)#(ex_has (v, b))
-        | Xor (a, b) => (ex_has (v, a), tt)#(ex_has (v, b));
+        | Xor (a, b) => (ex_has (v, a), tt)#(ex_has (v, b))
+        | Div (a, _) => ex_has (v, a);
 
 lam sc_has {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
     match s with
@@ -370,7 +397,9 @@ lam indexes {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Stmts)@(core.pe.is_closed
             (((ff, ex_has (v, idx))#(is_reg @nb bufs buf), tt)#(sc_has @nb (bufs, v, val)), tt)#(indexes @nb (bufs, v, next))
         | Atom (_, body, next) => (indexes @nb (bufs, v, body), tt)#(indexes @nb (bufs, v, next))
         | Accum (buf, idx, val, _, next) =>
-            (((ff, ex_has (v, idx))#(is_reg @nb bufs buf), tt)#(sc_has @nb (bufs, v, val)), tt)#(indexes @nb (bufs, v, next));
+            (((ff, ex_has (v, idx))#(is_reg @nb bufs buf), tt)#(sc_has @nb (bufs, v, val)), tt)#(indexes @nb (bufs, v, next))
+        | Vec (_, _, _, _, _, _, next) => indexes @nb (bufs, v, next)
+        | Unroll (_, _, _, body, next) => (indexes @nb (bufs, v, body), tt)#(indexes @nb (bufs, v, next));
 
 /// How many steps the loop at the head of `s` has if it is shared out at `level` among executors of `u` units, else 1.
 lam fanout {nv: Nat} (level u: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.is_closed s): Nat =
@@ -384,7 +413,9 @@ lam fanout {nv: Nat} (level u: Nat, vars: «nv; I64», s: sched.Stmts)@(core.pe.
         | Init (_, _, _, _) => 1
         | Store (_, _, _, _) => 1
         | Atom (_, _, _) => 1
-        | Accum (_, _, _, _, _) => 1;
+        | Accum (_, _, _, _, _) => 1
+        | Vec (_, _, _, _, _, _, _) => 1
+        | Unroll (_, _, _, _, _) => 1;
 
 /// An executor's number among `n` of its kind: thread blocks of the grid, threads of a block.
 let Id = [n: Nat, id: I64];
@@ -401,7 +432,9 @@ lam accum_of (s: sched.Stmts)@(core.pe.is_closed s): [Nat, sched.Ex, sched.Sc, N
         | Init (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
         | Store (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
         | Atom (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
-        | Accum (buf, idx, val, c, _) => (buf, idx, val, c);
+        | Accum (buf, idx, val, c, _) => (buf, idx, val, c)
+        | Vec (_, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0)
+        | Unroll (_, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None, 0);
 
 lam factors (s: sched.Sc)@(core.pe.is_closed s): [sched.Sc, sched.Sc] =
     match s with
@@ -436,6 +469,8 @@ lam store_pair {nv nb r: Nat} (bufs: Bufs nb, v: Idx nv, base from_rel step: I64
         | Init (_, _, _, _) => scalar st
         | Atom (_, _, _) => scalar st
         | Accum (_, _, _, _, _) => scalar st
+        | Vec (_, _, _, _, _, _, _) => scalar st
+        | Unroll (_, _, _, _, _) => scalar st
         | Store (buf, idx, val, next) =>
             let (kind, _, _, global, _, half) = bufs;
             let b = core.idx 0 nb buf;
@@ -543,7 +578,9 @@ lam asyncs (s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Init (_, _, _, next) => asyncs next
         | Store (_, _, _, next) => asyncs next
         | Atom (k, body, next) => ((asyncs next, tt)#(asyncs body), tt)#(core.ncmp.e (k, sched.sm80.fill_16))
-        | Accum (_, _, _, _, next) => asyncs next;
+        | Accum (_, _, _, _, next) => asyncs next
+        | Vec (_, _, _, _, _, _, next) => asyncs next
+        | Unroll (_, _, _, body, next) => (asyncs next, tt)#(asyncs body);
 
 /// Destination of a single copy nest recognized by fills. Only global-to-shared
 /// fill_16 atoms may be issued together before the first consumer.
@@ -557,7 +594,9 @@ lam async_dest {nb: Nat} (kind: «nb; Nat», wide: Bool, s: sched.Stmts)@(core.p
             let (src, _) = load_of val;
             (nb, dst)#(core.bit2.and 2 (wide, core.ncmp.e (kind#(core.idx 0 nb src), 0)))
         | Atom (k, body, _) => async_dest @nb (kind, core.ncmp.e (k, sched.sm80.fill_16), body)
-        | Accum (_, _, _, _, _) => nb;
+        | Accum (_, _, _, _, _) => nb
+        | Vec (_, _, _, _, _, _, _) => nb
+        | Unroll (_, _, _, body, _) => async_dest @nb (kind, wide, body);
 
 /// Where the first cell of the box that `s` copies lies in shared memory, and where its source lies in global memory.
 lam fill_at {nv nb: Nat} (vars: «nv; I64», bufs: Bufs nb, s: sched.Stmts)@(core.pe.is_closed s): [mem.Ptr (I8, gpu.addr_space_shared), mem.Ptr (I8, gpu.addr_space_global)] =
@@ -574,7 +613,9 @@ lam fill_at {nv nb: Nat} (vars: «nv; I64», bufs: Bufs nb, s: sched.Stmts)@(cor
             (mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) (shared#(core.idx 0 nb dst)), core.wrap.mul 0 (sched.ex_at @nv vars idx, size)),
              mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_global)) (global#(core.idx 0 nb src)), core.wrap.mul 0 (sched.ex_at @nv vars from, size)))
         | Atom (_, _, _) => none
-        | Accum (_, _, _, _, _) => none;
+        | Accum (_, _, _, _, _) => none
+        | Vec (_, _, _, _, _, _, _) => none
+        | Unroll (_, _, _, _, _) => none;
 
 /// A warp's `mma.sync.aligned.m16n8k16` on F16 over the box that `body` loops over: 16 by 8 cells of a product, 16 steps of its reduction.
 /// The sums are F32 and lie in the registers as those of `mma`; a lane loads two neighbouring steps of an operand at once.
@@ -685,7 +726,9 @@ lam ring_depth {nb: Nat} (kind: «nb; Nat», buf: Nat, s: sched.Stmts)@(core.pe.
         | Init (_, _, _, next) => ring_depth @nb (kind, buf, next)
         | Store (_, _, _, next) => ring_depth @nb (kind, buf, next)
         | Atom (_, body, next) => nmax (ring_depth @nb (kind, buf, body), ring_depth @nb (kind, buf, next))
-        | Accum (_, _, _, _, next) => ring_depth @nb (kind, buf, next);
+        | Accum (_, _, _, _, next) => ring_depth @nb (kind, buf, next)
+        | Vec (_, _, _, _, _, _, next) => ring_depth @nb (kind, buf, next)
+        | Unroll (_, _, _, body, next) => nmax (ring_depth @nb (kind, buf, body), ring_depth @nb (kind, buf, next));
 
 /// The buffers of a thread block: the ones dealt out among its threads are registers, the others lie in shared memory.
 /// One that `body` fills with copies of a buffer of F16 — or feeds into an F16 MMA atom — holds F16 as well.
@@ -931,6 +974,10 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
                 let (i, j) = (sched.ex_at @nv vars idx, sched.ex_at @nv rel idx);
                 let (st, old) = cell_get @(nb, r) bufs (buf, i, j, st);
                 cell_put @(nb, r) bufs (buf, i, j, sched.op_combine (comb, old, x), st));
+            run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
+        | Vec (_, _, _, _, _, _, next) => run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
+        | Unroll (_, _, _, body, next) =>
+            let st = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body);
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next);
 ///
 /// ## Host
@@ -1028,7 +1075,9 @@ lam host {nv nb: Nat} (nt: Nat, half: «nb; Bool») (vars: «nv; I64», dev: «n
         | Atom (_, body, next) => host @(nv, nb) (nt, half) (vars, dev, host @(nv, nb) (nt, half) (vars, dev, h, body), next)
         | Accum (buf, idx, val, comb, next) =>
             let one = sched.Stmts#Accum (buf, idx, val, comb, sched.Stmts#Nil);
-            host @(nv, nb) (nt, half) (vars, dev, grid @(nv, nb) 1 (h, vars, dev, half, 0, 0I64, 1I64, 1I64, sched.Bufs#End, one), next);
+            host @(nv, nb) (nt, half) (vars, dev, grid @(nv, nb) 1 (h, vars, dev, half, 0, 0I64, 1I64, 1I64, sched.Bufs#End, one), next)
+        | Vec (_, _, _, _, _, _, next) => host @(nv, nb) (nt, half) (vars, dev, h, next)
+        | Unroll (_, _, _, body, next) => host @(nv, nb) (nt, half) (vars, dev, host @(nv, nb) (nt, half) (vars, dev, h, body), next);
 ///
 /// ### put, get, drop
 ///

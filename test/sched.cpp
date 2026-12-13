@@ -80,6 +80,15 @@ NodeP keep(std::vector<size_t> vs, NodeP body) {
     return n;
 }
 
+NodeP keep_as(std::vector<size_t> vs, u64 axis, u64 width, NodeP body) {
+    auto n = node(sched::Sched_ctor::Keep);
+    n->vs  = std::move(vs);
+    n->mem = 0;
+    n->lay = 1 + axis + 8 * width;
+    n->kids.push_back(std::move(body));
+    return n;
+}
+
 template<class... Ns>
 NodeP block(Ns... ns) {
     auto n = node(sched::Sched_ctor::Block);
@@ -693,5 +702,73 @@ TEST_CASE("sched L: swizzle layout lowers ExK::Xor and agrees with GEMM specific
         REQUIRE(got[2].size() == ref[2].size());
         for (size_t i = 0; i != ref[2].size(); ++i)
             CHECK(got[2][i] == doctest::Approx(ref[2][i]).epsilon(1e-6));
+    }
+}
+
+TEST_CASE("sched: 2D parallel collapse, non-divisible tiles, and SIMD transcendental eligibility") {
+    // 1. 2D parallel Over collapse on non-divisible extents (19x23 with tiles 6x8) exercises Ex#Div / Ex#Mod.
+    {
+        Spec s{
+            {19, 23, 13},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0),
+            },
+            {2},
+        };
+        auto uk   = over({{1, lit(8)}, {0, lit(6)}}, block(carry({2}, 2), over({{2, lit(1)}}, atom(2))));
+        auto root = over({{0, lit(6)}, {1, lit(8)}}, std::move(uk), true);
+        CHECK(replay(s, *root, {}) == 1);
+    }
+
+    // 2. Vectorizable transcendental ops (`exp_sub`, `gelu_add`, `gelu_tanh_add`).
+    {
+        CHECK(sched::can_vectorize_op(5));
+        CHECK(sched::can_vectorize_op(12));
+        CHECK(sched::can_vectorize_op(13));
+    }
+
+    // 3. Split-K GEMM with non-divisible panel packing (`panel(0, 6)` + `panel(1, 8)`):
+    //    - non-divisible `M, N, K` (`19x23x13`) replays accurately across peeled tiles;
+    //    - divisible split-K (`19x23x16`, `tile=8`) also elides `Init(C)` via overwrite-on-first-slice.
+    for (u64 k_ext : {u64(13), u64(16)}) {
+        Spec s{
+            {19, 23, k_ext},
+            {
+                input({0, 2}),
+                input({2, 1}),
+                compute({0, 1}, 1, {{0, {ax(0), ax(2)}}, {1, {ax(2), ax(1)}}}, {2}, 0),
+            },
+            {2},
+        };
+        auto pack_a = keep_as({0}, 0, 6, node(sched::Sched_ctor::Hole));
+        auto pack_b = keep_as({1}, 1, 8, node(sched::Sched_ctor::Hole));
+        auto uk     = over({{1, lit(8)}, {0, lit(6)}}, block(carry(2, 2), over({{2, lit(1)}}, atom(2))));
+        auto root = over({{2, lit(k_ext == 13 ? 5 : 8)}}, block(std::move(pack_b), std::move(pack_a),
+                                                                over({{0, lit(6)}, {1, lit(8)}}, std::move(uk), true)));
+        CHECK(replay(s, *root, {}) == 1);
+        if (k_ext == 16) {
+            auto prog       = lower(s, *root, {}, {}, 8, true);
+            bool has_init_c = std::ranges::any_of(prog.body, [](const Stmt& st) { return st.k == StK::Init; });
+            CHECK_FALSE(has_init_c);
+        }
+    }
+
+    // 4. 3D grouped GEMM `[M, K, G, C]` with `panel(C, 8)` on `W[K, G, C]` replays accurately.
+    {
+        Spec s{
+            {11, 13, 3, 16},
+            {
+                input({0, 1}),
+                input({1, 2, 3}),
+                compute({0, 2, 3}, 1, {{0, {ax(0), ax(1)}}, {1, {ax(1), ax(2), ax(3)}}}, {1}, 0),
+            },
+            {2},
+        };
+        auto pack_w = keep_as({1}, 2, 8, over({{2, lit(1)}}, node(sched::Sched_ctor::Hole), true));
+        auto uk     = over({{3, lit(8)}, {0, lit(6)}}, block(carry({2}, 1), over({{1, lit(1)}}, atom(2))));
+        auto root   = block(std::move(pack_w), over({{2, lit(1)}, {0, lit(6)}}, std::move(uk), true));
+        CHECK(replay(s, *root, {}) == 1);
     }
 }
