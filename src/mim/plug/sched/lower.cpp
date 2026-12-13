@@ -1180,7 +1180,11 @@ private:
         if (x.size && *x.size <= ts && !(n.par && n.at_n)) return tiles(n, i + 1, r);
         auto body = [&](Ex lo, Ex hi, Int cap, std::optional<Int> size, std::optional<Int> tail = std::nullopt,
                         Int align = 1) {
-            r[t.d] = {std::move(lo), std::move(hi), cap, size, x.bound, tail, align};
+            Interval bnd = x.bound;
+            if (is_cst(lo)) bnd.lo = std::max(bnd.lo, lo->c);
+            if (is_cst(hi)) bnd.hi = std::min(bnd.hi, hi->c);
+            if (bnd.empty()) bnd = {bnd.lo, bnd.lo};
+            r[t.d] = {std::move(lo), std::move(hi), cap, size, bnd, tail, align};
             tiles(n, i + 1, r);
         };
         Int step_align = std::gcd(x.align, ts);
@@ -1710,16 +1714,23 @@ private:
             if (b.kind == Kind::Carry && !out && below.kind == Kind::Global && local(b.v)) continue;
             auto rs      = b.box;
             bool covered = true;
+            std::vector<size_t> guarded_axes;
             if (below.kind != Kind::Global)
                 for (size_t i = 0; i != rs.size(); ++i) {
                     bool same_box = same(rs[i].lo, below.box[i].lo) && same(rs[i].hi, below.box[i].hi);
                     bool inside   = is_cst(below.box[i].lo) && is_cst(below.box[i].hi)
                                  && below.box[i].lo->c <= rs[i].bound.lo && rs[i].bound.hi <= below.box[i].hi->c;
                     if (same_box || inside) continue;
-                    rs[i].lo   = max(rs[i].lo, below.box[i].lo);
-                    rs[i].hi   = min(rs[i].hi, below.box[i].hi);
-                    rs[i].size = std::nullopt;
-                    covered    = false;
+                    covered = false;
+                    if (b.space == MemSpace::Reg) {
+                        // Keep `rs` on `b.box` so register indexing stays linear in `rel` space (and statically
+                        // unrollable), guarding out-of-bounds points with `When` instead of clamping `For.lo`.
+                        guarded_axes.push_back(i);
+                    } else {
+                        rs[i].lo   = max(rs[i].lo, below.box[i].lo);
+                        rs[i].hi   = min(rs[i].hi, below.box[i].hi);
+                        rs[i].size = std::nullopt;
+                    }
                 }
             std::vector<Ex> q(rs.size());
             bool acc = b.kind == Kind::Carry && !complete(b);
@@ -1746,8 +1757,30 @@ private:
                 }
                 first_overwrites_[below.buf] = true;
             } else {
-                auto flush = [&] { store(below, cell(below, q), value(b, cell(b, q)), acc); };
-                if (!b.owner.empty() && covered)
+                auto emit_guarded = [&](auto&& self, size_t gi) -> void {
+                    if (gi == guarded_axes.size()) {
+                        store(below, cell(below, q), value(b, cell(b, q)), acc);
+                        return;
+                    }
+                    size_t ax = guarded_axes[gi];
+                    Stmt w_lo;
+                    w_lo.k  = StK::When;
+                    w_lo.lo = below.box[ax].lo;
+                    w_lo.hi = add(q[ax], cst(1));
+                    out_.push_back(&w_lo.body);
+                    Stmt w_hi;
+                    w_hi.k  = StK::When;
+                    w_hi.lo = q[ax];
+                    w_hi.hi = below.box[ax].hi;
+                    out_.push_back(&w_hi.body);
+                    self(self, gi + 1);
+                    out_.pop_back();
+                    emit(std::move(w_hi));
+                    out_.pop_back();
+                    emit(std::move(w_lo));
+                };
+                auto flush = [&] { emit_guarded(emit_guarded, 0); };
+                if (!b.owner.empty() && (covered || !guarded_axes.empty()))
                     part_nest(b, rs, 0, q, flush);
                 else
                     nest(rs, 0, q, flush);
