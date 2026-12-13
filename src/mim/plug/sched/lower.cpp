@@ -351,7 +351,8 @@ private:
             b->stride.assign(n, 1);
             b->box = std::move(box);
             b->buf = scratch(b->cells);
-            prog_.bufs[b->buf].own = own;
+            prog_.bufs[b->buf].own   = own;
+            prog_.bufs[b->buf].execs = execs;
             return b;
         }
         if (dealt) {
@@ -1406,10 +1407,32 @@ private:
     const std::vector<size_t>* fill_ = nullptr;
 };
 
+/// The threads `[lo, hi)` of each of the blocks `[cta_lo, cta_hi)`; a negative `lo` stands for all threads.
+struct Team {
+    Int cta_lo = 0, cta_hi = 0;
+    Int lo = -1, hi = 0;
+
+    bool within(const Team& t) const {
+        return t.lo < 0 || (lo >= 0 && t.cta_lo <= cta_lo && cta_hi <= t.cta_hi && t.lo <= lo && hi <= t.hi);
+    }
+};
+
+std::string show(const Team& t) {
+    auto blocks = t.cta_hi - t.cta_lo == 1 ? std::format("block {}", t.cta_lo)
+                                           : std::format("blocks [{}, {})", t.cta_lo, t.cta_hi);
+    return std::format("threads [{}, {}) of {}", t.lo, t.hi, blocks);
+}
+
 struct Machine {
+    static constexpr Int unbounded = Int(1) << 40;
+    static constexpr u64 cta = 1, thread = 2;
+
     const Prog& prog;
     std::vector<Int> vars;
     std::vector<std::vector<double>> bufs;
+    std::vector<std::vector<Team>> held = std::vector<std::vector<Team>>(prog.bufs.size());
+    Team team{};
+    bool kernel = false, atom = false;
 
     Int ex(const Ex& e) const {
         switch (e->k) {
@@ -1427,10 +1450,28 @@ struct Machine {
         return 0;
     }
 
-    double& at(size_t buf, const Ex& idx) {
+    /// The threads that access cell `i` of the register buffer `buf`: a collective atom spreads its cells over its team.
+    Team accessor(size_t buf, Int i) const {
+        const auto& b = prog.bufs[buf];
+        if (!atom || b.execs <= 1) return team;
+        if (team.lo < 0 || team.hi - team.lo != b.execs)
+            throw Violation{std::format("a collective atom on buffer {} needs a team of {} threads", buf, b.execs)};
+        auto t = team.lo + i / b.own % b.execs;
+        return {team.cta_lo, team.cta_hi, t, t + 1};
+    }
+
+    double& at(size_t buf, const Ex& idx, bool read = true, bool write = false) {
         auto i = ex(idx);
         if (i < 0 || size_t(i) >= bufs[buf].size())
             throw Violation{std::format("the loop program accesses buffer {} at {} of {}", buf, i, bufs[buf].size())};
+        if (prog.bufs[buf].own != 0) {
+            auto t  = accessor(buf, i);
+            auto& h = held[buf][size_t(i)];
+            if (read && !t.within(h))
+                throw Violation{
+                    std::format("{} read register cell {} of buffer {}, which {} hold", show(t), i, buf, show(h))};
+            if (write) h = t;
+        }
         return bufs[buf][size_t(i)];
     }
 
@@ -1459,28 +1500,80 @@ struct Machine {
     }
 
     void alloc(const std::vector<size_t>& bs) {
-        for (auto b : bs)
+        for (auto b : bs) {
             bufs[b].assign(size_t(prog.bufs[b].cells), std::numeric_limits<double>::quiet_NaN());
+            held[b].assign(size_t(prog.bufs[b].cells), Team{});
+        }
+    }
+
+    /// How many teams of `units` units at `at` the loops at the head of `ss` take.
+    Int fanout(const std::vector<Stmt>& ss, u64 at, u64 units) const {
+        if (ss.empty() || ss[0].k != StK::For || ss[0].at != at || ss[0].at_n != units) return 1;
+        const auto& g = ss[0];
+        auto len      = std::max<Int>(0, ex(g.hi) - ex(g.lo));
+        return (len + g.step - 1) / g.step * fanout(g.body, at, units);
+    }
+
+    /// The units of `[lo, hi)` that run step `k` of the loop `f`, as `sgpu` deals them out.
+    std::pair<Int, Int> share(const Stmt& f, Int k, Int lo, Int hi) const {
+        auto u     = Int(f.at_n);
+        auto below = fanout(f.body, f.at, f.at_n);
+        if (hi >= unbounded) return {lo + k * below * u, lo + (k + 1) * below * u};
+        auto n = (hi - lo) / u;
+        if (u == 1 && below >= n) below = n;
+        if (below == 0 || n % below != 0) below = 1;
+        auto mine = k % ((n + below - 1) / below);
+        return {lo + mine * below * u, lo + (mine + 1) * below * u};
+    }
+
+    Team deal(const Stmt& f, Int k) const {
+        auto t = team;
+        if (!kernel || f.at_n == 0) return t;
+        if (f.at == cta) std::tie(t.cta_lo, t.cta_hi) = share(f, k, t.cta_lo, t.cta_hi);
+        if (f.at == thread) std::tie(t.lo, t.hi) = share(f, k, std::max<Int>(0, t.lo), t.lo < 0 ? unbounded : t.hi);
+        return t;
     }
 
     void run(const std::vector<Stmt>& ss) {
         for (const auto& s : ss) {
             switch (s.k) {
-                case StK::For:
-                    for (Int i = ex(s.lo), e = ex(s.hi); i < e; i += s.step) {
+                case StK::For: {
+                    auto saved  = team;
+                    bool launch = !kernel && s.par;
+                    Int k       = 0;
+                    for (Int i = ex(s.lo), e = ex(s.hi); i < e; i += s.step, ++k) {
                         vars[s.var] = i;
+                        if (launch) {
+                            kernel     = true;
+                            auto below = fanout(s.body, cta, 1);
+                            team       = {k * below, (k + 1) * below, 0, unbounded};
+                        } else {
+                            team = saved;
+                            team = deal(s, k);
+                        }
                         alloc(s.allocs);
                         run(s.body);
                     }
+                    team = saved;
+                    if (launch) kernel = false;
                     break;
+                }
                 case StK::When:
                     if (ex(s.lo) < ex(s.hi)) run(s.body);
                     break;
-                case StK::Init: std::ranges::fill(bufs[s.buf], identity(s.comb)); break;
-                case StK::Atom: run(s.body); break;
+                case StK::Init:
+                    std::ranges::fill(bufs[s.buf], identity(s.comb));
+                    std::ranges::fill(held[s.buf], Team{});
+                    break;
+                case StK::Atom: {
+                    auto saved = std::exchange(atom, true);
+                    run(s.body);
+                    atom = saved;
+                    break;
+                }
                 case StK::Store: {
                     auto x    = sc(s.val);
-                    auto& dst = at(s.buf, s.idx);
+                    auto& dst = at(s.buf, s.idx, s.acc, true);
                     dst       = s.acc ? combine(s.comb, dst, x) : x;
                     break;
                 }
@@ -1525,6 +1618,8 @@ std::vector<std::vector<double>> run(const Spec& spec, const Prog& prog, const s
             else
                 m.bufs[b].assign(size_t(prog.bufs[b].cells), std::numeric_limits<double>::quiet_NaN());
         }
+    for (size_t b = 0; b != prog.bufs.size(); ++b)
+        m.held[b].assign(size_t(prog.bufs[b].cells), Team{});
     m.alloc(prog.allocs);
     m.run(prog.body);
     std::vector<std::vector<double>> res(spec.vals.size());

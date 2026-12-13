@@ -37,6 +37,8 @@ struct ScNode {
 enum class StK { For, When, Init, Store, Atom };
 
 /// - `For`: `var` from `lo` below `hi` in steps of `step`; a parallel one owns the buffers `allocs`.
+///   With `at_n` units at `at`, its steps are dealt out among teams of `at_n` units: each step goes to a team of its own as long as the units suffice.
+///   A step takes as many teams as the loops at the head of its body that share the same `at` and `at_n` have steps.
 /// - `When`: `body` if `lo < hi`.
 /// - `Init`: all cells of `buf` become the identity of `comb`.
 /// - `Store`: `buf[idx] = val`, or `comb(buf[idx], val)` if `acc`.
@@ -64,7 +66,10 @@ struct Buf {
     Int cells = 0;
     std::optional<size_t> param;
     /// The cells one executor of the parallel loops inside the buffer's scope owns, if the buffer is dealt out among them.
+    /// Such a buffer lives in registers: only the threads that last wrote a cell hold it.
     Int own = 0;
+    /// Within a collective atom, cell `c` belongs to thread `c / own mod execs` of the team that runs the atom.
+    Int execs = 0;
 };
 
 struct Prog {

@@ -270,6 +270,54 @@ TEST_CASE("sched R: rejections") {
     CHECK(rejection(spec, *one).empty());
 }
 
+TEST_CASE("sched L: a register cell is read by the threads that hold it only") {
+    auto cst = [](Int c) -> Ex { return std::make_shared<ExNode>(ExNode{ExK::Const, c, {}, {}}); };
+    auto var = [](size_t i) -> Ex { return std::make_shared<ExNode>(ExNode{ExK::Var, Int(i), {}, {}}); };
+    auto store = [](size_t buf, Ex idx, Sc val) {
+        Stmt s;
+        s.buf = buf;
+        s.idx = std::move(idx);
+        s.val = std::move(val);
+        return s;
+    };
+    auto loop = [&](size_t v, Int n, Stmt body) {
+        Stmt f;
+        f.k    = StK::For;
+        f.var  = v;
+        f.lo   = cst(0);
+        f.hi   = cst(n);
+        f.body = {std::move(body)};
+        return f;
+    };
+    // Two warps each write the register cell of their step, then each reads the cell `at`.
+    auto program = [&](Ex at) {
+        Prog p;
+        p.bufs   = {{2, std::nullopt, 1}, {2, std::nullopt, 0}};
+        p.vars   = 3;
+        p.allocs = {0, 1};
+        auto get = std::make_shared<ScNode>();
+        get->k   = ScK::Load;
+        get->idx = std::move(at);
+        auto put = loop(0, 2, store(0, var(0), std::make_shared<ScNode>()));
+        auto use = loop(1, 2, store(1, var(1), get));
+        for (auto* f : {&put, &use})
+            f->at = 2, f->at_n = 32;
+        auto launch = loop(2, 1, std::move(put));
+        launch.par  = true;
+        launch.body.push_back(std::move(use));
+        p.body.push_back(std::move(launch));
+        return p;
+    };
+    auto spec = gemm(4, 4, 4);
+    CHECK_NOTHROW(run(spec, program(var(1)), {}));
+    auto other = std::make_shared<ExNode>(ExNode{ExK::Sub, 0, cst(1), var(1)});
+    std::string what;
+    try {
+        run(spec, program(other), {});
+    } catch (const Violation& v) { what = v.what; }
+    CHECK(what == "threads [0, 32) of block 0 read register cell 1 of buffer 0, which threads [32, 64) of block 0 hold");
+}
+
 namespace {
 
 bool same_double(double a, double b) {

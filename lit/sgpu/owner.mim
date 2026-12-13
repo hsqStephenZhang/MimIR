@@ -1,0 +1,66 @@
+// RUN: %mim %s -o - 2>&1 | %FileCheck %s
+// UNSUPPORTED: roundtrip
+
+// `y = gelu(g + b) · u` with `g = x w1` and `u = x w3` in registers: the epilogue reads both accumulators cell by cell, so each thread must hold both cells it reads.
+// Tiles of 16×32 per warp are dealt out over `(m, n)` (`row`) or `(n, m)` (`col`); tiles of 32×16 (`tall`) give other cells to the warps.
+plugin core;
+plugin sched;
+
+let S = sched.Sched (8, 3);
+let Val = sched.Val (8, 3);
+let Acc = sched.Access (8, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (x, w1, b1, w3, g, a, u, y) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let none = sched.list @0 @(Idx 3) ();
+
+let ax: Acc  = sched.access (x, sched.list (sched.ax m, sched.ax k));
+let aw1: Acc = sched.access (w1, sched.list (sched.ax k, sched.ax n));
+let ab1: Acc = sched.access (b1, sched.one (sched.ax n));
+let aw3: Acc = sched.access (w3, sched.list (sched.ax k, sched.ax n));
+let ag: Acc  = sched.access (g, sched.list (sched.ax m, sched.ax n));
+let aa: Acc  = sched.access (a, sched.list (sched.ax m, sched.ax n));
+let au: Acc  = sched.access (u, sched.list (sched.ax m, sched.ax n));
+
+let vg: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ax, aw1), sched.one k, sched.combs.sum);
+let va: Val = sched.compute (sched.list (m, n), sched.ops.gelu_tanh_add, sched.list (ag, ab1), none, sched.combs.sum);
+let vu: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (ax, aw3), sched.one k, sched.combs.sum);
+let vy: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (aa, au), none, sched.combs.sum);
+let vx: Val = sched.input (sched.list (m, k));
+let vw: Val = sched.input (sched.list (k, n));
+let vb: Val = sched.input (sched.one n);
+let sp = sched.spec (sched.list (64, 64, 32), sched.list (vx, vw, vb, vw, vg, va, vu, vy), sched.one y);
+
+let cta  = sched.view (sched.sm80.cta, 1);
+let warp = sched.view (sched.sm80.thread, 32);
+let lane = sched.view (sched.sm80.thread, 1);
+let tile = λ (d: Idx 3, s: Nat): sched.Tile 3 = sched.tile (d, sched.lit s);
+
+let pack = λ (v: Idx 8, r c: Idx 3): S =
+    sched.keep_as (sched.one v, sched.sm80.smem, sched.lays.swizzle,
+        sched.over (sched.tiles (sched.list (tile (r, 1), tile (c, 8))), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, v)));
+let mma = λ (warps: sched.Part 3, v: Idx 8): S =
+    sched.over (warps, sched.par (warp, sched.auto),
+        sched.over (sched.tiles (sched.list (tile (m, 16), tile (n, 8))), sched.seq,
+            sched.over (sched.tiles (sched.one (tile (k, 16))), sched.seq, sched.atom (sched.sm80.mma_m16n8k16_ldm, v))));
+let row  = sched.tiles (sched.list (tile (m, 16), tile (n, 32)));
+let col  = sched.tiles (sched.list (tile (n, 32), tile (m, 16)));
+let tall = sched.tiles (sched.list (tile (m, 32), tile (n, 16)));
+let carry: S = sched.carry (sched.list (g, u), sched.sm80.reg, k);
+let epilogue: S = sched.atom (0, y);
+let step = λ (wg wu: sched.Part 3): S =
+    sched.over (sched.tiles (sched.one (tile (k, 32))), sched.seq,
+        sched.block (sched.list (pack (x, m, k), pack (w1, k, n), pack (w3, k, n), mma (wg, g), mma (wu, u))));
+let fused = λ (wg wu: sched.Part 3): S =
+    sched.over (sched.tiles (sched.list (tile (m, 64), tile (n, 64))), sched.par (cta, sched.auto),
+        sched.block (sched.list (carry, step (wg, wu), epilogue)));
+
+// CHECK-DAG: extern fun same
+// CHECK-DAG: return 1;
+extern fun same (): Nat = return (sched.replay (sp, fused (row, row), 0, ()));
+
+// No thread holds both a cell of g and the same cell of u.
+// CHECK-DAG: error: `sched.replay` rejects the schedule: threads [0, 1) of block 0 read register cell {{[0-9]+}} of buffer {{[0-9]+}}, which threads [32, 33) of block 0 hold
+extern fun apart (): Nat = return (sched.replay (sp, fused (row, tall), 0, ()));
+
+// CHECK-DAG: error: `sched.replay` rejects the schedule: threads [32, 33) of block 0 read register cell {{[0-9]+}} of buffer {{[0-9]+}}, which threads [128, 129) of block 0 hold
+extern fun columns (): Nat = return (sched.replay (sp, fused (col, col), 0, ()));
