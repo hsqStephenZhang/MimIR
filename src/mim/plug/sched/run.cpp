@@ -11,6 +11,7 @@
 
 #include <mim/plug/math/math.h>
 
+#include "mim/plug/sched/lift.h"
 #include "mim/plug/sched/prog.h"
 
 namespace mim::plug::sched::ir {
@@ -91,12 +92,6 @@ struct Binding {
     bool centered = false;
     bool rescaled = false;
     size_t sum    = 0;
-};
-
-/// The values a `Lift` rewrites: the first is the running maximum, the others are sums weighted by `exp(x - max)`.
-struct LiftRule {
-    std::vector<size_t> vs;
-    u64 law;
 };
 
 struct SplitRule {
@@ -575,13 +570,15 @@ private:
             auto& bm = *bp;
             if (bm.kind != Kind::Carry || bm.rescaled || bound_[bm.v].size() < 2) continue;
             if (std::ranges::none_of(bm.cnt, [](u64 c) { return c > 0; })) continue;
-            auto rule = lifted(bm.v);
-            if (!rule || rule->law != 3 || rule->vs.size() < 3 || rule->vs[0] != bm.v) continue;
-            size_t lv = rule->vs[1], ov = rule->vs[2];
-            if (in_scope(ov) || bound_[ov].empty() || bound_[ov].back()->kind != Kind::Carry) continue;
-            if (bound_[lv].size() < (in_scope(lv) ? 2 : 1)) continue;
+            auto plan = analyze_softmax_inplace(lifted(bm.v), bm.v, in_scope, [&](size_t v, bool inner) {
+                if (inner) return bound_[v].size() >= 2 && bound_[v][bound_[v].size() - 2]->kind == Kind::Carry;
+                return !bound_[v].empty() && bound_[v].back()->kind == Kind::Carry;
+            });
+            if (!plan.active) continue;
+            size_t lv   = plan.sum_v;
+            size_t ov   = plan.acc_v;
             auto& lm    = *bound_[bm.v][bound_[bm.v].size() - 2];
-            auto& l_old = in_scope(lv) ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
+            auto& l_old = plan.sum_in_scope ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
             auto& o_old = *bound_[ov].back();
             auto mdims  = spec_.vals[bm.v].dims;
             const auto& odims = spec_.vals[ov].dims;

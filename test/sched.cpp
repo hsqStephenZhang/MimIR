@@ -13,6 +13,7 @@
 #include <mim/ast/parser.h>
 
 #include <mim/plug/math/math.h>
+#include <mim/plug/sched/lift.h>
 #include <mim/plug/sched/math_spec.h>
 #include <mim/plug/sched/prog.h>
 #include <mim/plug/sched/run.h>
@@ -1477,4 +1478,41 @@ TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Le
         auto simt_out = run(s4, make_async_prog(73, false, false), vals4)[1];
         CHECK(simt_out == std::vector<double>{10, 20, 30, 40});
     }
+}
+
+TEST_CASE("sched lift: SoftmaxInplacePlan single source of truth") {
+    LiftRule fa_rule{{4, 6, 7}, LiftLaw::OnlineSoftmax};
+    LiftRule wf_rule{{4, 6, 7}, LiftLaw::Welford};
+    LiftRule short_rule{{4, 6}, LiftLaw::OnlineSoftmax};
+
+    // Active: `o` (7) is outer-only carry, `l` (6) is re-carried inside scope with outer carry below.
+    {
+        auto p = analyze_softmax_inplace(
+            &fa_rule, 4, [](size_t v) { return v == 4 || v == 6; },
+            [](size_t v, bool inner) { return (v == 6 && inner) || (v == 7 && !inner); });
+        CHECK(p.active);
+        CHECK(p.max_v == 4);
+        CHECK(p.sum_v == 6);
+        CHECK(p.acc_v == 7);
+        CHECK(p.sum_in_scope);
+    }
+    // Active: `l` (6) also outer-only carry (no inner `l` carry).
+    {
+        auto p = analyze_softmax_inplace(
+            &fa_rule, 4, [](size_t v) { return v == 4; },
+            [](size_t v, bool inner) { return !inner && (v == 6 || v == 7); });
+        CHECK(p.active);
+        CHECK_FALSE(p.sum_in_scope);
+    }
+    // Inactive: 2-accumulator mode (`o` re-carried in inner scope).
+    {
+        auto p = analyze_softmax_inplace(
+            &fa_rule, 4, [](size_t v) { return v == 4 || v == 6 || v == 7; }, [](size_t, bool) { return true; });
+        CHECK_FALSE(p.active);
+    }
+    // Inactive: wrong law, wrong lead value, too few values, or missing outer carry.
+    CHECK_FALSE(analyze_softmax_inplace(&wf_rule, 4, [](size_t) { return false; }, [](size_t, bool) { return true; }).active);
+    CHECK_FALSE(analyze_softmax_inplace(&short_rule, 4, [](size_t) { return false; }, [](size_t, bool) { return true; }).active);
+    CHECK_FALSE(analyze_softmax_inplace(&fa_rule, 6, [](size_t) { return false; }, [](size_t, bool) { return true; }).active);
+    CHECK_FALSE(analyze_softmax_inplace(&fa_rule, 4, [](size_t) { return false; }, [](size_t, bool) { return false; }).active);
 }

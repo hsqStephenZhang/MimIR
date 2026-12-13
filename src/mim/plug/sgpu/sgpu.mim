@@ -180,6 +180,17 @@ lam stmts_reads (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Vec (_, _, _, _, _, _, next) => stmts_reads (buf, next)
         | Unroll (_, _, _, body, next) => (stmts_reads (buf, next), tt)#(stmts_reads (buf, body));
 
+/// Named-symbol classification of SM80 hardware atoms (matches `sched.sm80` and `ir::sm80_target()`).
+lam is_tf32_mma (k: Nat): Bool =
+    core.bit2.or 2 (core.ncmp.e (k, sched.sm80.mma_m16n8k8_tf32), core.ncmp.e (k, sched.sm80.mma_m16n8k8_simt));
+
+lam is_f16_tc_mma (k: Nat): Bool =
+    core.bit2.or 2 (core.ncmp.e (k, sched.sm80.mma_m16n8k16_f16),
+    core.bit2.or 2 (core.ncmp.e (k, sched.sm80.mma_m16n8k16_ldm), core.ncmp.e (k, sched.sm80.mma_m16n16k16_ldm)));
+
+lam is_f16_mma (k: Nat): Bool =
+    core.bit2.or 2 (is_f16_tc_mma k, core.ncmp.e (k, sched.sm80.mma_m16n8k16_simt));
+
 /// Whether `s` reads `buf` inside an F16 tensor-core MMA atom (`mma_m16n8k16_f16`, `mma_m16n8k16_ldm`, or `mma_m16n16k16_ldm`).
 lam mma_read (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
     match s with
@@ -189,10 +200,7 @@ lam mma_read (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
         | Init (_, _, _, next) => mma_read (buf, next)
         | Store (_, _, _, next) => mma_read (buf, next)
         | Atom (k, body, next) =>
-            let is_f16 = core.select (core.ncmp.e (k, sched.sm80.mma_m16n8k16_f16), tt,
-                         core.select (core.ncmp.e (k, sched.sm80.mma_m16n8k16_ldm), tt,
-                                      core.ncmp.e (k, sched.sm80.mma_m16n16k16_ldm)));
-            let here = core.bit2.and 2 (is_f16, stmts_reads (buf, body));
+            let here = core.bit2.and 2 (is_f16_tc_mma k, stmts_reads (buf, body));
             (mma_read (buf, next), tt)#((mma_read (buf, body), tt)#here)
         | Accum (_, _, _, _, next) => mma_read (buf, next)
         | Vec (_, _, _, _, _, _, next) => mma_read (buf, next)
@@ -781,7 +789,7 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
         let (st, a2) = a_reg_pair (0I64, 8I64, st);
         let (st, a3) = a_reg_pair (8I64, 8I64, st);
         (st, (a0, a1, a2, a3));
-    let matrices = λ (st: St r): [St r, «4; «2; H»», «2; «2; H»»] =
+    let ldm_tile_a = λ (st: St r)@tt: [St r, I64, I64, I64, «4; «2; H»»] =
         let (g, s, regs) = st;
         let (g, which) = core.div.udiv (g, (tid_of thread, 8I64));
         let line = core.wrap.sub 0 (tid_of thread, core.wrap.mul 0 (which, 8I64));
@@ -794,7 +802,11 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
                                  core.wrap.mul 0 (a_at (core.wrap.add 0 (m0, core.wrap.add 0 (line, low)), core.wrap.mul 0 (far, 8I64)), 2I64));
             let (g, s, a4) = gpu.ldmatrix_b16 @(H, H) (4, ff, g, s, core.bitcast (gpu.SharedPtr H) pa);
             ((g, s, regs), a4);
-        let ((g, s, regs), a4) = (load_a_smem, a_regs)#(is_reg @nb bufs abuf) (g, s, regs);
+        let (st, a4) = (load_a_smem, a_regs)#(is_reg @nb bufs abuf) (g, s, regs);
+        (st, line, low, far, a4);
+    let matrices = λ (st: St r): [St r, «4; «2; H»», «2; «2; H»»] =
+        let ((g, s, regs), line, low, _, a4) = ldm_tile_a st;
+        let (_, _, _, _, shared, _) = bufs;
         let pb = mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) (shared#(core.idx 0 nb bbuf)),
                              core.wrap.mul 0 (b_at (core.wrap.add 0 (line, low), n0), 2I64));
         let (g, s, b2) = gpu.ldmatrix_b16 @(H, H) (2, tt, g, s, core.bitcast (gpu.SharedPtr H) pb);
@@ -812,19 +824,8 @@ lam mma_half {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, k
         let st = (g, s, regs);
         cell_put @(nb, r) bufs (cbuf, m_3, j3, r3, cell_put @(nb, r) bufs (cbuf, m_2, j2, r2, cell_put @(nb, r) bufs (cbuf, m_1, j1, r1, cell_put @(nb, r) bufs (cbuf, m_0, j0, r0, st))));
     let warp_n16 = λ (st: St r): St r =
-        let (g, s, regs) = st;
-        let (g, which) = core.div.udiv (g, (tid_of thread, 8I64));
-        let line = core.wrap.sub 0 (tid_of thread, core.wrap.mul 0 (which, 8I64));
-        let (g, far) = core.div.udiv (g, (which, 2I64));
-        let low = core.wrap.mul 0 (core.wrap.sub 0 (which, core.wrap.mul 0 (far, 2I64)), 8I64);
+        let ((g, s, regs), line, low, far, a4) = ldm_tile_a st;
         let (_, _, _, _, shared, _) = bufs;
-        let load_a_smem = λ (st: St r): [St r, «4; «2; H»»] =
-            let (g, s, regs) = st;
-            let pa = mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) (shared#(core.idx 0 nb abuf)),
-                                 core.wrap.mul 0 (a_at (core.wrap.add 0 (m0, core.wrap.add 0 (line, low)), core.wrap.mul 0 (far, 8I64)), 2I64));
-            let (g, s, a4) = gpu.ldmatrix_b16 @(H, H) (4, ff, g, s, core.bitcast (gpu.SharedPtr H) pa);
-            ((g, s, regs), a4);
-        let ((g, s, regs), a4) = (load_a_smem, a_regs)#(is_reg @nb bufs abuf) (g, s, regs);
         let pb = mem.ptradd (core.bitcast (mem.Ptr (I8, gpu.addr_space_shared)) (shared#(core.idx 0 nb bbuf)),
                              core.wrap.mul 0 (b_at (core.wrap.add 0 (line, low), core.wrap.add 0 (n0, core.wrap.mul 0 (far, 8I64))), 2I64));
         let (g, s, (b0, b1, b2, b3)) = gpu.ldmatrix_b16 @(H, H) (4, tt, g, s, core.bitcast (gpu.SharedPtr H) pb);
@@ -872,6 +873,12 @@ lam share {nb: Nat} (s: SM, bufs: Bufs nb, used: Nat, bs: sched.Bufs, body: sche
                        (((kind#b ← 2, off, len#b ← cells, global, shared#b ← core.bitcast SF p, half#b ← h), (kind#b ← 1, off#b ← used, len#b ← own, global, shared, half))#dealt),
                        core.nat.add (used, own), next, body);
 
+/// One butterfly XOR shuffle-combine step shared by warp and quad reductions.
+lam shfl_bfly_step (comb: Nat, off: I32, st: [GM, F]): [GM, F] =
+    let (g, x) = st;
+    let (g, y) = gpu.warp_shfl_xor @F (g, x, off);
+    (g, sched.op_combine (comb, x, y));
+
 /// Each lane contributes one item. Only lane zero updates the shared row state.
 lam warp_reduce {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb, st: St r, body: sched.Stmts): St r =
     let (v, lo, _, _, inner, _) = sched.head body;
@@ -879,10 +886,8 @@ lam warp_reduce {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb
     let lane = tid_of thread;
     let at = vars#(core.idx 0 nv v) ← core.wrap.add 0 (sched.ex_at @nv vars lo, lane);
     let ((g, s, regs), x) = sc @(nv, nb, r) (at, rel, bufs) (val, st);
-    let merge = λ (off: I32, (g: GM, x: F)): [GM, F] =
-        let (g, y) = gpu.warp_shfl_xor @F (g, x, off);
-        (g, sched.op_combine (comb, x, y));
-    let (g, x) = merge (1I32, merge (2I32, merge (4I32, merge (8I32, merge (16I32, (g, x))))));
+    let step = λ (off: I32, cur: [GM, F]): [GM, F] = shfl_bfly_step (comb, off, cur);
+    let (g, x) = step (1I32, step (2I32, step (4I32, step (8I32, step (16I32, (g, x))))));
     dloop @(St r) (0I64, core.select (core.icmp.e (lane, 0I64), 1I64, 0I64), 1I64, (g, s, regs)) (λ (_: I64, st: St r): St r =
         let i = sched.ex_at @nv vars idx;
         let (st, old) = cell_get @(nb, r) bufs (buf, i, 0I64, st);
@@ -891,12 +896,10 @@ lam warp_reduce {nv nb r: Nat} (thread: Id, vars rel: «nv; I64», bufs: Bufs nb
 /// Reduces a quad-replicated register carry across the 4 lanes of each row quad via `shfl.sync.bfly` (offsets 2 and 1).
 lam quad_reduce {nb r: Nat} (bufs: Bufs nb, st: St r, body: sched.Stmts): St r =
     let (buf, comb) = first_accum body;
-    let merge = λ (off: I32, (g: GM, x: F)): [GM, F] =
-        let (g, y) = gpu.warp_shfl_xor @F (g, x, off);
-        (g, sched.op_combine (comb, x, y));
+    let step = λ (off: I32, cur: [GM, F]): [GM, F] = shfl_bfly_step (comb, off, cur);
     unroll @(St r) (0, len_of @nb bufs buf, 1I64, st, λ (k: I64, st: St r): St r =
         let ((g, s, regs), x) = cell_get @(nb, r) bufs (buf, k, k, st);
-        let (g, x) = merge (1I32, merge (2I32, (g, x)));
+        let (g, x) = step (1I32, step (2I32, (g, x)));
         cell_put @(nb, r) bufs (buf, k, k, x, (g, s, regs)));
 
 lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs: Bufs nb, used: Nat, pipe: Pipe, st: St r, s: sched.Stmts)@(core.pe.is_closed s): St r =
@@ -1094,22 +1097,30 @@ lam run {nv nb r: Nat} (cta thread: Id, alone: Bool, vars rel: «nv; I64», bufs
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Atom (k, body, next) =>
             let (mode, _, _, _, _) = pipe;
-            let wide = λ (g: GM, s: SM, regs: «r; F»): St r =
-                let (to, from) = fill_at @(nv, nb) (vars, bufs, body);
-                let (g, s) = gpu.cp_async_cg_16 (g, s, to, from);
-                (g, s, regs);
-            let narrow = λ (st: St r): St r = run @(nv, nb, r) (cta, thread, tt, vars, rel, bufs, used, (0, 0, 0, ff, ff), st, body);
-            let wide = (wide, narrow)#(core.ncmp.e (k, sched.sm80.fill_16_simt));
-            let fill = (wide, λ (st: St r): St r = st)#(core.ncmp.e (mode, 2));
-            let reduce = λ (st: St r): St r = warp_reduce @(nv, nb, r) (thread, vars, rel, bufs, st, body);
-            let fill = (fill, reduce)#(core.ncmp.e (k, sched.sm80.warp_reduce_32));
-            let qreduce = λ (st: St r): St r =
+            let fallback = λ (st: St r): St r = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body);
+            let do_tf32  = λ (st: St r): St r = mma @(nv, nb, r) (thread, vars, rel, bufs, k, st, body);
+            let do_f16   = λ (st: St r): St r = mma_half @(nv, nb, r) (thread, vars, rel, bufs, k, st, body);
+            let do_copy_async = λ (st: St r): St r =
+                (λ (g: GM, s: SM, regs: «r; F»): St r =
+                     let (to, from) = fill_at @(nv, nb) (vars, bufs, body);
+                     let (g, s) = gpu.cp_async_cg_16 (g, s, to, from);
+                     (g, s, regs),
+                 λ (st: St r): St r = st)#(core.ncmp.e (mode, 2)) st;
+            let do_copy_simt = λ (st: St r): St r =
+                (λ (st: St r): St r = run @(nv, nb, r) (cta, thread, tt, vars, rel, bufs, used, (0, 0, 0, ff, ff), st, body),
+                 λ (st: St r): St r = st)#(core.ncmp.e (mode, 2)) st;
+            let do_warp_red = λ (st: St r): St r = warp_reduce @(nv, nb, r) (thread, vars, rel, bufs, st, body);
+            let do_quad_red = λ (st: St r): St r =
                 let st = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body);
                 quad_reduce @(nb, r) (bufs, st, body);
-            let fill = (fill, qreduce)#(core.ncmp.e (k, sched.sm80.quad_reduce_4));
-            let st = (λ (st: St r): St r = run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, body),
-                      ((λ (st: St r): St r = mma @(nv, nb, r) (thread, vars, rel, bufs, k, st, body),
-                        λ (st: St r): St r = mma_half @(nv, nb, r) (thread, vars, rel, bufs, k, st, body))#(core.ncmp.ge (k, 66)), fill)#(core.ncmp.ge (k, 72)))#(core.ncmp.ge (k, 64)) st;
+            let handler = fallback;
+            let handler = (handler, do_tf32)#(is_tf32_mma k);
+            let handler = (handler, do_f16)#(is_f16_mma k);
+            let handler = (handler, do_copy_async)#(core.ncmp.e (k, sched.sm80.fill_16));
+            let handler = (handler, do_copy_simt)#(core.ncmp.e (k, sched.sm80.fill_16_simt));
+            let handler = (handler, do_warp_red)#(core.ncmp.e (k, sched.sm80.warp_reduce_32));
+            let handler = (handler, do_quad_red)#(core.ncmp.e (k, sched.sm80.quad_reduce_4));
+            let st = handler st;
             run @(nv, nb, r) (cta, thread, alone, vars, rel, bufs, used, pipe, st, next)
         | Accum (buf, idx, val, comb, next) =>
             let st = once @r ((alone, tt)#(is_reg @nb bufs buf), tid_of thread, st) (λ (st: St r): St r =

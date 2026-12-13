@@ -4,6 +4,7 @@
 #include <limits>
 #include <numeric>
 
+#include "mim/plug/sched/lift.h"
 #include "mim/plug/sched/math_spec.h"
 #include "mim/plug/sched/prog.h"
 
@@ -261,11 +262,6 @@ struct SplitRule {
     std::vector<size_t> vs;
     size_t r;
     u64 u;
-};
-
-struct LiftRule {
-    std::vector<size_t> vs;
-    u64 law;
 };
 
 class Lower {
@@ -1768,18 +1764,18 @@ private:
         for (auto& bp : scope) {
             auto& bm = *bp;
             if (bm.kind != Kind::Carry || !bm.written || bm.rescaled || bound_[bm.v].size() < 2) continue;
-            auto rule = lifted(bm.v);
-            if (!rule || rule->law != 3 || rule->vs.size() < 3 || rule->vs[0] != bm.v) continue;
-            size_t lv = rule->vs[1], ov = rule->vs[2];
-            // Trigger in-place FlashAttention-2 rescaling when `o` is NOT re-carried in this inner scope
-            // (so `o` accumulates directly into the outer carry `o_old`).
             auto in_scope = [&](size_t v) {
                 return std::ranges::any_of(scope, [&](const auto& b) { return b->kind == Kind::Carry && b->v == v; });
             };
-            if (in_scope(ov) || bound_[ov].empty() || bound_[ov].back()->kind != Kind::Carry) continue;
-            if (bound_[lv].size() < (in_scope(lv) ? 2 : 1)) continue;
+            auto plan = analyze_softmax_inplace(lifted(bm.v), bm.v, in_scope, [&](size_t v, bool inner) {
+                if (inner) return bound_[v].size() >= 2 && bound_[v][bound_[v].size() - 2]->kind == Kind::Carry;
+                return !bound_[v].empty() && bound_[v].back()->kind == Kind::Carry;
+            });
+            if (!plan.active) continue;
+            size_t lv     = plan.sum_v;
+            size_t ov     = plan.acc_v;
             auto& lm      = *bound_[bm.v][bound_[bm.v].size() - 2];
-            auto& l_old   = in_scope(lv) ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
+            auto& l_old   = plan.sum_in_scope ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
             auto& o_old   = *bound_[ov].back();
             auto mdims    = spec_.vals[bm.v].dims;
             bool threads  = in_cta();
