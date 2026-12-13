@@ -529,10 +529,13 @@ pub mod sm80
     pub let mma_m16n8k16_f16 = 66;
     pub let mma_m16n8k16_simt = 67;
     pub let mma_m16n8k16_ldm = 68;
+    pub let mma_m16n16k16_ldm = 69;
     pub let fill_16 = 72;
     pub let fill_16_simt = 73;
     /// One warp reduces a row of 32 values into an unpartitioned accumulator.
     pub let warp_reduce_32 = 74;
+    /// One warp reduces a register-dealt MMA fragment along its column axis across each 4-lane quad, keeping the row state replicated in registers.
+    pub let quad_reduce_4 = 75;
     pub let ldmatrix_x4 = 1;
     pub let cp_async_16 = 2;
     pub let shfl_xor = 3;

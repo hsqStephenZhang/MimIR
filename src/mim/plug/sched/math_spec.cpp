@@ -107,7 +107,7 @@ struct OpTree {
 };
 
 // Single definition of every numbered operator in `sched.ops`.
-OpTree build_op(u64 op) {
+OpTree build_op(u64 op, MathSpec spec) {
     constexpr float kSqrt1_2   = 0.70710678118654752440f; // M_SQRT1_2
     constexpr float kGeluBeta  = 0.7978845608028654f;     // sqrt(2 / pi)
     constexpr float kGeluKappa = 0.044715f;
@@ -128,10 +128,18 @@ OpTree build_op(u64 op) {
         case 5: { // exp_sub: (-inf, -inf) maps to +0.0 so fully masked online-softmax tiles do not produce NaN.
             int x  = t.arg(0);
             int y  = t.arg(1);
-            int e  = t.exp(t.sub(x, y));
             int ni = t.lit(-std::numeric_limits<float>::infinity());
-            int in = t.sel(t.eq(y, ni), t.lit(0.0f), e);
-            t.sel(t.eq(x, ni), in, e);
+            if (spec == MathSpec::Fast) {
+                // Replace `y == -inf` with a finite floor (`-1e30f`) invariant across each softmax row so LLVM hoists
+                // the single guard out of the tile, while preserving `(-inf, -inf) -> +0.0`, NaN propagation, and
+                // bit-exact `exp(x - y)` for all finite `y`.
+                int ym = t.sel(t.eq(y, ni), t.lit(-1e30f), y);
+                t.exp(t.sub(x, ym));
+            } else {
+                int e  = t.exp(t.sub(x, y));
+                int in = t.sel(t.eq(y, ni), t.lit(0.0f), e);
+                t.sel(t.eq(x, ni), in, e);
+            }
             break;
         }
         case 6: t.div(t.arg(0), t.arg(1)); break;                                      // div
@@ -541,7 +549,7 @@ bool math_spec_close(double got, double want, double tol, MathSpec spec) {
 }
 
 double eval_op(u64 op, const std::vector<double>& r, MathSpec spec) {
-    auto tree = build_op(op);
+    auto tree = build_op(op, spec);
     bool f32  = spec == MathSpec::Strict;
     std::vector<double> vals(tree.nodes.size());
     for (size_t i = 0; i != tree.nodes.size(); ++i) {
@@ -571,7 +579,7 @@ double eval_op(u64 op, const std::vector<double>& r, MathSpec spec) {
 }
 
 const Def* emit_op(World& w, u64 op, MathSpec spec) {
-    auto tree   = build_op(op);
+    auto tree   = build_op(op, spec);
     auto f32    = w.annex<math::F32>();
     auto lam    = w.mut_lam(w.arr(3, f32), f32);
     auto am     = math::mode(w, arith_mode(spec));
@@ -608,7 +616,7 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
 bool can_vectorize_op(u64 op) { return op < num_ops; }
 
 const Def* emit_op_reg(World& w, u64 op, MathSpec spec, nat_t lanes) {
-    auto tree   = build_op(op);
+    auto tree   = build_op(op, spec);
     auto f32    = w.annex<math::F32>();
     auto pe     = w.annex<math::f32>();
     auto vty    = w.arr(lanes, f32);

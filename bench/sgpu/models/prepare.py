@@ -17,15 +17,26 @@ def generate(build, payload, name, sm):
     if name.startswith("fa"):
         seq = int(name[2:])
         if sm == 80:
-            br, bc, nt = (64, 64, 256) if seq == 1024 else (32, 64, 128)
+            cfg = {
+                256: (32, 64, 16, 64),
+                512: (64, 64, 16, 128),
+                1024: (64, 128, 16, 128),
+                2048: (128, 64, 32, 128),
+            }
         else:
-            br, bc, nt = (32, 64, 128) if seq == 256 else (32, 32, 128)
+            cfg = {
+                256: (64, 64, 16, 128),
+                512: (64, 64, 16, 128),
+                1024: (64, 32, 16, 128),
+                2048: (64, 32, 16, 128),
+            }
+        br, bc, wm, nt = cfg[seq]
         spec = (HERE / "attention.mim.in").read_text()
         spec = (
             spec.replace("SEQ", str(seq))
             .replace("BRW", str(br))
             .replace("BCW", str(bc))
-            .replace("WCW", str(bc // 2))
+            .replace("WMW", str(wm))
             .replace("NTW", str(nt))
         )
     else:
@@ -33,26 +44,31 @@ def generate(build, payload, name, sm):
         if name == "geglu" and sm == 80:
             spec = spec.replace("sched.lit 3,", "sched.lit 4,", 1)
     (work / "model.mim").write_text(spec)
+    cmd = [
+        build / "bin/mim",
+        "-p",
+        "opt",
+        "-p",
+        "gpu",
+    ]
+    if name.startswith("fa"):
+        cmd += ["-X", "sched:math=fast"]
+    cmd += [
+        "model.mim",
+        "-p",
+        "nvptx",
+        "-X",
+        f"nvptx:sm={sm}",
+        "-X",
+        "nvptx:o=host.ll",
+        "-X",
+        "nvptx:o-dev=device.ll",
+        "-o",
+        "out.mim",
+    ]
     with (work / "compile.log").open("w") as log:
         subprocess.run(
-            [
-                build / "bin/mim",
-                "-p",
-                "opt",
-                "-p",
-                "gpu",
-                "model.mim",
-                "-p",
-                "nvptx",
-                "-X",
-                f"nvptx:sm={sm}",
-                "-X",
-                "nvptx:o=host.ll",
-                "-X",
-                "nvptx:o-dev=device.ll",
-                "-o",
-                "out.mim",
-            ],
+            cmd,
             cwd=work,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -97,7 +113,7 @@ if __name__ == "__main__":
     build = args.build.resolve()
     payload = build / f"sgpu-models-sm{args.sm}" / "payload"
     payload.mkdir(parents=True, exist_ok=True)
-    names = ["fa256", "fa512", "fa1024", "conv", "geglu", "residual"]
+    names = ["fa256", "fa512", "fa1024", "fa2048", "conv", "geglu", "residual"]
     with ThreadPoolExecutor(args.jobs) as pool:
         manifest = dict(
             zip(

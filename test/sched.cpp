@@ -1017,3 +1017,118 @@ TEST_CASE("sched: dead keep Init elimination, fused online_softmax merge, and pi
         CHECK_THROWS_AS(run(spec, make_prog(true), vals), Violation);
     }
 }
+
+TEST_CASE("sched FA2: single-accumulator in-place online_softmax, quad_reduce_4, and mma_m16n16k16_ldm") {
+    // 1. CPU single-accumulator in-place online_softmax (including masked -inf tiles).
+    {
+        // Axes: (0: i=3, 1: j=4, 2: d=4). Values: 0=x[i,j], 1=v[j,d], 2=mx[i], 3=p[i,j], 4=l[i], 5=o[i,d], 6=out[i,d].
+        Spec s{
+            {3, 4, 4},
+            {
+                input({0, 1}),                                                          // 0: x
+                input({1, 2}),                                                          // 1: v
+                compute({0}, 0, {{0, {ax(0), ax(1)}}}, {1}, 1),                         // 2: mx
+                compute({0, 1}, 5, {{0, {ax(0), ax(1)}}, {2, {ax(0)}}}),                // 3: p = exp_sub(x, mx)
+                compute({0}, 0, {{3, {ax(0), ax(1)}}}, {1}, 0),                         // 4: l
+                compute({0, 2}, 1, {{3, {ax(0), ax(1)}}, {1, {ax(1), ax(2)}}}, {1}, 0), // 5: o
+                compute({0, 2}, 6, {{5, {ax(0), ax(2)}}, {4, {ax(0)}}}),                // 6: out = o / l
+            },
+            {6},
+        };
+        auto tile = block(carry({2, 4}, 1), atom(2), keep({3}, atom(3)), atom(4), atom(5));
+        auto root = block(lift({2, 4, 5}, 3, 1), carry({2, 4, 5}, 1), over({{1, lit(2)}}, std::move(tile)), atom(6));
+        CHECK(replay(s, *root, {}) == 1);
+        auto prog = lower(s, *root, {});
+
+        // Masked tiles: row 0 = [-inf, -inf, 0, 1], row 1 = [0, 1, -inf, -inf], row 2 = all -inf.
+        const double ninf = -std::numeric_limits<double>::infinity();
+        std::vector<std::vector<double>> vals(s.vals.size());
+        vals[0] = {ninf, ninf, 0.0, 1.0, 0.0, 1.0, ninf, ninf, ninf, ninf, ninf, ninf};
+        vals[1] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        auto out = run(s, prog, vals)[6];
+        double e0 = 1.0 / (1.0 + std::exp(1.0)), e1 = std::exp(1.0) / (1.0 + std::exp(1.0));
+        CHECK(out[0] == doctest::Approx(0.0));
+        CHECK(out[1] == doctest::Approx(0.0));
+        CHECK(out[2] == doctest::Approx(e0));
+        CHECK(out[3] == doctest::Approx(e1));
+        CHECK(out[4] == doctest::Approx(e0));
+        CHECK(out[5] == doctest::Approx(e1));
+        CHECK(out[6] == doctest::Approx(0.0));
+        CHECK(out[7] == doctest::Approx(0.0));
+        for (size_t c = 8; c != 12; ++c)
+            CHECK(std::isnan(out[c]));
+    }
+
+    // 2. GPU register-resident FA2: single-acc O + quad_reduce_4 (repl=4) + mma_m16n16k16_ldm (atom=69).
+    {
+        // Axes: (0: h=1, 1: i=32, 2: j=64, 3: d=16, 4: e=16)
+        // Values: 0=q, 1=k, 2=v, 3=s, 4=mx, 5=p, 6=l, 7=o, 8=out
+        Spec s{
+            {1, 32, 64, 16, 16},
+            {
+                input({0, 1, 3}),
+                input({0, 3, 2}),
+                input({0, 2, 4}),
+                compute({0, 1, 2}, 1, {{0, {ax(0), ax(1), ax(3)}}, {1, {ax(0), ax(3), ax(2)}}}, {3}, 0), // 3: s
+                compute({0, 1}, 0, {{3, {ax(0), ax(1), ax(2)}}}, {2}, 1),                                // 4: mx
+                compute({0, 1, 2}, 5, {{3, {ax(0), ax(1), ax(2)}}, {4, {ax(0), ax(1)}}}),                // 5: p
+                compute({0, 1}, 0, {{5, {ax(0), ax(1), ax(2)}}}, {2}, 0),                                // 6: l
+                compute({0, 1, 4}, 1, {{5, {ax(0), ax(1), ax(2)}}, {2, {ax(0), ax(2), ax(4)}}}, {2}, 0), // 7: o
+                compute({0, 1, 4}, 6, {{7, {ax(0), ax(1), ax(4)}}, {6, {ax(0), ax(1)}}}),                // 8: out
+            },
+            {8},
+        };
+        auto par_over = [&](std::vector<Tile> ts, u64 at, u64 at_n, NodeP body, u64 nt = 0) {
+            auto n       = over(std::move(ts), std::move(body), true);
+            n->at        = at;
+            n->at_n      = at_n;
+            n->par_units = nt ? lit(nt) : Size{sched::Size_ctor::Auto, 0, 0};
+            return n;
+        };
+        auto atom_k = [&](u64 k, size_t v) {
+            auto n  = atom(v);
+            n->atom = k;
+            return n;
+        };
+        auto pack = [&](size_t v, size_t x, size_t y) {
+            auto n = keep({v}, par_over({{x, lit(1)}, {y, lit(8)}}, 2, 1, atom_k(72, v)));
+            n->mem = 1;
+            n->lay = u64(1) << 21; // swizzle
+            return n;
+        };
+        auto mma = [&](size_t v, size_t y, size_t z, u64 wn) {
+            return par_over(
+                {{1, lit(16)}, {y, lit(wn)}}, 2, 32,
+                over({{z, lit(16)}}, over({{1, lit(16)}, {y, lit(16)}}, atom_k(69, v))));
+        };
+        auto carry_reg = [&](std::vector<size_t> vs, size_t axis) {
+            auto n = carry(std::move(vs), axis);
+            n->mem = 0;
+            return n;
+        };
+        auto qrow = [&](size_t v) { return par_over({{1, lit(16)}}, 2, 32, atom_k(75, v)); };
+        auto stream_body = block(pack(1, 3, 2), pack(2, 2, 4), carry_reg({3}, 3), carry_reg({4, 6}, 2),
+                                 mma(3, 2, 3, 32), qrow(4), keep({5}, atom(5)), qrow(6), mma(7, 4, 2, 16));
+        auto stream      = over({{2, lit(32)}}, std::move(stream_body));
+        stream->depth    = lit(2);
+        auto cta_body    = block(pack(0, 1, 3), carry_reg({4, 6}, 2), carry_reg({7}, 2), std::move(stream), atom(8));
+        auto root        = block(lift({4, 6, 7}, 3, 2), par_over({{0, lit(1)}, {1, lit(32)}}, 1, 1, std::move(cta_body), 64));
+
+        auto prog = lower(s, *root, {});
+        // Verify quad-replicated register buffers (repl == 4) exist for mx/l carries.
+        size_t repl4_bufs = 0;
+        for (const auto& b : prog.bufs)
+            if (b.repl == 4 && b.own > 0) ++repl4_bufs;
+        CHECK(repl4_bufs >= 4);
+        CHECK(replay(s, *root, {}) == 1);
+
+        // 3. Rejection: `quad_reduce_4` outside a warp must be rejected.
+        auto bad_body = block(pack(0, 1, 3), carry_reg({4, 6}, 2), carry_reg({7}, 2),
+                              over({{2, lit(32)}}, block(pack(1, 3, 2), pack(2, 2, 4), carry_reg({3}, 3),
+                                                         carry_reg({4, 6}, 2), mma(3, 2, 3, 32), atom_k(75, 4),
+                                                         keep({5}, atom(5)), qrow(6), mma(7, 4, 2, 16))),
+                              atom(8));
+        auto bad_root = block(lift({4, 6, 7}, 3, 2), par_over({{0, lit(1)}, {1, lit(32)}}, 1, 1, std::move(bad_body), 64));
+        CHECK_THROWS_AS(lower(s, *bad_root, {}), Violation);
+    }
+}

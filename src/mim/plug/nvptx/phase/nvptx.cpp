@@ -1458,6 +1458,19 @@ std::optional<std::string> DeviceEmitter::isa_targetspecific_intrinsic(ll::BB& b
     } else if (auto exp = Axm::isa<math::exp>(def)) {
         auto arg       = emit(exp->arg());
         auto type      = convert(exp->arg()->type());
+        auto mode_bits = Lit::isa(exp->uncurry_args<3>()[0]).value_or(0);
+        if (type == "float" && (mode_bits & std::to_underlying(math::Mode::afn))) {
+            if (exp.id() == math::exp::lbB) {
+                declare("float @llvm.nvvm.ex2.approx.ftz.f(float)");
+                return bb.assign(name, "call float @llvm.nvvm.ex2.approx.ftz.f(float {})", arg);
+            }
+            if (exp.id() == math::exp::lbb) {
+                // Fast approximate exp(x) = ex2.approx.ftz.f32(x * log2(e)) (2 PTX instructions).
+                auto scaled = bb.assign(name + ".l2", "fmul fast float {}, 0x3FF7154760000000", arg);
+                declare("float @llvm.nvvm.ex2.approx.ftz.f(float)");
+                return bb.assign(name, "call float @llvm.nvvm.ex2.approx.ftz.f(float {})", scaled);
+            }
+        }
         auto func_name = ""s;
         switch (exp.id()) {
             case math::exp::lbb: func_name = "exp"; break;

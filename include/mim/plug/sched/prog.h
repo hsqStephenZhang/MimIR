@@ -74,6 +74,8 @@ struct Buf {
     Int own = 0;
     /// Within a collective atom, cell `c` belongs to thread `c / own mod execs` of the team that runs the atom.
     Int execs = 0;
+    /// Number of lane replicas per logical cell when a row register buffer is replicated across a fragment quad (`4` for `quad_reduce_4`).
+    Int repl = 1;
 };
 
 struct Prog {

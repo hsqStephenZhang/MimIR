@@ -38,23 +38,21 @@ let T2 = λ (x y: Idx 5, sx sy: Nat): sched.Part 5 =
 let pack = λ (a: Idx 9, x y: Idx 5): S =
     sched.keep_as (sched.one a, sched.sm80.smem, sched.lays.swizzle,
         sched.over (T2 (x, y, 1, 8), sched.par (lane, sched.auto), sched.atom (sched.sm80.fill_16, a)));
-let mma = λ (a: Idx 9, y z: Idx 5, wn: Nat): S =
-    sched.over (T2 (i, y, 16, wn), sched.par (warp, sched.auto),
-        sched.over (T2 (i, y, 16, 8), sched.seq,
-            sched.over (sched.tiles (sched.one (sched.tile (z, sched.lit 16))), sched.seq,
-                sched.atom (sched.sm80.mma_m16n8k16_ldm, a))));
-let row = λ (a: Idx 9): S =
-    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit 1))), sched.par (warp, sched.auto),
-        sched.over (sched.tiles (sched.one (sched.tile (j, sched.lit 32))), sched.seq,
-            sched.atom (sched.sm80.warp_reduce_32, a)));
-let score: S = sched.keep (sched.one s, sched.sm80.smem, sched.block (sched.list (
-    sched.carry (sched.one s, sched.sm80.reg, d), mma (s, j, d, WCW))));
-let prob: S = sched.keep_as (sched.one p, sched.sm80.smem, sched.lays.swizzle,
-    sched.over (T2 (i, j, 1, 1), sched.par (lane, sched.auto), sched.atom (0, p)));
-let state: S = sched.carry (sched.list (mx, l), sched.sm80.smem, j);
+let mma = λ (a: Idx 9, y z: Idx 5, wm wn: Nat): S =
+    sched.over (T2 (i, y, wm, wn), sched.par (warp, sched.auto),
+        sched.over (sched.tiles (sched.one (sched.tile (z, sched.lit 16))), sched.seq,
+            sched.over (T2 (i, y, 16, 16), sched.seq,
+                sched.atom (sched.sm80.mma_m16n16k16_ldm, a))));
+let qrow = λ (a: Idx 9, wm: Nat): S =
+    sched.over (sched.tiles (sched.one (sched.tile (i, sched.lit wm))), sched.par (warp, sched.auto),
+        sched.atom (sched.sm80.quad_reduce_4, a));
+let prob: S = sched.keep (sched.one p, sched.sm80.reg, sched.atom (0, p));
+let state: S = sched.carry (sched.list (mx, l), sched.sm80.reg, j);
 let acc: S = sched.carry (sched.one o, sched.sm80.reg, j);
 let stream: S = sched.pipeline (j, sched.lit BCW, sched.lit 2,
-    sched.list (pack (k, d, j), pack (v, j, e), state, acc, score, row mx, prob, row l, mma (o, e, j, 32)),
+    sched.list (pack (k, d, j), pack (v, j, e),
+        sched.carry (sched.one s, sched.sm80.reg, d), state,
+        mma (s, j, d, WMW, BCW), qrow (mx, WMW), prob, qrow (l, WMW), mma (o, e, j, WMW, 64)),
     sched.list @0 @sched.Role ());
 let finish: S = sched.atom (0, out);
 let fa: S = sched.block (sched.list (sched.lift (sched.list (mx, l, o), sched.laws.online_softmax, j),

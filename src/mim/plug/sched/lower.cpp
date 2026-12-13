@@ -194,12 +194,12 @@ struct OwnerLayout {
     std::vector<Int> part, part_in, part_out;
     std::vector<size_t> part_order;
     std::vector<Int> frag_p, frag_g, frag_in, frag_ex;
-    Int own = 0, execs = 0;
+    Int own = 0, execs = 0, repl = 1;
 
     bool empty() const { return part.empty(); }
     bool same_owner(const OwnerLayout& o) const {
         return at == o.at && units == o.units && part == o.part && part_order == o.part_order
-            && frag_p == o.frag_p && frag_g == o.frag_g;
+            && frag_p == o.frag_p && frag_g == o.frag_g && repl == o.repl;
     }
 };
 
@@ -211,7 +211,8 @@ struct Bind {
     Int cells    = 1;
     size_t buf   = 0;
     size_t lanes = 1, lane_axis = 0;
-    mutable bool written = false;
+    mutable bool written  = false;
+    bool rescaled         = false;
     std::optional<size_t> ring;
     Int ring_cap  = 1;
     bool raw      = false;
@@ -375,8 +376,23 @@ private:
 
     std::unique_ptr<Bind>
     bind(size_t v, Kind kind, SRs box, size_t lanes, size_t lane_axis, std::optional<u64> lay = {},
-         const Node* dealt = nullptr, std::span<const std::pair<Int, Int>> frag = {}) {
-        auto b       = std::make_unique<Bind>();
+         const Node* dealt = nullptr, std::span<const std::pair<Int, Int>> frag = {}, Int repl = 1,
+         const Bind* inherit_owner = nullptr) {
+        auto b = std::make_unique<Bind>();
+        if (inherit_owner) {
+            b->owner                 = inherit_owner->owner;
+            b->v                     = v;
+            b->kind                  = kind;
+            b->lanes                 = lanes;
+            b->stride.assign(box.size(), 1);
+            b->cells                 = inherit_owner->cells;
+            b->box                   = std::move(box);
+            b->buf                   = scratch(b->cells);
+            prog_.bufs[b->buf].own   = b->owner.own;
+            prog_.bufs[b->buf].execs = b->owner.execs;
+            prog_.bufs[b->buf].repl  = b->owner.repl;
+            return b;
+        }
         if (dealt) {
             auto n   = box.size();
             auto& ow = b->owner;
@@ -407,7 +423,8 @@ private:
             if (ow.part_order.size() != n) throw Violation{"ambiguous distributed axis order"};
 
             if (!frag.empty()) {
-                Int own = 1, execs = 1, tiles = 1;
+                Int own = 1, execs = repl, tiles = 1;
+                ow.repl = repl;
                 ow.frag_in.assign(n, 1);
                 ow.frag_ex.assign(n, 1);
                 ow.part_out.assign(n, 1);
@@ -440,16 +457,17 @@ private:
                 ow.execs = 0;
                 b->cells = own * tiles;
             }
-            ow.at      = dealt->at;
-            ow.units   = dealt->at_n;
-            b->v       = v;
-            b->kind    = kind;
-            b->lanes   = lanes;
+            ow.at                    = dealt->at;
+            ow.units                 = dealt->at_n;
+            b->v                     = v;
+            b->kind                  = kind;
+            b->lanes                 = lanes;
             b->stride.assign(n, 1);
             b->box                   = std::move(box);
             b->buf                   = scratch(b->cells);
             prog_.bufs[b->buf].own   = ow.own;
             prog_.bufs[b->buf].execs = ow.execs;
+            prog_.bufs[b->buf].repl  = ow.repl;
             return b;
         }
         b->v         = v;
@@ -954,7 +972,24 @@ private:
     /// The loops over the threads that share a tile of `b` by its fragment, then each thread's loops over its cells.
     template<class F>
     void frag_nest(const Bind& b, const SRs& tile, size_t phase, size_t i, std::vector<Ex>& ex, std::vector<Ex>& q, F&& leaf) {
-        if (i == tile.size()) return phase == 2 ? leaf() : frag_nest(b, tile, phase + 1, 0, ex, q, leaf);
+        if (i == tile.size()) {
+            if (phase == 0 && b.owner.repl > 1) {
+                Stmt f;
+                f.k    = StK::For;
+                f.var  = vars_++;
+                f.lo   = cst(0);
+                f.hi   = cst(b.owner.repl);
+                f.step = 1;
+                f.at   = b.owner.at;
+                f.at_n = 1;
+                out_.push_back(&f.body);
+                frag_nest(b, tile, 1, 0, ex, q, leaf);
+                out_.pop_back();
+                emit(std::move(f));
+                return;
+            }
+            return phase == 2 ? leaf() : frag_nest(b, tile, phase + 1, 0, ex, q, leaf);
+        }
         auto p = b.owner.frag_p[i], g = b.owner.frag_g[i];
         Stmt f;
         f.k   = StK::For;
@@ -991,9 +1026,13 @@ private:
     /// The fragment by which the threads of an executor share what the atom `k` accumulates, per axis `(p, g)`.
     static std::vector<std::pair<Int, Int>> fragment(u64 k) {
         // `mma.sync.aligned.m16n8k*`: lane `l` holds rows `l / 4` and `l / 4 + 8` of columns `2 (l mod 4)` and `2 (l mod 4) + 1`.
-        if (k >= 64 && k <= 68) return {{8, 1}, {8, 2}};
+        if (k >= 64 && k <= 69) return {{8, 1}, {8, 2}};
+        // `quad_reduce_4`: lane `l` holds rows `l / 4` and `l / 4 + 8`, replicated across the 4 lanes of each row's quad.
+        if (k == 75) return {{8, 1}};
         return {};
     }
+
+    static Int frag_repl(u64 k) { return k == 75 ? 4 : 1; }
 
     /// The collective atom that computes `v` below `kids`, or 0.
     u64 atom_of(size_t v, std::span<const NodeP> kids) const {
@@ -1263,6 +1302,56 @@ private:
                             || bound_[v].back()->lanes != 1 || !bound_[v].back()->owner.empty())
                             throw Violation{"warp_reduce_32 needs a warp per row and 32 inputs for a shared sum or max"};
                     }
+                    if (n.atom == 75) {
+                        auto v          = n.vs[0];
+                        const auto& val = spec_.vals[v];
+                        if (!in_warp() || val.red.size() != 1 || val.comb > 1 || val.reads.size() != 1
+                            || bound_[v].empty() || bound_[v].back()->kind != Kind::Carry
+                            || bound_[v].back()->lanes != 1 || bound_[v].back()->owner.repl != 4)
+                            throw Violation{"quad_reduce_4 needs a warp and a quad-replicated register carry for sum or max"};
+                        auto& b_dst     = *bound_[v].back();
+                        size_t src      = val.reads[0].v;
+                        const auto& sv  = spec_.vals[src];
+                        if (bound_[src].empty())
+                            throw Violation{"quad_reduce_4 needs a register-dealt fragment input"};
+                        const auto& b_src = *bound_[src].back();
+                        if (b_src.owner.frag_p.empty())
+                            throw Violation{"quad_reduce_4 needs an MMA fragment-dealt register input"};
+                        auto red_it = std::ranges::find(sv.dims, val.red.front());
+                        if (red_it == sv.dims.end())
+                            throw Violation{"quad_reduce_4 input lacks the reduction axis"};
+                        size_t red_pos = size_t(red_it - sv.dims.begin());
+                        if (b_src.owner.frag_p[red_pos] != 8 || b_src.owner.frag_g[red_pos] != 2)
+                            throw Violation{"quad_reduce_4 requires a 4-lane fragment (p=8, g=2) along the reduction axis"};
+                        SRs tile_src;
+                        for (size_t j = 0; j != sv.dims.size(); ++j) {
+                            auto d = sv.dims[j];
+                            if (!r[d].size || *r[d].size != b_src.owner.part[j])
+                                throw Violation{"quad_reduce_4 tile must match the input fragment's warp tile"};
+                            tile_src.push_back(r[d]);
+                        }
+                        Stmt a;
+                        a.k    = StK::Atom;
+                        a.at   = 75;
+                        a.buf  = b_dst.buf;
+                        a.comb = val.comb;
+                        out_.push_back(&a.body);
+                        std::vector<Ex> ex(tile_src.size()), q_src(tile_src.size());
+                        frag_nest(b_src, tile_src, 0, 0, ex, q_src, [&] {
+                            std::vector<Ex> q_dst;
+                            q_dst.reserve(val.dims.size());
+                            for (auto d : val.dims) {
+                                auto it = std::ranges::find(sv.dims, d);
+                                if (it == sv.dims.end())
+                                    throw Violation{"quad_reduce_4 input lacks an output axis"};
+                                q_dst.push_back(q_src[size_t(it - sv.dims.begin())]);
+                            }
+                            store(b_dst, cell(b_dst, q_dst), value(b_src, cell(b_src, q_src)), true);
+                        });
+                        out_.pop_back();
+                        emit(std::move(a));
+                        break;
+                    }
                     Stmt a;
                     a.k  = StK::Atom;
                     a.at = n.atom;
@@ -1332,6 +1421,24 @@ private:
             throw Violation{std::format("the lifted v{} ends without its maximum v{}", group[0]->v, rule.vs[0])};
         auto& bm     = **lead;
         auto& lm     = *bound_[bm.v][bound_[bm.v].size() - 2];
+        if (bm.rescaled) {
+            // In-place FlashAttention-2 mode: `o_old` and `l_old` were already rescaled by `exp(m_old - m_new)` and
+            // `m_old` was updated to `m_new` right after `mx` was produced; only `l_old += l_loc` remains.
+            bool threads = rule.law == 3 && in_cta();
+            for (auto b : group) {
+                if (b == &bm) continue;
+                auto& low = *bound_[b->v][bound_[b->v].size() - 2];
+                std::vector<Ex> q(b->box.size());
+                auto add_l = [&] { store(low, cell(low, q), value(*b, cell(*b, q)), true); };
+                if (!b->owner.empty()) {
+                    auto tile = b->box;
+                    part_nest(*b, tile, 0, q, add_l);
+                } else {
+                    nest(b->box, 0, q, add_l, threads);
+                }
+            }
+            return;
+        }
         auto mdims   = spec_.vals[bm.v].dims;
         bool threads = rule.law == 3 && in_cta();
         auto same_box = [&](const Bind& a, const Bind& b) {
@@ -1350,7 +1457,7 @@ private:
                            return same(a.lo, b.lo) && same(a.hi, b.hi);
                        })))
                 throw Violation{"online_softmax requires matching accumulator ownership"};
-            if (b->owner.empty() && low.owner.empty() && same_box(*b, bm)) {
+            if (b->owner.same_owner(bm.owner) && low.owner.same_owner(lm.owner) && same_box(*b, bm)) {
                 fused_with_m.push_back(b);
                 continue;
             }
@@ -1379,25 +1486,28 @@ private:
             }
         }
         std::vector<Ex> q(bm.box.size());
-        nest(
-            bm.box, 0, q,
-            [&] {
-                auto mc    = cell(lm, q);
-                auto m_old = value(lm, mc), m_loc = value(bm, cell(bm, q));
-                auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
-                if (!fused_with_m.empty()) {
-                    auto keep = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
-                    for (auto b : fused_with_m) {
-                        auto& low = *bound_[b->v][bound_[b->v].size() - 2];
-                        auto lc   = cell(low, q);
-                        store(low, lc,
-                              op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
-                              false);
-                    }
+        auto merge_m = [&] {
+            auto mc    = cell(lm, q);
+            auto m_old = value(lm, mc), m_loc = value(bm, cell(bm, q));
+            auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
+            if (!fused_with_m.empty()) {
+                auto keep = op(ScK::Op, 5, {m_old, m_new}), join = op(ScK::Op, 5, {m_loc, m_new});
+                for (auto b : fused_with_m) {
+                    auto& low = *bound_[b->v][bound_[b->v].size() - 2];
+                    auto lc   = cell(low, q);
+                    store(low, lc,
+                          op(ScK::Op, 10, {value(low, lc), keep, op(ScK::Op, 1, {value(*b, cell(*b, q)), join})}),
+                          false);
                 }
-                store(lm, mc, m_new, false);
-            },
-            threads);
+            }
+            store(lm, mc, m_new, false);
+        };
+        if (!bm.owner.empty()) {
+            auto tile = bm.box;
+            part_nest(bm, tile, 0, q, merge_m);
+        } else {
+            nest(bm.box, 0, q, merge_m, threads);
+        }
     }
 
     /// How many computing `atom` nodes below `n` produce `v`.
@@ -1520,16 +1630,88 @@ private:
         lifts_.pop_back();
     }
 
+    void maybe_rescale_inplace() {
+        auto& scope = scopes_.back();
+        for (auto& bp : scope) {
+            auto& bm = *bp;
+            if (bm.kind != Kind::Carry || !bm.written || bm.rescaled || bound_[bm.v].size() < 2) continue;
+            auto rule = lifted(bm.v);
+            if (!rule || rule->law != 3 || rule->vs.size() < 3 || rule->vs[0] != bm.v) continue;
+            size_t lv = rule->vs[1], ov = rule->vs[2];
+            // Trigger in-place FlashAttention-2 rescaling when `o` is NOT re-carried in this inner scope
+            // (so `o` accumulates directly into the outer carry `o_old`).
+            auto in_scope = [&](size_t v) {
+                return std::ranges::any_of(scope, [&](const auto& b) { return b->kind == Kind::Carry && b->v == v; });
+            };
+            if (in_scope(ov) || bound_[ov].empty() || bound_[ov].back()->kind != Kind::Carry) continue;
+            if (bound_[lv].size() < (in_scope(lv) ? 2 : 1)) continue;
+            auto& lm      = *bound_[bm.v][bound_[bm.v].size() - 2];
+            auto& l_old   = in_scope(lv) ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
+            auto& o_old   = *bound_[ov].back();
+            auto mdims    = spec_.vals[bm.v].dims;
+            bool threads  = in_cta();
+            // 1. Rescale `o_old *= exp_sub(m_old, max(m_old, m_loc))` before `m_old` is overwritten.
+            {
+                const auto& dims = spec_.vals[ov].dims;
+                std::vector<Ex> q(o_old.box.size());
+                auto rescale_o = [&] {
+                    std::vector<Ex> qm;
+                    for (auto d : mdims) {
+                        auto it = std::ranges::find(dims, d);
+                        if (it == dims.end())
+                            throw Violation{std::format("the lifted v{} lacks an axis of its maximum v{}", ov, bm.v)};
+                        qm.push_back(q[size_t(it - dims.begin())]);
+                    }
+                    auto m_old = value(lm, cell(lm, qm)), m_loc = value(bm, cell(bm, qm));
+                    auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
+                    auto keep  = op(ScK::Op, 5, {m_old, m_new});
+                    auto oc    = cell(o_old, q);
+                    store(o_old, oc, op(ScK::Op, 1, {value(o_old, oc), keep}), false);
+                };
+                if (!o_old.owner.empty()) {
+                    auto tile = o_old.box;
+                    part_nest(o_old, tile, 0, q, rescale_o);
+                } else {
+                    nest(o_old.box, 0, q, rescale_o, threads);
+                }
+            }
+            // 2. Rescale `l_old *= keep`, set `m_old = m_new`, and set `m_loc = m_new` so `prob` computes `exp(S - m_new)`.
+            {
+                std::vector<Ex> q(bm.box.size());
+                auto rescale_ml = [&] {
+                    auto mc    = cell(lm, q);
+                    auto bmc   = cell(bm, q);
+                    auto m_old = value(lm, mc), m_loc = value(bm, bmc);
+                    auto m_new = op(ScK::Comb, 1, {m_old, m_loc});
+                    auto keep  = op(ScK::Op, 5, {m_old, m_new});
+                    auto lc    = cell(l_old, q);
+                    store(l_old, lc, op(ScK::Op, 1, {value(l_old, lc), keep}), false);
+                    store(lm, mc, m_new, false);
+                    store(bm, bmc, m_new, false);
+                };
+                if (!bm.owner.empty()) {
+                    auto tile = bm.box;
+                    part_nest(bm, tile, 0, q, rescale_ml);
+                } else {
+                    nest(bm.box, 0, q, rescale_ml, threads);
+                }
+            }
+            bm.rescaled = true;
+        }
+    }
+
     void block(std::span<const NodeP> kids, const SRs& r) {
         blocks_.push_back(kids);
         open();
-        for (size_t i = 0; i != kids.size(); ++i)
+        for (size_t i = 0; i != kids.size(); ++i) {
             if (kids[i]->kind == Sched_ctor::Keep)
                 keep(*kids[i], kids.subspan(i + 1), r);
             else if (kids[i]->kind == Sched_ctor::Carry)
                 carry(*kids[i], r, kids.subspan(i + 1));
             else
                 exec(*kids[i], r);
+            maybe_rescale_inplace();
+        }
         close();
         blocks_.pop_back();
     }
@@ -1559,7 +1741,12 @@ private:
             SRs box;
             for (auto d : dims)
                 box.push_back(inner[d]);
-            scopes_.back().push_back(bind(v, Kind::Keep, std::move(box), 1, 0, n.lay));
+            const Bind* inh = nullptr;
+            if (n.mem == 0 && !n.slide && !n.lay && in_cta() && n.vs.size() == 1 && spec_.vals[v].red.empty()) {
+                auto h = holder(spec_.vals[v], box);
+                if (h && !h->owner.empty() && h->owner.repl == 1) inh = h;
+            }
+            scopes_.back().push_back(bind(v, Kind::Keep, std::move(box), 1, 0, n.lay, nullptr, {}, 1, inh));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
             if (n.slide) {
@@ -1644,13 +1831,14 @@ private:
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
                         lanes = rule.u, axis = rule.r;
             auto rule  = lifted(v);
-            bool has_f = !fragment(atom_of(v, rest)).empty();
+            auto ak    = atom_of(v, rest);
+            bool has_f = !fragment(ak).empty();
             auto dealt = lanes == 1 && !rule ? dealer(v, box, rest) : nullptr;
             if (lanes == 1 && !rule && n.mem == 0 && in_cta() && has_f) dealt = warp_dealer(v, box, rest);
-            if (lanes == 1 && rule && rule->law == 3 && n.mem == 0 && in_cta()
-                && rule->vs.size() >= 3 && rule->vs[2] == v && has_f)
+            if (lanes == 1 && rule && rule->law == 3 && n.mem == 0 && in_cta() && has_f)
                 dealt = warp_dealer(v, box, rest);
-            auto frag  = dealt ? fragment(atom_of(v, rest)) : std::vector<std::pair<Int, Int>>{};
+            auto frag = dealt ? fragment(ak) : std::vector<std::pair<Int, Int>>{};
+            auto repl = dealt ? frag_repl(ak) : Int(1);
             if (!frag.empty() && frag.size() < box.size()) {
                 std::vector<std::pair<Int, Int>> padded;
                 size_t fi = 0;
@@ -1662,7 +1850,7 @@ private:
                 if (padded.size() == box.size() && fi == frag.size()) frag = std::move(padded);
             }
             if (!frag.empty() && frag.size() != box.size()) throw Violation{"an atom's fragment has other axes than what it accumulates"};
-            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag));
+            scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag, repl));
             auto& b = *scopes_.back().back();
             bound_[v].push_back(&b);
             init(b);
@@ -1935,6 +2123,11 @@ struct Machine {
 
     double& at(size_t buf, const Ex& idx, bool read = true, bool write = false) {
         auto i = ex(idx);
+        if (prog.bufs[buf].repl > 1) {
+            if (team.lo < 0 || team.hi - team.lo != 1)
+                throw Violation{std::format("replicated register buffer {} accessed outside a lane team", buf)};
+            i += (team.lo % prog.bufs[buf].repl) * prog.bufs[buf].own;
+        }
         if (i < 0 || size_t(i) >= bufs[buf].size())
             throw Violation{std::format("the loop program accesses buffer {} at {} of {}", buf, i, bufs[buf].size())};
         if (prog.bufs[buf].own != 0 || space[buf] == Space::Reg) {
@@ -2127,6 +2320,27 @@ struct Machine {
                     break;
                 }
                 case StK::Atom: {
+                    if (s.at == 75) {
+                        // `quad_reduce_4`: lane-local accumulation via explicit `par lane` loops, then 4-lane quad exchange.
+                        run(s.body);
+                        const auto& b = prog.bufs[s.buf];
+                        if (team.lo < 0 || team.hi - team.lo != 32 || b.repl != 4 || b.own <= 0)
+                            throw Violation{"quad_reduce_4 requires a 32-thread warp and a quad-replicated register carry"};
+                        for (Int r = 0; r != 8; ++r) {
+                            for (Int ri = 0; ri != b.own; ++ri) {
+                                double acc = bufs[s.buf][size_t((team.lo + 4 * r) * b.own + ri)];
+                                for (Int c = 1; c != 4; ++c)
+                                    acc = combine(s.comb, acc, bufs[s.buf][size_t((team.lo + 4 * r + c) * b.own + ri)]);
+                                for (Int c = 0; c != 4; ++c) {
+                                    Int lane = team.lo + 4 * r + c;
+                                    size_t sl = size_t(lane * b.own + ri);
+                                    bufs[s.buf][sl] = acc;
+                                    held[s.buf][sl] = {team.cta_lo, team.cta_hi, lane, lane + 1};
+                                }
+                            }
+                        }
+                        break;
+                    }
                     auto saved = std::exchange(atom, true);
                     run(s.body);
                     atom = saved;

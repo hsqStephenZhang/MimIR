@@ -89,6 +89,7 @@ struct Binding {
     /// A Welford sum of squares holds centered `M2 = Σ (x − μ_true)²`; `sum` is the value of its `Σ x`.
     bool raw      = false;
     bool centered = false;
+    bool rescaled = false;
     size_t sum    = 0;
 };
 
@@ -474,6 +475,20 @@ private:
             throw Violation{std::format("the lifted v{} ends without its maximum v{}", group[0]->v, rule.vs[0])};
         auto& bm    = **lead;
         auto& lm    = *bound_[bm.v][bound_[bm.v].size() - 2];
+        if (bm.rescaled) {
+            for (auto b : group) {
+                if (b == &bm) continue;
+                auto& low = *bound_[b->v][bound_[b->v].size() - 2];
+                for (size_t c = 0; c != b->cells.size(); ++c) {
+                    if (b->cnt[c] == 0) continue;
+                    auto q = b->cells.coord(c);
+                    if (!low.cells.contains(q))
+                        throw Violation{std::format("the lifted v{} leaves {} outside the box below it", b->v, show(q))};
+                    contribute(low, low.cells.at(q), q, 0, value(*b, c), b->cnt[c]);
+                }
+            }
+            return;
+        }
         auto mdims  = spec_.vals[bm.v].dims;
         auto at_max = [&](const Binding& b, const Point& q) {
             const auto& dims = spec_.vals[b.v].dims;
@@ -551,13 +566,75 @@ private:
         lifts_.pop_back();
     }
 
+    void maybe_rescale_inplace() {
+        auto& scope = scopes_.back();
+        auto in_scope = [&](size_t v) {
+            return std::ranges::any_of(scope, [&](const auto& b) { return b->kind == Kind::Carry && b->v == v; });
+        };
+        for (auto& bp : scope) {
+            auto& bm = *bp;
+            if (bm.kind != Kind::Carry || bm.rescaled || bound_[bm.v].size() < 2) continue;
+            if (std::ranges::none_of(bm.cnt, [](u64 c) { return c > 0; })) continue;
+            auto rule = lifted(bm.v);
+            if (!rule || rule->law != 3 || rule->vs.size() < 3 || rule->vs[0] != bm.v) continue;
+            size_t lv = rule->vs[1], ov = rule->vs[2];
+            if (in_scope(ov) || bound_[ov].empty() || bound_[ov].back()->kind != Kind::Carry) continue;
+            if (bound_[lv].size() < (in_scope(lv) ? 2 : 1)) continue;
+            auto& lm    = *bound_[bm.v][bound_[bm.v].size() - 2];
+            auto& l_old = in_scope(lv) ? *bound_[lv][bound_[lv].size() - 2] : *bound_[lv].back();
+            auto& o_old = *bound_[ov].back();
+            auto mdims  = spec_.vals[bm.v].dims;
+            const auto& odims = spec_.vals[ov].dims;
+            // 1. Rescale `o_old *= exp_sub(m_old, max(m_old, m_loc))` before `m_old` is updated.
+            for (size_t oc = 0; oc != o_old.cells.size(); ++oc) {
+                auto q = o_old.cells.coord(oc);
+                Point qm;
+                for (auto d : mdims) {
+                    auto i = std::ranges::find(odims, d);
+                    if (i == odims.end())
+                        throw Violation{std::format("the lifted v{} lacks an axis of its maximum v{}", ov, bm.v)};
+                    qm.push_back(q[size_t(i - odims.begin())]);
+                }
+                if (!bm.cells.contains(qm)) continue;
+                auto bmc = bm.cells.at(qm);
+                if (bm.cnt[bmc] == 0) continue;
+                if (!lm.cells.contains(qm))
+                    throw Violation{std::format("the lifted v{} leaves {} outside the box below it", bm.v, show(qm))};
+                auto mc    = lm.cells.at(qm);
+                auto m_old = value(lm, mc), m_loc = value(bm, bmc), m_new = combine(1, m_old, m_loc);
+                auto keep = apply(5, {m_old, m_new});
+                for (size_t l = 0; l != o_old.lanes; ++l)
+                    o_old.val[l * o_old.cells.size() + oc] = apply(1, {o_old.val[l * o_old.cells.size() + oc], keep});
+            }
+            // 2. Rescale `l_old *= keep`, advance `lm` to `m_new`, and set `bm = m_new` for `exp(S - m_new)`.
+            for (size_t c = 0; c != bm.cells.size(); ++c) {
+                if (bm.cnt[c] == 0) continue;
+                auto q = bm.cells.coord(c);
+                if (!lm.cells.contains(q) || !l_old.cells.contains(q))
+                    throw Violation{std::format("the lifted v{} leaves {} outside the box below it", bm.v, show(q))};
+                auto mc    = lm.cells.at(q);
+                auto lc    = l_old.cells.at(q);
+                auto m_old = value(lm, mc), m_loc = value(bm, c), m_new = combine(1, m_old, m_loc);
+                auto keep = apply(5, {m_old, m_new});
+                for (size_t l = 0; l != l_old.lanes; ++l)
+                    l_old.val[l * l_old.cells.size() + lc] = apply(1, {l_old.val[l * l_old.cells.size() + lc], keep});
+                contribute(lm, mc, q, 0, m_loc, bm.cnt[c]);
+                for (size_t l = 0; l != bm.lanes; ++l)
+                    bm.val[l * bm.cells.size() + c] = m_new;
+            }
+            bm.rescaled = true;
+        }
+    }
+
     void block(std::span<const NodeP> kids, const Ranges& r) {
         open();
-        for (size_t i = 0; i != kids.size(); ++i)
+        for (size_t i = 0; i != kids.size(); ++i) {
             if (kids[i]->kind == Sched_ctor::Keep)
                 keep(*kids[i], kids.subspan(i + 1), r);
             else
                 exec(*kids[i], r);
+            maybe_rescale_inplace();
+        }
         close();
     }
 

@@ -176,7 +176,7 @@ def attention(N):
     )
 
 
-for N in (256, 512, 1024):
+for N in (256, 512, 1024, 2048):
     attention(N)
 
 
