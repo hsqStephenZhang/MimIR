@@ -206,8 +206,12 @@ protected:
         if (auto s = fe::lookup(locals_, def)) return *s;
 
         // locals_ holds one name per Def, so a closed Def goes to the entry instead of being rematerialized.
-        auto place          = def->is_closed() ? scheduler_.nest().root() : scheduler_.smart(curr_lam_, def);
-        auto& bb            = lam2bb_[place->mut()->as<Lam>()];
+        auto place = def->is_closed() ? scheduler_.nest().root() : scheduler_.smart(curr_lam_, def);
+        // Non-Lam mutables (e.g. mutable Packs for large arrays) have their own Nest::Node; walk up to the enclosing Lam BB.
+        while (place && (!place->mut() || !place->mut()->isa<Lam>() || !lam2bb_.contains(place->mut()->as<Lam>())))
+            place = place->idom() ? place->idom() : place->inest();
+        auto* plam          = place ? place->mut()->as<Lam>() : curr_lam_;
+        auto& bb            = bb_of(plam);
         auto val            = emit_bb(bb, def);
         return locals_[def] = val;
     }
@@ -233,12 +237,11 @@ protected:
 
     /// Registers @p arg as an incoming phi value for @p phi in @p callee, coming from predecessor @p pred.
     void emit_phi(Lam* callee, const Def* phi, std::string arg, Lam* pred) {
-        // Inserting here would invalidate the `BB&` our caller holds.
         auto i = lam2bb_.find(callee);
         if (i == lam2bb_.end())
             callee->blame(MIM_LL_BE "`{}` jumps to `{}`, which is not a basic block of `{}`", pred, callee, root())
                 .bail();
-        i->second.phis[phi].emplace_back(std::move(arg), id(pred, true));
+        i->second->phis[phi].emplace_back(std::move(arg), id(pred, true));
         locals_[phi] = id(phi);
     }
 
@@ -263,13 +266,19 @@ protected:
         return v_ptr;
     }
 
+    BB& bb_of(Lam* lam) {
+        auto& ptr = lam2bb_[lam];
+        if (!ptr) ptr = std::make_unique<BB>();
+        return *ptr;
+    }
+
     Lam* curr_lam_ = nullptr;
     std::ostream& ostream_;
     Scheduler scheduler_;
     Scheduler::Schedule schedule_;
     DefMap<std::string> locals_;
     std::array<DefMap<std::string>, 2> types_; ///< Indexed by the `simd` flag of Emitter::convert.
-    LamMap<BB> lam2bb_;
+    LamMap<std::unique_ptr<BB>> lam2bb_;
 
     std::set<std::string> decls_;
     std::ostringstream type_decls_;
@@ -312,7 +321,7 @@ private:
     /// Allocates the stack slot @p slot of @p type in the entry block, so that a loop does not allocate it again.
     /// A non-zero @p align overrides the ABI alignment of @p type.
     void entry_alloca(const std::string& slot, const std::string& type, nat_t align = 0) {
-        auto& os = lam2bb_[root()].body().emplace_front();
+        auto& os = bb_of(root()).body().emplace_front();
         std::print(os, "{} = alloca {}", slot, type);
         if (align != 0) std::print(os, ", align {}", align);
     }
@@ -466,9 +475,9 @@ inline void Emitter::visit(const Nest& nest) {
     schedule_        = Scheduler::schedule(nest); // cached; finalize needs the very same schedule
     const auto& muts = schedule_;
 
-    // make sure that we don't need to rehash later on
+    // Pre-allocate one BB per Lam in schedule_ (unique_ptr guarantees reference stability).
     for (auto mut : muts)
-        if (auto lam = mut->isa<Lam>()) lam2bb_.try_emplace(lam, BB());
+        if (auto lam = mut->isa<Lam>()) lam2bb_.try_emplace(lam, std::make_unique<BB>());
     auto old_size = lam2bb_.size();
 
     if (!root()->ret_var())

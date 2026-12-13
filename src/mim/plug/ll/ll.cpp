@@ -233,7 +233,8 @@ std::string Emitter::convert_impl(const Def* type, bool simd) {
 }
 
 void Emitter::finalize_impl() {
-    for (auto& [lam, bb] : lam2bb_) {
+    for (auto& [lam, bbp] : lam2bb_) {
+        auto& bb = *bbp;
         for (const auto& [phi, args] : bb.phis) {
             std::print(bb.head().emplace_back(), "{} = phi {} ", id(phi), convert(phi->type()));
             for (auto sep = ""; const auto& [arg, pred] : args) {
@@ -246,7 +247,7 @@ void Emitter::finalize_impl() {
     for (auto sep = ""; auto mut : schedule()) { // cached by Emitter::visit - recomputing it here doubled the work
         if (auto lam = mut->isa_mut<Lam>()) {
             if (!lam2bb_.contains(lam)) lam->blame(MIM_LL_BE "no basic block was emitted").bail();
-            auto& bb = lam2bb_[lam];
+            auto& bb = bb_of(lam);
             std::println(func_impls_, "{}{}:", sep, lam->unique_name());
             sep = "\n";
 
@@ -280,7 +281,7 @@ Fun:
 */
 void Emitter::emit_epilogue_impl(Lam* lam) {
     auto app = lam->body()->expect<App>("an application in tail position");
-    auto& bb = lam2bb_[lam];
+    auto& bb = bb_of(lam);
     // A target-specific intrinsic in tail position (e.g. gpu.launch) emits its own code and
     // yields the continuation to branch to.
     if (auto ret = isa_targetspecific_intrinsic(bb, app)) return bb.tail("br label {}", *ret);

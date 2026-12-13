@@ -467,7 +467,7 @@ std::string HostEmitter::prepare() {
     if (gpu && pitched_) emit_gpu_pitched();
     auto name = Super::prepare();
     // Append to root()'s own BB, not func_impls_: Emitter::finalize_impl writes it out only once.
-    if (gpu) std::print(lam2bb_[root()].body().emplace_back(), "call void {}()", session_name_);
+    if (gpu) std::print(bb_of(root()).body().emplace_back(), "call void {}()", session_name_);
     return name;
 }
 
@@ -870,7 +870,7 @@ std::string DeviceEmitter::prepare() {
     auto attributes = registers ? std::format(" \"nvvm.maxnreg\"=\"{}\"", registers) : std::string();
     std::println(func_impls_, "{} {}){} {{", convert(arg->type()), arg_name, attributes);
 
-    auto& bb = lam2bb_[kernel];
+    auto& bb = bb_of(kernel);
 
     auto register_sreg_idx = [&](const Def* def, std::string_view sreg) {
         // The id of a single work-group or work-item is the literal `0₁`, which both may share.
