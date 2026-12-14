@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
 #include <functional>
 #include <limits>
 #include <map>
@@ -13,7 +14,9 @@
 #include <tuple>
 #include <utility>
 
+#include "mim/plug/sched/math_spec.h"
 #include "mim/plug/sched/prog.h"
+#include "mim/plug/sched/run.h"
 
 namespace mim::plug::sched::ir::fusion {
 
@@ -524,6 +527,7 @@ void map_gpu_online_softmax(const Spec& spec,
                         TargetCandidate cand;
                         cand.sched      = mk_block(std::move(top_body));
                         cand.cost       = evaluate_gpu_stage(target, gm);
+                        cand.metrics = gm;
                         cand.nt         = nt;
                         cand.smem_bytes = smem_est;
                         cand.bucket_key = make_bucket(1, mma_16x16->id, true, smem_est);
@@ -606,6 +610,7 @@ void map_gpu_online_softmax(const Spec& spec,
             TargetCandidate cand;
             cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads, mk_block(std::move(body)));
             cand.cost       = evaluate_gpu_stage(target, gm);
+            cand.metrics = gm;
             cand.nt         = nt;
             cand.smem_bytes = smem_est;
             cand.bucket_key = make_bucket(1, ATOM_SCALAR, true, smem_est);
@@ -763,6 +768,7 @@ void map_gpu_contraction_group(const Spec& spec,
                                     cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
                                                                   mk_block(std::move(body)));
                                     cand.cost       = evaluate_gpu_stage(target, gm);
+                                    cand.metrics = gm;
                                     cand.nt         = nt;
                                     cand.smem_bytes = smem_est;
                                     cand.bucket_key = make_bucket(1, mma->id, false, smem_est);
@@ -877,6 +883,7 @@ void map_gpu_contraction_group(const Spec& spec,
                         cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
                                                       mk_block(std::move(body)));
                         cand.cost       = evaluate_gpu_stage(target, gm);
+                        cand.metrics = gm;
                         cand.nt         = nt;
                         cand.smem_bytes = smem_est;
                         cand.bucket_key = make_bucket(1, ATOM_SCALAR, false, smem_est);
@@ -1026,6 +1033,7 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                                 cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
                                                               mk_block(std::move(body)));
                                 cand.cost       = evaluate_gpu_stage(target, gm);
+                                cand.metrics = gm;
                                 cand.nt         = nt1;
                                 cand.smem_bytes = smem_est;
                                 cand.bucket_key = make_bucket(1, mma->id, false, smem_est);
@@ -1034,6 +1042,132 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Case 1b: the same chain with the hidden block handed over in registers (the `G6` same-warp case).
+    // The CTA streams over the hidden axis `h`: one warp accumulates a whole `WM x BH` block of `H`, which is
+    // the `A` fragment of the second contraction, so no lane needs another warp's registers.
+    // This is the structure of the register-resident FA2 path without the lift.
+    if (g1 && g2 && g1->batch_axes == g2->batch_axes && g1->m_axis == g2->m_axis && g1->n_axis == g2->k_axis
+        && spec.vals[g1->a_v].input && spec.vals[g1->b_v].input && spec.vals[g2->b_v].input && opts.gpu_f16
+        && !g1->b_transposed && !g2->b_transposed) {
+        auto deps_a2 = topo_deps(spec, {g2->a_v});
+        bool ok      = std::ranges::find(deps_a2, g1->v) != deps_a2.end();
+        std::vector<size_t> mid_chain, epi_chain;
+        for (size_t v : deps_a2) {
+            if (spec.vals[v].input || v == g1->v) continue;
+            if (!spec.vals[v].red.empty() || spec.vals[v].dims != spec.vals[g1->v].dims) ok = false;
+            mid_chain.push_back(v);
+        }
+        size_t out_v  = spec.outs[0];
+        auto deps_out = topo_deps(spec, {out_v});
+        if (std::ranges::find(deps_out, g2->v) == deps_out.end()) ok = false;
+        for (size_t v : deps_out) {
+            if (spec.vals[v].input || v == g1->v || v == g2->v) continue;
+            if (std::ranges::find(mid_chain, v) != mid_chain.end()) continue;
+            if (!spec.vals[v].red.empty() || spec.vals[v].dims != spec.vals[g2->v].dims) ok = false;
+            epi_chain.push_back(v);
+        }
+        const AtomSpec* mma = nullptr;
+        for (const auto* a : target.atoms_of(AtomKind::Mma))
+            if (a->tile_shape == std::vector<Int>{16, 16, 16} && a->in_contracts.size() >= 2
+                && a->in_contracts[0].space == OperandContract::Placement::RegOrShared)
+                mma = a;
+        u64 B = 1;
+        if (g1)
+            for (auto d : g1->batch_axes)
+                B *= spec.ext[d];
+        u64 M  = spec.ext[g1->m_axis];
+        u64 K1 = spec.ext[g1->k_axis];
+        u64 H  = spec.ext[g1->n_axis];
+        u64 N2 = spec.ext[g2->n_axis];
+        if (ok && mma && mid_chain.size() <= 1 && M % 16 == 0 && K1 % 16 == 0 && H % 16 == 0 && N2 % 16 == 0) {
+            auto h_to_a = unify_layout(target, mma->out_frag, mma->in_contracts[0], true, true, H, H, 0, 1);
+            auto x_lay  = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K1, K1, 0, 1);
+            auto w2_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, N2, N2, 0, 1);
+            if (h_to_a.space == HandoffSpace::RegFrag && x_lay.layout_id == lay::Swizzle
+                && w2_lay.layout_id == lay::Swizzle) {
+                const u64 wm_list[] = {16, 32};
+                for (u64 BR : tile_candidates_aligned(M, 16, {32, 64, 128}))
+                    for (u64 BH : tile_candidates_aligned(H, 16, {16, 32, 64})) {
+                        auto w1_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, H, BH, 0, 1);
+                        if (w1_lay.layout_id != lay::Swizzle) continue;
+                        for (u64 WM : wm_list) {
+                            if (BR % WM != 0) continue;
+                            u64 warps = BR / WM;
+                            u64 nt    = warps * target.warp_size;
+                            if (nt < 64 || nt > 256) continue;
+                            if (opts.gpu_threads > 0 && nt != opts.gpu_threads) continue;
+                            u64 stages   = (H / BH >= 2) ? 2 : 1;
+                            u64 smem_est = (BR * K1 + stages * (K1 * BH + BH * N2)) * 2;
+                            if (smem_est > target.max_smem_bytes) continue;
+                            u64 regs_est = (WM * N2) / 32 + (WM * BH) / 32 + 44;
+                            if (regs_est > target.max_regs_per_thread) continue;
+
+                            std::vector<NodeP> pipe;
+                            pipe.push_back(mk_keep({g1->b_v}, target.shared_mem, w1_lay.layout_id,
+                                                   mk_fill_node(spec, target, g1->b_v, w1_lay.copy_atom_id)));
+                            pipe.push_back(mk_keep({g2->b_v}, target.shared_mem, w2_lay.layout_id,
+                                                   mk_fill_node(spec, target, g2->b_v, w2_lay.copy_atom_id)));
+                            pipe.push_back(mk_carry({g1->v}, target.reg_mem, g1->k_axis));
+                            pipe.push_back(
+                                mk_mma_warp(target, *mma, g1->v, g1->m_axis, g1->n_axis, g1->k_axis, WM, BH, true));
+                            if (!mid_chain.empty())
+                                pipe.push_back(mk_keep({g2->a_v}, target.reg_mem, std::nullopt,
+                                                       mk_atom(ATOM_SCALAR, g2->a_v)));
+                            pipe.push_back(
+                                mk_mma_warp(target, *mma, g2->v, g2->m_axis, g2->n_axis, g2->k_axis, WM, N2, true));
+
+                            std::vector<NodeP> cta_body;
+                            cta_body.push_back(mk_keep({g1->a_v}, target.shared_mem, x_lay.layout_id,
+                                                       mk_fill_node(spec, target, g1->a_v, x_lay.copy_atom_id)));
+                            cta_body.push_back(mk_carry({g2->v}, target.reg_mem, g2->k_axis));
+                            cta_body.push_back(stages >= 2 ? mk_pipeline(g2->k_axis, BH, stages, std::move(pipe))
+                                                           : mk_over_seq({Tile{g2->k_axis, lit_sz(BH)}},
+                                                                         mk_block(std::move(pipe))));
+                            if (!epi_chain.empty()) cta_body.push_back(mk_atom(ATOM_SCALAR, out_v));
+
+                            std::vector<Tile> cta_tiles;
+                            for (auto d : g1->batch_axes)
+                                cta_tiles.push_back(Tile{d, lit_sz(1)});
+                            cta_tiles.push_back(Tile{g1->m_axis, lit_sz(BR)});
+
+                            u64 grid       = B * ceil_div_u64(M, BR);
+                            double m_tiles = double(ceil_div_u64(M, BR));
+                            double io_b    = double(B * M * (K1 + N2)) * 2.0;
+                            double w_b     = double(B) * m_tiles * double(K1 * H + H * N2) * 2.0;
+
+                            GpuStageMetrics gm;
+                            gm.matrix_flops      = 2.0 * double(B * M * H) * double(K1 + N2);
+                            gm.ideal_hbm_bytes   = io_b + double(B * (K1 * H + H * N2)) * 2.0;
+                            gm.cta_logical_bytes = io_b + w_b;
+                            gm.cta_phys_bytes    = gm.cta_logical_bytes;
+                            gm.working_set_bytes = double(B * (K1 * H + H * N2)) * 2.0;
+                            gm.smem_bytes        = smem_est;
+                            gm.regs_per_thr      = regs_est;
+                            gm.nt                = nt;
+                            gm.grid_ctas         = grid;
+                            gm.warps_per_cta     = warps;
+                            gm.k_steps           = ceil_div_u64(H, BH);
+                            gm.pipe_stages       = stages;
+                            gm.mma_tile_n        = 16;
+                            gm.warp_m            = WM;
+                            gm.warp_n            = BH;
+                            gm.elem_bytes        = 2;
+
+                            TargetCandidate cand;
+                            cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                          mk_block(std::move(cta_body)));
+                            cand.cost       = evaluate_gpu_stage(target, gm);
+                            cand.metrics    = gm;
+                            cand.nt         = nt;
+                            cand.smem_bytes = smem_est;
+                            cand.bucket_key = make_bucket(1, mma->id, true, smem_est);
+                            out.push_back(std::move(cand));
+                        }
+                    }
             }
         }
     }
@@ -1163,6 +1297,7 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                     cand.sched = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
                                              mk_block_of(std::move(keep_mid), std::move(cons_lane)));
                     cand.cost       = evaluate_gpu_stage(target, gm);
+                    cand.metrics = gm;
                     cand.nt         = cons_nt;
                     cand.smem_bytes = smem_est;
                     cand.bucket_key = make_bucket(1, ATOM_SCALAR, false, smem_est);
@@ -1223,7 +1358,7 @@ void map_gpu_row_reduction(const Spec& spec,
         bool cache_x = !shared_inputs.empty() && smem_est <= std::max<u64>(target.l1_bytes, 32768);
         if (!cache_x) smem_est = 0;
 
-        bool can_warp_red = (wred_32 != nullptr && C == 32);
+        bool can_warp_red = opts.allow_split && wred_32 != nullptr && C % target.warp_size == 0;
         u64 nt = std::min<u64>(256, std::max<u64>(target.warp_size, br * std::min<u64>(C, target.warp_size)));
         if (nt % target.warp_size != 0) nt = align_up(nt, target.warp_size);
         if (opts.gpu_threads > 0) nt = opts.gpu_threads;
@@ -1246,7 +1381,11 @@ void map_gpu_row_reduction(const Spec& spec,
             if (!val.red.empty()) {
                 NodeP red_node;
                 if (can_warp_red && val.dims == row_axes) {
-                    red_node = mk_warp_over(target, {Tile{last_row, lit_sz(1)}}, mk_atom(wred_32->id, v));
+                    // `lower_collective_reduce` requires the Carry also when one chunk covers the row (`C == 32`).
+                    auto chunk = mk_block_of(mk_carry({v}, target.reg_mem, c_axis),
+                                             mk_over_seq({Tile{c_axis, lit_sz(target.warp_size)}},
+                                                         mk_atom(wred_32->id, v)));
+                    red_node = mk_warp_over(target, {Tile{last_row, lit_sz(1)}}, std::move(chunk));
                 } else {
                     red_node = mk_lane_over(target, {Tile{last_row, lit_sz(1)}},
                                             mk_block_of(mk_carry({v}, target.reg_mem, c_axis),
@@ -1264,7 +1403,7 @@ void map_gpu_row_reduction(const Spec& spec,
                     body.push_back(mk_atom(ATOM_SCALAR, v));
                 else
                     body.push_back(mk_lane_over(target, std::move(lt), mk_atom(ATOM_SCALAR, v)));
-            } else if (users[v].size() >= 2 && has_axis(val.dims, last_row) && !has_axis(val.dims, c_axis)) {
+            } else if (!users[v].empty() && has_axis(val.dims, last_row) && !has_axis(val.dims, c_axis)) {
                 body.push_back(mk_keep({v}, target.shared_mem, lay::Rows,
                                        mk_lane_over(target, {Tile{last_row, lit_sz(1)}}, mk_atom(ATOM_SCALAR, v))));
             }
@@ -1289,6 +1428,7 @@ void map_gpu_row_reduction(const Spec& spec,
         TargetCandidate cand;
         cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads, mk_block(std::move(body)));
         cand.cost       = evaluate_gpu_stage(target, gm);
+        cand.metrics = gm;
         cand.nt         = nt;
         cand.smem_bytes = smem_est;
         cand.bucket_key = make_bucket(1, can_warp_red ? wred_32->id : ATOM_SCALAR, false, smem_est);
@@ -1403,6 +1543,7 @@ void map_gpu_generic_fallback(const Spec& spec,
     TargetCandidate cand;
     cand.sched        = mk_block(std::move(stages));
     cand.cost         = evaluate_gpu_stage(target, gm);
+    cand.metrics = gm;
     cand.cost.stages  = num_stages;
     cand.cost.est_ns += u64(std::llround(double(num_stages > 1 ? num_stages - 1 : 0) * target.launch_us * 1000.0));
     cand.nt           = nt;
@@ -2284,6 +2425,82 @@ void map_cpu_producer_consumer_chain(const Spec& spec,
     }
 }
 
+void atoms_below(const Node& n, std::set<size_t>& vs) {
+    if (n.kind == Sched_ctor::Atom) vs.insert(n.vs.begin(), n.vs.end());
+    for (auto& k : n.kids)
+        atoms_below(*k, vs);
+}
+
+void needs_of(const Spec& spec, size_t v, const std::set<size_t>& made, std::set<size_t>& out) {
+    for (auto& a : spec.vals[v].reads) {
+        if (spec.vals[a.v].input) continue;
+        if (made.contains(a.v))
+            out.insert(a.v);
+        else
+            needs_of(spec, a.v, made, out);
+    }
+}
+
+/// Stage candidates are assembled in output order; a stage must follow the stages that materialize what it reads.
+void order_stages(const Spec& spec, Node& root) {
+    if (root.kind != Sched_ctor::Block) return;
+    for (auto& k : root.kids)
+        if (k->kind == Sched_ctor::Carry || k->kind == Sched_ctor::Lift || k->kind == Sched_ctor::Split) return;
+    size_t n = root.kids.size();
+    std::set<size_t> made;
+    atoms_below(root, made);
+    std::vector<std::set<size_t>> own(n), need(n);
+    for (size_t i = 0; i != n; ++i) {
+        atoms_below(*root.kids[i], own[i]);
+        for (auto v : own[i])
+            needs_of(spec, v, made, need[i]);
+        std::erase_if(need[i], [&](size_t u) { return own[i].contains(u); });
+    }
+    std::vector<size_t> order;
+    std::vector<bool> placed(n, false);
+    while (order.size() != n) {
+        size_t next = n;
+        for (size_t i = 0; i != n && next == n; ++i) {
+            if (placed[i]) continue;
+            bool ready = true;
+            for (size_t j = 0; j != n && ready; ++j)
+                if (!placed[j] && j != i && std::ranges::any_of(need[i], [&](size_t u) { return own[j].contains(u); }))
+                    ready = false;
+            if (ready) next = i;
+        }
+        if (next == n) return;
+        placed[next] = true;
+        order.push_back(next);
+    }
+    std::vector<NodeP> kids;
+    for (auto i : order)
+        kids.push_back(std::move(root.kids[i]));
+    root.kids = std::move(kids);
+}
+
+/// A parallel tile that does not split `v` makes every tile write the same cells, unless a `Keep` inside it holds `v`.
+void check_par_writes(const Spec& spec, const Node& n, std::vector<const Node*>& scopes) {
+    if (n.kind == Sched_ctor::Atom) {
+        for (auto v : n.vs)
+            for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+                if ((*it)->kind == Sched_ctor::Keep) {
+                    if (std::ranges::contains((*it)->vs, v)) break;
+                    continue;
+                }
+                for (auto& t : (*it)->tiles)
+                    if (t.ts.kind == Size_ctor::Lit && t.ts.n < spec.ext[t.d]
+                        && !std::ranges::contains(spec.vals[v].dims, t.d))
+                        throw Violation{std::format("two tiles of a `par` over write v{}", v)};
+            }
+        return;
+    }
+    bool scope = n.kind == Sched_ctor::Keep || (n.kind == Sched_ctor::Over && n.par);
+    if (scope) scopes.push_back(&n);
+    for (auto& k : n.kids)
+        check_par_writes(spec, *k, scopes);
+    if (scope) scopes.pop_back();
+}
+
 } // namespace
 
 // ===========================================================================
@@ -2314,6 +2531,7 @@ NodeP clone_node(const Node& n) {
     out->cuts       = n.cuts;
     out->ts         = n.ts;
     out->depth      = n.depth;
+    out->roles      = n.roles;
     out->tree_merge = n.tree_merge;
     out->kids.reserve(n.kids.size());
     for (const auto& k : n.kids)
@@ -2407,6 +2625,7 @@ NodeP remap_node(const Node& n, const std::vector<size_t>& orig_val, const std::
     out->u          = n.u;
     out->ts         = n.ts;
     out->depth      = n.depth;
+    out->roles      = n.roles;
     out->tree_merge = n.tree_merge;
     for (size_t v : n.vs)
         out->vs.push_back(orig_val[v]);
@@ -2486,7 +2705,7 @@ std::optional<ContractionRole> classify_contraction(const Spec& spec, size_t v) 
     const auto& val = spec.vals[v];
     if (val.input || val.red.size() != 1 || val.comb != COMB_SUM || val.reads.size() != 2 || val.dims.size() < 2)
         return std::nullopt;
-    if (val.op != OP_MUL && !val.fn) return std::nullopt;
+    if (val.fn ? !is_product(val.fn) : val.op != OP_MUL) return std::nullopt;
     size_t k = val.red[0];
 
     std::vector<size_t> ax0, ax1;
@@ -2803,6 +3022,20 @@ std::vector<TargetCandidate> map_region_to_target(const Spec& spec,
 
 bool verify_target_candidate(const Spec& spec, const Options& opts, const TargetSpec& target, TargetCandidate& cand) {
     try {
+        order_stages(spec, *cand.sched);
+        std::vector<const Node*> scopes;
+        check_par_writes(spec, *cand.sched, scopes);
+        u64 work = 0;
+        for (auto& val : spec.vals) {
+            if (val.input) continue;
+            u64 n = 1;
+            for (auto& ds : {val.dims, val.red})
+                for (auto d : ds)
+                    n = n > (u64(1) << 40) / std::max<u64>(1, spec.ext[d]) ? u64(1) << 40 : n * spec.ext[d];
+            work += n;
+        }
+        // The reference interpreter is the only complete check, but it visits every point.
+        if (work <= (u64(1) << 21)) replay(spec, *cand.sched, {});
         u64 lanes    = target.is_gpu ? 1 : std::max<u64>(1, target.simd_lanes);
         auto lowered = ir::lower(spec, *cand.sched, {}, {}, lanes, !target.is_gpu, target);
         u64 elem_b   = (target.is_gpu && opts.gpu_f16) ? 2 : 4;
@@ -2814,8 +3047,27 @@ bool verify_target_candidate(const Spec& spec, const Options& opts, const Target
             if (req_nt > target.max_cta_threads) return false;
             ir::verify(lowered, target, opts.gpu_threads);
             cand.smem_bytes = smem_b;
-            cand.cost.peak  = ceil_div_u64(smem_b, elem_b);
             if (req_nt > cand.nt) cand.nt = req_nt;
+            // Price again from what was lowered: the estimate so far used the mapper's guess of both.
+            u64 decl = ir::declared_nt(lowered, target);
+            u64 nt   = opts.gpu_threads > 0 ? opts.gpu_threads : decl > 0 ? decl : req_nt > 0 ? req_nt : cand.nt;
+            if (cand.metrics && (cand.metrics->smem_bytes != smem_b || cand.metrics->nt != nt)) {
+                auto gm          = *cand.metrics;
+                u64 launches     = cand.cost.stages;
+                u64 old_estimate = evaluate_gpu_stage(target, gm).est_ns;
+                gm.smem_bytes    = smem_b;
+                gm.nt            = nt;
+                gm.warps_per_cta = std::max<u64>(1, nt / std::max<u64>(1, target.warp_size));
+                auto priced      = evaluate_gpu_stage(target, gm);
+                // Keep what the mapper added on top of the stage estimate (launches of further stages).
+                u64 extra         = cand.cost.est_ns > old_estimate ? cand.cost.est_ns - old_estimate : 0;
+                cand.cost         = priced;
+                cand.cost.stages  = launches;
+                cand.cost.est_ns += extra;
+                cand.metrics      = gm;
+            }
+            cand.nt        = nt;
+            cand.cost.peak = ceil_div_u64(smem_b, elem_b);
         } else {
             // Update CPU cost.peak with the REAL lowered on-chip scratch cell count (never fake 0!).
             cand.cost.peak = lowered_scratch_cells(lowered, target, elem_b);

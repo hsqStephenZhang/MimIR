@@ -82,10 +82,12 @@ add_mim_test(mim-sched-test
     SOURCES
         sched.cpp
         fusion.cpp
+        expert.cpp
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/cost.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/fusion.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/target_map.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/elab.cpp>
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/decode.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/math_spec.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/run.cpp>
     PRIVATE

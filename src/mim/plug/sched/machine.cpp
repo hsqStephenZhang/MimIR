@@ -69,6 +69,41 @@ struct Machine {
     Int cta_nt  = 0;
     u64 epoch   = 1;
     bool kernel = false, atom = false, in_async = false, in_thread = false, calm = false, tail = false;
+    /// The element moves of the wide copy atom being executed: (source buffer, source cell, destination buffer,
+    /// destination cell), in program order.
+    struct Move {
+        size_t src, dst;
+        Int from, to;
+    };
+    std::vector<Move>* window = nullptr;
+
+    /// A wide copy atom is emitted as ONE transfer of `tile` consecutive elements from the address of its first
+    /// element move (`sgpu.mim`, `fill_at`).  Its scalar body means the same only if, in this very invocation, it
+    /// moves exactly that window: `tile` elements, cell `j` of the window to cell `j`, both ends aligned.  A layout
+    /// may be a perfectly good bijection and still fail this, e.g. panels narrower than the transfer.
+    void check_copy_window(const AtomSpec& spec, const std::vector<Move>& moves) const {
+        if (moves.empty()) return; // Nothing is moved, so nothing is emitted for this invocation's body.
+        Int tile = 1;
+        for (auto d : spec.tile_shape)
+            tile *= d;
+        Int align = spec.in_contracts.empty() ? 1 : std::max<Int>(1, spec.in_contracts[0].align_elems);
+        auto fail = [&](std::string why) {
+            throw Violation{std::format("`{}` moves {} consecutive elements at once, but its body {}", spec.name, tile,
+                                        why)};
+        };
+        if (Int(moves.size()) != tile) fail(std::format("moves {} elements", moves.size()));
+        auto& m0 = moves.front();
+        if (m0.from % align != 0 || m0.to % align != 0)
+            fail(std::format("starts at cell {} of buffer {} and cell {} of buffer {}, not both multiples of {}",
+                             m0.from, m0.src, m0.to, m0.dst, align));
+        for (Int j = 0; j != tile; ++j) {
+            auto& m = moves[j];
+            if (m.src != m0.src || m.dst != m0.dst || m.from != m0.from + j || m.to != m0.to + j)
+                fail(std::format("moves element {} from cell {} of buffer {} to cell {} of buffer {}, where the "
+                                 "transfer moves cell {} to cell {}",
+                                 j, m.from, m.src, m.to, m.dst, m0.from + j, m0.to + j));
+        }
+    }
 
     void barrier() { ++epoch; }
 
@@ -434,7 +469,7 @@ struct Machine {
                     Int lo = ex(s.lo), hi = ex(s.hi);
                     Int trips = hi > lo ? (hi - lo + s.step - 1) / s.step : 0;
                     std::vector<Int> ks;
-                    if (structural && trips > 0) {
+                    if (structural && trips > 0 && !window) { // A wide copy's window is checked whole, never sampled.
                         if (launch || (kernel && s.at == target.cta_level))
                             ks = structural_steps(trips, 3);
                         else if (kernel && s.at == 0 && s.at_n == 0 && !atom)
@@ -525,12 +560,23 @@ struct Machine {
                     }
                     auto saved       = std::exchange(atom, true);
                     auto saved_async = std::exchange(in_async, spec && spec->is_async);
+                    // Only the asynchronous copy is emitted as one wide transfer; its SIMT fallback runs the body.
+                    bool wide = spec && spec->kind == AtomKind::Copy && spec->is_async;
+                    std::vector<Move> moves;
+                    auto saved_window = std::exchange(window, wide ? &moves : nullptr);
                     run(s.body);
+                    window   = saved_window;
                     in_async = saved_async;
                     atom     = saved;
+                    if (wide) check_copy_window(*spec, moves);
                     break;
                 }
                 case StK::Store: {
+                    if (window) {
+                        if (s.acc || s.val->k != ScK::Load)
+                            throw Violation{"a wide copy atom may only move elements unchanged"};
+                        window->push_back({s.val->buf, s.buf, ex(s.val->idx), ex(s.idx)});
+                    }
                     auto x    = sc(s.val);
                     auto& dst = at(s.buf, s.idx, s.acc, true);
                     if (!structural) dst = s.acc ? combine(s.comb, dst, x) : x;
@@ -1081,9 +1127,59 @@ run(const Spec& spec, const Prog& prog, const std::vector<std::vector<double>>& 
     return res;
 }
 
+namespace {
+
+/// The placement `plan_smem` left in `prog` must keep apart every two shared buffers of a CTA scope that the
+/// planner itself does not consider disjoint in time. `Machine` tracks buffers by id, so without this a wrong
+/// offset is invisible to `verify`.
+void check_smem_layout(const Prog& prog,
+                       const std::vector<Stmt>& ss,
+                       const TargetSpec& target,
+                       bool in_cta,
+                       bool in_thread) {
+    for (const auto& s : ss) {
+        if (s.k != StK::For) {
+            if (!s.body.empty()) check_smem_layout(prog, s.body, target, in_cta, in_thread);
+            continue;
+        }
+        bool next_cta = in_cta || (s.par && s.at == target.cta_level && s.at_n > 0);
+        bool next_thr = in_thread || (s.at == target.thread_level && s.at_n > 0);
+        if (next_cta && !next_thr && !s.allocs.empty()) {
+            std::unordered_set<size_t> smem_set;
+            for (auto b : s.allocs)
+                if (prog.bufs[b].own == 0) smem_set.insert(b);
+            std::vector<SmemBufInfo> infos;
+            for (auto b : s.allocs) {
+                if (!smem_set.contains(b)) continue;
+                SmemBufInfo info;
+                info.buf           = b;
+                info.elem_bytes    = mma_read_buf(b, s.body, target) ? 2 : 4;
+                info.depth         = ring_depth_buf(b, s.body, smem_set, target);
+                info.twin          = is_twin_buf(b, s.body, smem_set, target);
+                info.aligned_bytes = align16(info.depth * u64(std::max<Int>(1, prog.bufs[b].cells)) * info.elem_bytes);
+                infos.push_back(info);
+            }
+            for (size_t i = 0; i != infos.size(); ++i)
+                for (size_t j = i + 1; j != infos.size(); ++j) {
+                    const auto &a = prog.bufs[infos[i].buf], &b = prog.bufs[infos[j].buf];
+                    if (a.smem_leader != b.smem_leader) continue;
+                    u64 a0 = u64(a.smem_off), b0 = u64(b.smem_off);
+                    if (a0 + infos[i].aligned_bytes <= b0 || b0 + infos[j].aligned_bytes <= a0) continue;
+                    if (!buffers_disjoint_in(infos[i], infos[j], prog, s.body, smem_set, target))
+                        throw Violation{std::format("shared buffers b{} and b{} overlap in the arena of b{} while both are live",
+                                                    infos[i].buf, infos[j].buf, a.smem_leader)};
+                }
+        }
+        check_smem_layout(prog, s.body, target, next_cta, next_thr);
+    }
+}
+
+} // namespace
+
 void verify(const Prog& prog, const TargetSpec& target, u64 override_nt) {
     if (!has_gpu_launch(prog.body, target)) return;
     check_cta_resources(prog, target, override_nt);
+    check_smem_layout(prog, prog.body, target, false, false);
     Machine m{prog, target, true, override_nt, std::vector<Int>(prog.vars), {}};
     for (size_t b = 0; b != prog.bufs.size(); ++b)
         if (prog.bufs[b].own > 0) m.held[b].assign(size_t(prog.bufs[b].cells), Team{});
@@ -1109,6 +1205,189 @@ u64 declared_nt(const Prog& prog, const TargetSpec& target) {
     u64 nt = 0;
     find_declared_nt(prog.body, target, nt);
     return nt;
+}
+
+namespace {
+
+void collect_rings(const Prog& prog,
+                   const std::vector<Stmt>& ss,
+                   const TargetSpec& target,
+                   bool in_cta,
+                   bool in_thread,
+                   std::unordered_set<size_t> smem_set,
+                   std::unordered_map<size_t, u64> elem_bytes,
+                   std::vector<RingSkeleton>& out) {
+    for (const auto& s : ss) {
+        if (s.k != StK::For) {
+            if (!s.body.empty()) collect_rings(prog, s.body, target, in_cta, in_thread, smem_set, elem_bytes, out);
+            continue;
+        }
+        bool next_cta = in_cta || (s.par && s.at == target.cta_level && s.at_n > 0);
+        bool next_thr = in_thread || (s.at == target.thread_level && s.at_n > 0);
+        auto set      = smem_set;
+        auto elem     = elem_bytes;
+        // The same scopes `plan_cta_scope_smem` plans, with the element width it assumes.
+        if (next_cta && !next_thr)
+            for (auto b : s.allocs)
+                if (prog.bufs[b].own == 0) {
+                    set.insert(b);
+                    elem[b] = mma_read_buf(b, s.body, target) ? 2 : 4;
+                }
+        if (s.at_n == 0 && s.ahead >= 2) {
+            size_t na   = async_fills_count(s.body, set, target);
+            bool twin   = na == 0;
+            if (twin) na = plain_fills_count(s.body, set, target);
+            if (na > 0) {
+                RingSkeleton ring;
+                ring.twin  = twin;
+                ring.ahead = s.ahead;
+                if (s.lo && s.hi && s.lo->k == ExK::Const && s.hi->k == ExK::Const && s.step > 0)
+                    ring.trips = u64(std::max<Int>(0, (s.hi->c - s.lo->c + s.step - 1) / s.step));
+                for (auto b : set) {
+                    RingSlot slot{b, prog.bufs[b].smem_leader, u64(prog.bufs[b].smem_off),
+                                  u64(std::max<Int>(1, prog.bufs[b].cells)) * elem[b]};
+                    bool filled = false;
+                    for (size_t i = 0; i != na; ++i)
+                        filled |= stmts_stores_buf(b, s.body[i].body);
+                    if (filled)
+                        ring.fills.push_back(slot);
+                    else if (stmts_reads_buf(b, s.body) || stmts_stores_buf(b, s.body))
+                        ring.others.push_back(slot);
+                }
+                auto by_buf = [](const RingSlot& a, const RingSlot& b) { return a.buf < b.buf; };
+                std::ranges::sort(ring.fills, by_buf);
+                std::ranges::sort(ring.others, by_buf);
+                out.push_back(std::move(ring));
+            }
+        }
+        collect_rings(prog, s.body, target, next_cta, next_thr, std::move(set), std::move(elem), out);
+    }
+}
+
+} // namespace
+
+namespace {
+
+void collect_scopes(const Prog& prog,
+                    const std::vector<Stmt>& ss,
+                    const TargetSpec& target,
+                    bool in_cta,
+                    bool in_thread,
+                    std::vector<SmemScope>& out) {
+    for (const auto& s : ss) {
+        if (s.k != StK::For) {
+            if (!s.body.empty()) collect_scopes(prog, s.body, target, in_cta, in_thread, out);
+            continue;
+        }
+        bool next_cta = in_cta || (s.par && s.at == target.cta_level && s.at_n > 0);
+        bool next_thr = in_thread || (s.at == target.thread_level && s.at_n > 0);
+        if (next_cta && !next_thr && !s.allocs.empty()) {
+            std::unordered_set<size_t> smem_set;
+            for (auto b : s.allocs)
+                if (prog.bufs[b].own == 0) smem_set.insert(b);
+            SmemScope scope;
+            // The timeline `plan_cta_scope_smem` reasons over: it looks inside an inner CTA loop and inside a
+            // sequential loop whose body ends with a barrier (`buffers_disjoint_in`).
+            std::vector<const Stmt*> line;
+            auto flatten = [&](auto& self, const std::vector<Stmt>& body) -> void {
+                for (const auto& sub : body) {
+                    bool inner_cta = sub.k == StK::For && sub.at == target.cta_level && sub.at_n > 0;
+                    bool seq_cta   = sub.k == StK::For && !sub.par && sub.at_n == 0 && sub.ahead < 2 && !sub.body.empty()
+                                  && ends_with_cta_barrier(sub.body, sub.body.size() - 1, smem_set, target);
+                    if (inner_cta || seq_cta)
+                        self(self, sub.body);
+                    else
+                        line.push_back(&sub);
+                }
+            };
+            flatten(flatten, s.body);
+            scope.stmts = line.size();
+            // Arena sizes, then one base per arena in the order of the leaders.
+            std::map<size_t, u64> arena;
+            auto bytes_of = [&](size_t b) {
+                u64 elem  = mma_read_buf(b, s.body, target) ? 2 : 4;
+                u64 depth = ring_depth_buf(b, s.body, smem_set, target);
+                return align16(depth * u64(std::max<Int>(1, prog.bufs[b].cells)) * elem);
+            };
+            for (auto b : s.allocs)
+                if (smem_set.contains(b)) {
+                    auto& a = arena[prog.bufs[b].smem_leader];
+                    a       = std::max(a, u64(prog.bufs[b].smem_off) + bytes_of(b));
+                }
+            std::map<size_t, u64> base;
+            for (auto [leader, bytes] : arena) {
+                base[leader] = scope.planned;
+                scope.planned += align16(bytes);
+            }
+            for (auto b : s.allocs) {
+                if (!smem_set.contains(b)) continue;
+                SmemScopeBuf sb{b, base[prog.bufs[b].smem_leader] + u64(prog.bufs[b].smem_off), bytes_of(b), line.size(), 0};
+                for (size_t i = 0; i != line.size(); ++i) {
+                    std::unordered_set<size_t> t;
+                    stmt_collect_touches(*line[i], t);
+                    if (t.contains(b)) {
+                        sb.first = std::min(sb.first, i);
+                        sb.last  = i;
+                    }
+                }
+                if (sb.first != line.size()) scope.bufs.push_back(sb);
+            }
+            if (!scope.bufs.empty()) out.push_back(std::move(scope));
+        }
+        collect_scopes(prog, s.body, target, next_cta, next_thr, out);
+    }
+}
+
+} // namespace
+
+std::vector<SmemScope> smem_scopes(const Prog& prog, const TargetSpec& target) {
+    std::vector<SmemScope> out;
+    collect_scopes(prog, prog.body, target, false, false, out);
+    return out;
+}
+
+namespace {
+
+void collect_scratch(const Prog& prog, const std::vector<size_t>& allocs, const std::vector<Stmt>& body,
+                     std::vector<SmemScope>& out) {
+    if (!allocs.empty()) {
+        SmemScope scope;
+        scope.stmts = body.size();
+        for (auto b : allocs) {
+            SmemScopeBuf sb{b, scope.planned, u64(std::max<Int>(1, prog.bufs[b].cells)) * 4, body.size(), 0};
+            scope.planned += sb.bytes;
+            for (size_t i = 0; i != body.size(); ++i) {
+                std::unordered_set<size_t> t;
+                stmt_collect_touches(body[i], t);
+                if (t.contains(b)) {
+                    sb.first = std::min(sb.first, i);
+                    sb.last  = i;
+                }
+            }
+            if (sb.first != body.size()) scope.bufs.push_back(sb);
+        }
+        if (!scope.bufs.empty()) out.push_back(std::move(scope));
+    }
+    for (const auto& s : body) {
+        if (s.k == StK::For)
+            collect_scratch(prog, s.allocs, s.body, out);
+        else if (!s.body.empty())
+            collect_scratch(prog, {}, s.body, out);
+    }
+}
+
+} // namespace
+
+std::vector<SmemScope> scratch_scopes(const Prog& prog) {
+    std::vector<SmemScope> out;
+    collect_scratch(prog, prog.allocs, prog.body, out);
+    return out;
+}
+
+std::vector<RingSkeleton> ring_skeletons(const Prog& prog, const TargetSpec& target) {
+    std::vector<RingSkeleton> out;
+    collect_rings(prog, prog.body, target, false, false, {}, {}, out);
+    return out;
 }
 
 u64 required_nt(const Prog& prog) {

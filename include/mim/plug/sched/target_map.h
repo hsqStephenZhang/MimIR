@@ -109,6 +109,9 @@ struct TargetCandidate {
     u64 nt         = 1;
     u64 smem_bytes = 0;
     u64 bucket_key = 0; ///< Diversity bucket key: `(stages, primary_atom, has_lift, scratch_tier)`.
+    /// The metrics `cost` was priced from, kept so that verification can price the candidate again
+    /// with the shared memory and the thread count the lowered program really has.
+    std::optional<GpuStageMetrics> metrics{};
 };
 
 /// Map a single fused region (`spec`) to target-specific candidate schedules using `TargetSpec` data

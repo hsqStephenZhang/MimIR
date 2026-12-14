@@ -404,7 +404,8 @@ private:
         const auto& s1 = spec_.vals[vs[0]];
         const auto& s2 = spec_.vals[vs[1]];
         if (s1.input || s2.input || s1.fn || s2.fn || s1.op != 0 || s2.op != 11 || s1.comb != 0 || s2.comb != 0
-            || s1.dims != s2.dims || s1.red != s2.red || s1.reads[0].v != s2.reads[0].v)
+            || s1.dims != s2.dims || s1.red != s2.red || s1.reads.empty() || s2.reads.empty()
+            || s1.reads[0] != s2.reads[0])
             throw Violation{std::format("`welford` does not match v{} and v{}", vs[0], vs[1])};
     }
 

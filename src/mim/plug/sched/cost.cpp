@@ -46,20 +46,32 @@ std::pair<u64, u64> physical_access_bytes(const Spec& spec,
     if (access.idx.empty()) return {elem_bytes, sector_bytes};
 
     // Collect source footprint per coordinate axis to compute unique accessed box and inner contiguity.
+    // `coord_spans` is the extent of the bounding box per source coordinate; `coord_uniq` bounds the distinct
+    // coordinates actually visited (a strided `X[2*i]` over 32 iterations spans 63 cells but touches 32).
     std::vector<u64> coord_spans(access.idx.size(), 1);
+    std::vector<u64> coord_uniq(access.idx.size(), 1);
+    Int inner_lo = 0;
     for (size_t i = 0; i < access.idx.size(); ++i) {
         const auto& cut = access.idx[i];
         Int lo = Int(cut.shift), hi = Int(cut.shift);
+        u64 visits = 1;
         for (const auto& t : cut.terms) {
             Int rlo = tile_ranges[t.d].lo;
             Int rhi = std::max(rlo, tile_ranges[t.d].hi - 1);
             lo += Int(t.c) * rlo;
             hi += Int(t.c) * rhi;
+            if (t.c != 0) visits *= u64(std::max<Int>(1, tile_ranges[t.d].size()));
         }
         Int den        = std::max<Int>(1, Int(cut.den));
         Int span_elems = (hi / den) - (lo / den) + 1;
         coord_spans[i] = u64(std::max<Int>(1, span_elems));
+        coord_uniq[i]  = std::min(coord_spans[i], visits);
+        if (i + 1 == access.idx.size()) inner_lo = lo / den;
     }
+    // Sectors a run of `bytes` touches when it starts `inner_lo` elements into a row whose base is sector-aligned.
+    // A run that starts 4 bytes into a 32-byte sector and is 32 bytes long touches two sectors, not one.
+    u64 lead_bytes  = (u64(std::max<Int>(0, inner_lo)) * elem_bytes) % sector_bytes;
+    auto run_sector = [&](u64 bytes) { return ceil_div_u64(lead_bytes + bytes, sector_bytes); };
 
     // Identify the innermost varying axis of the consumer (last non-unit axis in `dims`, or `red` if all dims are 1).
     std::optional<size_t> inner_iter_ax;
@@ -78,15 +90,15 @@ std::pair<u64, u64> physical_access_bytes(const Spec& spec,
 
     // Unique logical footprint elements in the source box.
     u64 unique_elems = 1;
-    for (u64 sp : coord_spans)
+    for (u64 sp : coord_uniq)
         unique_elems *= sp;
     u64 logical_b = unique_elems * elem_bytes;
 
     // Inspect how the consumer's innermost varying axis maps onto the source tensor's innermost coordinate.
     const auto& last_cut = access.idx.back();
     u64 outer_lines      = 1;
-    for (size_t i = 0; i + 1 < coord_spans.size(); ++i)
-        outer_lines *= coord_spans[i];
+    for (size_t i = 0; i + 1 < coord_uniq.size(); ++i)
+        outer_lines *= coord_uniq[i];
 
     // Check if the innermost coordinate varies with stride `c` along `inner_iter_ax`.
     Int inner_coeff = 0;
@@ -108,7 +120,7 @@ std::pair<u64, u64> physical_access_bytes(const Spec& spec,
         // Coalesced unit-stride access along innermost source dimension:
         // each contiguous run touches `ceil(run * elem_bytes / sector_bytes)` sectors.
         u64 run_bytes = coord_spans.back() * elem_bytes;
-        phys_b        = outer_lines * ceil_div_u64(run_bytes, sector_bytes) * sector_bytes;
+        phys_b        = outer_lines * run_sector(run_bytes) * sector_bytes;
     } else if (inner_coeff > 1 && !varies_outer_coord) {
         // Strided access along innermost dimension (e.g. `X[2*i]`):
         // if stride < sector, packed into span sectors; otherwise every element triggers a distinct sector.
@@ -118,7 +130,7 @@ std::pair<u64, u64> physical_access_bytes(const Spec& spec,
             phys_b    = outer_lines * steps * sector_bytes;
         } else {
             u64 span_bytes = coord_spans.back() * elem_bytes;
-            phys_b         = outer_lines * ceil_div_u64(span_bytes, sector_bytes) * sector_bytes;
+            phys_b         = outer_lines * run_sector(span_bytes) * sector_bytes;
         }
     } else if (varies_outer_coord && inner_coeff == 0) {
         // Transposed / column-major access on row-major storage:

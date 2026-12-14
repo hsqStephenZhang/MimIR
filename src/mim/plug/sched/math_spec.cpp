@@ -708,6 +708,20 @@ double eval_scalar(const Def* fn, const std::vector<double>& r, MathSpec spec) {
     return eval_scalar_impl(lam->body(), lam, r, spec);
 }
 
+bool is_product(const Def* fn) {
+    auto lam = fn ? fn->isa_mut<Lam>() : nullptr;
+    if (!lam || !lam->is_set()) return false;
+    auto mul = Axm::isa<math::arith>(lam->body());
+    if (!mul || mul.id() != math::arith::mul) return false;
+    auto operand = [&](const Def* d) -> std::optional<u64> {
+        if (auto ex = d->isa<Extract>(); ex && ex->tuple() == lam->var()) return Lit::isa(ex->index());
+        return std::nullopt;
+    };
+    auto [x, y] = mul->args<2>();
+    auto i = operand(x), j = operand(y);
+    return i && j && ((*i == 0 && *j == 1) || (*i == 1 && *j == 0));
+}
+
 const Def* rewrite_fn(World& w, const Def* fn, MathSpec spec) {
     auto lam = fn->isa_mut<Lam>();
     if (!lam || !lam->is_set()) return fn;

@@ -125,6 +125,48 @@ void verify(const Prog& prog, const TargetSpec& target = sm80_target(), u64 over
 /// Returns the explicit CTA thread count declared in `prog` (`0` if `auto` or no GPU kernel launch).
 u64 declared_nt(const Prog& prog, const TargetSpec& target = sm80_target());
 
+/// One shared-memory buffer as the emitter addresses it: `bytes` from `off` in the arena of `leader`.
+struct RingSlot {
+    size_t buf = 0, leader = 0;
+    u64 off = 0, bytes = 0;
+};
+
+/// The `cp.async` ring `sgpu.mim` emits for one pipelined loop (`prefetch_ring`), after `plan_smem`:
+/// `ahead` slots of `bytes` each per filled buffer, tile `t` in slot `t % ahead`.
+/// `others` are the remaining shared buffers the loop touches, which the ring must not overwrite.
+struct RingSkeleton {
+    /// Whether the fills are synchronous stores into twin buffers (`prefetch2`) instead of `cp.async` copies.
+    bool twin = false;
+    u64 ahead = 0;
+    /// The trip count if it is a constant.
+    std::optional<u64> trips;
+    std::vector<RingSlot> fills, others;
+};
+
+/// One shared buffer of a CTA scope after `plan_smem`: its bytes at `off` (scope-absolute, the arenas laid out one
+/// after another) and the first and last statement of the scope that touches it.
+struct SmemScopeBuf {
+    size_t buf = 0;
+    u64 off = 0, bytes = 0;
+    size_t first = 0, last = 0;
+};
+
+/// The shared buffers of one CTA scope, for measuring what a boundary between two of its statements has to record.
+struct SmemScope {
+    size_t stmts = 0;
+    u64 planned  = 0;
+    std::vector<SmemScopeBuf> bufs;
+};
+
+std::vector<SmemScope> smem_scopes(const Prog& prog, const TargetSpec& target = sm80_target());
+
+/// The same for a CPU program: the scratch buffers each loop owns, over the statements of its body.
+/// The CPU back end gives every buffer its own allocation, so `off` is the running sum in allocation order.
+std::vector<SmemScope> scratch_scopes(const Prog& prog);
+
+/// The rings of `prog`, for a check of the emitted protocol that is independent of `verify`.
+std::vector<RingSkeleton> ring_skeletons(const Prog& prog, const TargetSpec& target = sm80_target());
+
 /// Returns the minimum CTA thread count required by all register-distributed buffers in `prog` (`0` if none).
 u64 required_nt(const Prog& prog);
 

@@ -1298,7 +1298,10 @@ private:
     void exec(const Node& n, const SRs& r) {
         switch (n.kind) {
             case Sched_ctor::Block: block(n.kids, r); break;
-            case Sched_ctor::Over: tiles(n, 0, r); break;
+            case Sched_ctor::Over:
+                if (n.roles) throw Violation{"the roles of a `Pipeline` are not lowered"};
+                tiles(n, 0, r);
+                break;
             case Sched_ctor::Peel: peel(n, r); break;
             case Sched_ctor::Keep:
                 blocks_.emplace_back();
@@ -1438,7 +1441,21 @@ private:
             if (val.dims.size() < 2 || val.red.size() != 1)
                 throw Violation{std::format("`{}` requires a 2D+ matrix reduction (got {} dims, {} reds)", spec.name,
                                             val.dims.size(), val.red.size())};
+            // The instruction multiplies and adds whatever the specification says, so the specification has to say so.
+            // This also covers a hand-written `sched.atom`, which no classifier has seen.
+            if (val.comb != 0 || val.reads.size() != 2 || (val.fn ? !is_product(val.fn) : val.op != 1))
+                throw Violation{std::format("`{}` computes a sum of products, which v{} is not", spec.name, v)};
             size_t lead = val.dims.size() - 2;
+            // Operand 0 is the instruction's A (rows along M), operand 1 its B (columns along N).
+            // The emitter takes them in this order, so a contraction written as `B · A` is not this instruction.
+            auto indexes = [&](const Access& a, size_t d) {
+                return std::ranges::any_of(a.idx, [&](const Cut& c) {
+                    return std::ranges::any_of(c.terms, [&](const auto& t) { return t.d == d && t.c != 0; });
+                });
+            };
+            if (!indexes(val.reads[0], val.dims[lead]) || !indexes(val.reads[1], val.dims[lead + 1])
+                || indexes(val.reads[0], val.dims[lead + 1]) || indexes(val.reads[1], val.dims[lead]))
+                throw Violation{std::format("`{}` takes the operands of v{} as (A along M, B along N)", spec.name, v)};
             for (size_t i = 0; i != lead; ++i)
                 if (!r[val.dims[i]].size || *r[val.dims[i]].size != 1)
                     throw Violation{std::format("`{}` requires unit batch extent along leading dim {}", spec.name, i)};

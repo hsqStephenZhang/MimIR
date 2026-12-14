@@ -145,6 +145,7 @@ NodeP node(const Def* d) {
         case Sched_ctor::Pipeline: {
             res->kind  = Sched_ctor::Over;
             res->depth = size(f(7, 2));
+            res->roles = nat(f(7, 5));
             res->tiles.push_back({nat(f(7, 0)), size(f(7, 1))});
             auto block  = std::make_unique<Node>();
             block->kind = Sched_ctor::Block;

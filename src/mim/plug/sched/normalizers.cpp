@@ -251,6 +251,7 @@ static const Def* fusion_impl(const Def* type, const Def* c, const Def* arg, boo
             opts.gpu_f16     = driver.arg_nat("sched", "f16").value_or(0) != 0;
             opts.gpu_threads = driver.arg_nat("sched", "threads").value_or(0);
             opts.allow_lift  = ms != MathSpec::Strict;
+            opts.allow_split = ms != MathSpec::Strict;
         } else {
             auto lay_opt = driver.arg_nat("sched", "layout");
             bool enable_cpu_layout = lay_opt ? (*lay_opt != 0) : !indexed;

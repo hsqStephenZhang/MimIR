@@ -68,6 +68,9 @@ double eval_comb(u64 comb, double a, double b, MathSpec spec = MathSpec::Torch);
 double eval_scalar(const Def* fn, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
 const Def* rewrite_fn(World& w, const Def* fn, MathSpec spec = MathSpec::Torch);
 bool can_vectorize_fn(const Def* fn);
+/// Whether `fn` is structurally `math.arith.mul` of its operands 0 and 1 (in either order), and nothing else.
+/// Sampling `fn` at finitely many points cannot establish this: a polynomial may vanish on every sample.
+bool is_product(const Def* fn);
 const Def* rewrite_fn_reg(World& w, const Def* fn, MathSpec spec, nat_t lanes);
 
 } // namespace mim::plug::sched

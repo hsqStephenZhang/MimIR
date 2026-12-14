@@ -19,12 +19,16 @@ struct Size {
 struct Term {
     size_t d = 0;
     u64 c    = 0;
+
+    bool operator==(const Term&) const = default;
 };
 
 /// `⌊(Σ c·x + shift) / den⌋`.
 struct Cut {
     std::vector<Term> terms;
     u64 shift = 0, den = 1;
+
+    bool operator==(const Cut&) const = default;
 };
 
 struct Tile {
@@ -57,6 +61,8 @@ struct Node {
     Size u;
     std::vector<Cut> cuts;
     Size ts, depth;
+    /// The number of roles of a `Pipeline`; no lowering realizes them yet.
+    size_t roles = 0;
     /// Internal Split variant for schedules that permit reassociating the lane merge.
     bool tree_merge = false;
 };
@@ -77,6 +83,9 @@ struct Access {
     std::vector<Cut> idx;
     std::vector<u64> off;
     bool pad = false;
+
+    /// Syntactic equality: the same cells of the same value, written the same way.
+    bool operator==(const Access&) const = default;
 };
 
 struct Val {

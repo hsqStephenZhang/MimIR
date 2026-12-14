@@ -26,13 +26,18 @@ struct Cost {
 
     bool operator==(const Cost&) const = default;
 
+    /// A physically priced cost (`est_ns > 0`).
+    bool priced() const { return est_ns > 0; }
+
+    /// A strict weak order: every priced cost precedes every unpriced one, and each class uses its own key.
+    /// Choosing the key by the pair instead (the physical key only when both are priced) is not transitive.
     std::strong_ordering operator<=>(const Cost& o) const {
-        if (est_ns > 0 && o.est_ns > 0) {
+        if (priced() != o.priced()) return priced() ? std::strong_ordering::less : std::strong_ordering::greater;
+        if (priced())
             return std::tie(est_ns, phys_traffic, steps, traffic, peak, stages)
                <=> std::tie(o.est_ns, o.phys_traffic, o.steps, o.traffic, o.peak, o.stages);
-        }
-        return std::tie(steps, traffic, peak, stages, phys_traffic, est_ns)
-           <=> std::tie(o.steps, o.traffic, o.peak, o.stages, o.phys_traffic, o.est_ns);
+        return std::tie(steps, traffic, peak, stages, phys_traffic)
+           <=> std::tie(o.steps, o.traffic, o.peak, o.stages, o.phys_traffic);
     }
 };
 

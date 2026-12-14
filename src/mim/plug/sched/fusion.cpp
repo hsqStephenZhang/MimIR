@@ -7,12 +7,14 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
 
 #include "mim/plug/sched/cost.h"
 #include "mim/plug/sched/prog.h"
+#include "mim/plug/sched/run.h"
 #include "mim/plug/sched/target_map.h"
 
 namespace mim::plug::sched::ir::fusion {
@@ -41,6 +43,117 @@ NodeP atom(size_t v) {
     auto n = node(Sched_ctor::Atom);
     n->vs  = {v};
     return n;
+}
+
+constexpr u64 LAW_WELFORD = 4;
+
+/// The pair `welford` lifts: a sum and a sum of squares centered on a value read in place of the mean.
+/// Both must read the same cells: on a square input, a row sum and a column sum of squares read the same value `v`
+/// through different accesses and are not moments of one sample.
+bool moments(const Spec& s, size_t a, size_t b) {
+    const auto& s1 = s.vals[a];
+    const auto& s2 = s.vals[b];
+    return !s1.input && !s2.input && !s1.fn && !s2.fn && s1.op == 0 && s2.op == 11 && s1.comb == 0 && s2.comb == 0
+        && s1.red.size() == 1 && s1.dims == s2.dims && s1.red == s2.red && s1.reads.size() == 1
+        && s2.reads.size() == 2 && s1.reads[0] == s2.reads[0];
+}
+
+std::optional<size_t> kept_atom(const Node& n) {
+    if (n.kind == Sched_ctor::Keep && n.vs.size() == 1 && n.kids.size() == 1 && n.kids[0]->kind == Sched_ctor::Atom
+        && n.kids[0]->vs == n.vs)
+        return n.vs[0];
+    return std::nullopt;
+}
+
+/// Fuses the two passes of a kept sum and sum of squares into one `welford` pass over their reduction axis.
+/// Returns the rewritten pair and the chunk width of its carry, if any.
+std::optional<std::tuple<size_t, size_t, u64>> one_pass(const Spec& s, Node& n) {
+    if (n.kind == Sched_ctor::Block)
+        for (size_t i = 0; i != n.kids.size(); ++i)
+            for (size_t j = i + 1; j != n.kids.size(); ++j) {
+                auto a = kept_atom(*n.kids[i]), b = kept_atom(*n.kids[j]);
+                if (!a || !b || !moments(s, *a, *b)) continue;
+                auto c     = s.vals[*a].red[0];
+                auto carry = [&] {
+                    auto n      = node(Sched_ctor::Carry);
+                    n->vs       = {*a, *b};
+                    n->mem      = 0;
+                    n->axis     = c;
+                    n->has_axis = true;
+                    return n;
+                };
+                // Each chunk needs its own carry: the deviations of a chunk are centered on that chunk's mean.
+                u64 tc = 1;
+                for (u64 t : {16, 8, 4, 2})
+                    if (t < s.ext[c] && s.ext[c] % t == 0) {
+                        tc = t;
+                        break;
+                    }
+                auto body = node(Sched_ctor::Block);
+                body->kids.push_back(carry());
+                body->kids.push_back(atom(*a));
+                body->kids.push_back(atom(*b));
+                auto step = node(Sched_ctor::Over);
+                step->tiles.push_back({c, {Size_ctor::Lit, tc, 0}});
+                step->kids.push_back(std::move(body));
+                auto lift      = node(Sched_ctor::Lift);
+                lift->vs       = {*a, *b};
+                lift->law      = LAW_WELFORD;
+                lift->axis     = c;
+                lift->has_axis = true;
+                auto pass      = node(Sched_ctor::Block);
+                pass->kids.push_back(std::move(lift));
+                pass->kids.push_back(carry());
+                pass->kids.push_back(std::move(step));
+                n.kids[i] = std::move(pass);
+                n.kids.erase(n.kids.begin() + ptrdiff_t(j));
+                return std::tuple{*a, *b, tc};
+            }
+    for (auto& k : n.kids)
+        if (auto pair = one_pass(s, *k)) return pair;
+    return std::nullopt;
+}
+
+/// Adds the `welford` variant of each plan whose two statistics passes it can fuse, if the reference interpreter accepts it.
+void add_welford_plans(const Spec& s, Result& res) {
+    u64 work = 0;
+    for (const auto& val : s.vals) {
+        u64 n = 1;
+        for (auto& ds : {val.dims, val.red})
+            for (auto d : ds)
+                n = std::min<u64>(n * std::max<u64>(1, s.ext[d]), u64(1) << 40);
+        work += val.input ? 0 : n;
+    }
+    // Only plans the reference interpreter can afford to check are offered.
+    if (work > (u64(1) << 21)) return;
+    std::vector<Plan> extra;
+    for (const auto& p : res.plans) {
+        auto root = p.schedule();
+        auto pair = one_pass(s, *root);
+        if (!pair) continue;
+        try {
+            replay(s, *root, {});
+        } catch (const Violation&) { continue; }
+        Plan q;
+        q.cost            = p.cost;
+        q.target_schedule = std::shared_ptr<const Node>(std::move(root));
+        // Only the rewritten pair changes: its second pass over the input disappears, and each chunk pays for the
+        // carried pair and for the merge of Chan et al. (a count, a mean and a sum of squares per output cell).
+        auto [sum_v, ss_v, tc] = *pair;
+        const auto& ss         = s.vals[ss_v];
+        u64 out = 1, red = 1;
+        for (auto d : ss.dims)
+            out *= s.ext[d];
+        for (auto d : ss.red)
+            red *= s.ext[d];
+        u64 saved  = out * red;
+        u64 merges = out * (red / std::max<u64>(1, tc)) * 3;
+        q.cost.traffic = (q.cost.traffic > saved ? q.cost.traffic - saved : 0) + merges;
+        q.cost.steps += merges;
+        extra.push_back(std::move(q));
+    }
+    for (auto& q : extra)
+        res.plans.push_back(std::move(q));
 }
 
 NodeP reduction(NodeP body, const std::vector<size_t>& roots, Tile chunk, u64 lanes, bool tree_merge) {
@@ -1433,7 +1546,9 @@ Result search(const Spec& s, const Options& options) {
     if (options.cpu_layout)
         return search_target_graph(s, options, cpu_target(options.simd ? options.simd : 8, options.cpu_cores),
                                    std::move(full), outs_mask);
-    return run_logical_search(s, options, std::move(full), outs_mask);
+    auto res = run_logical_search(s, options, std::move(full), outs_mask);
+    if (options.allow_lift) add_welford_plans(s, res);
+    return res;
 }
 
 } // namespace mim::plug::sched::ir::fusion

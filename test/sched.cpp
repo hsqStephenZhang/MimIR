@@ -1429,12 +1429,23 @@ TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Le
         //     while explicit Sync makes 72 pass and synchronous 73 allows same-thread read without barrier.
         auto make_async_prog = [&](u64 copy_atom, bool insert_sync, bool overwrite_instead_of_read) {
             Prog p;
-            p.vars = 2;
-            p.bufs = {{4, 0}, {4, 1}, {4, std::nullopt}}; // 0=in, 1=out, 2=smem
+            // Each thread moves one whole 16-byte window of 8 elements, as the emitted `cp.async` does.
+            p.vars = 3;
+            p.bufs = {{32, 0}, {32, 1}, {32, std::nullopt}}; // 0=in, 1=out, 2=smem
+            auto cell = [&] { return ex_add(ex_mul(ex_v(1), 8), ex_v(2)); };
+            auto row  = [&](Stmt st) {
+                Stmt f;
+                f.k    = StK::For;
+                f.var  = 2;
+                f.lo   = ex_c(0);
+                f.hi   = ex_c(8);
+                f.body = {std::move(st)};
+                return f;
+            };
             Stmt cp_atom;
             cp_atom.k    = StK::Atom;
             cp_atom.at   = copy_atom;
-            cp_atom.body = {st_store(2, ex_v(1), sc_ld(0, ex_v(1)))};
+            cp_atom.body = {row(st_store(2, cell(), sc_ld(0, cell())))};
             Stmt fill_loop;
             fill_loop.k       = StK::For;
             fill_loop.var     = 1;
@@ -1453,8 +1464,8 @@ TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Le
             use_loop.at      = 2;
             use_loop.at_n    = 1;
             use_loop.no_sync = true;
-            use_loop.body    = {overwrite_instead_of_read ? st_store(2, ex_v(1), sc_ld(0, ex_v(1)))
-                                                          : st_store(1, ex_v(1), sc_ld(2, ex_v(1)))};
+            use_loop.body    = {row(overwrite_instead_of_read ? st_store(2, cell(), sc_ld(0, cell()))
+                                                              : st_store(1, cell(), sc_ld(2, cell())))};
 
             Stmt cta;
             cta.k = StK::For; cta.var = 0; cta.lo = ex_c(0); cta.hi = ex_c(1);
@@ -1469,8 +1480,10 @@ TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Le
             p.body = {std::move(cta)};
             return p;
         };
-        Spec s4{{4}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
-        std::vector<std::vector<double>> vals4{{10, 20, 30, 40}, {}};
+        Spec s4{{32}, {input({0}), compute({0}, 0, {{0, {ax(0)}}})}, {1}};
+        std::vector<std::vector<double>> vals4{{}, {}};
+        for (int i = 0; i != 32; ++i)
+            vals4[0].push_back(10.0 * (i + 1));
 
         // Async 72 without wait/sync: same-thread read caught!
         CHECK_THROWS_AS(verify(make_async_prog(72, false, false)), Violation);
@@ -1481,11 +1494,19 @@ TEST_CASE("sched contracts: AtomSpec validation, mutation, custom target, and Le
         // Async 72 WITH Sync: passes with exact values!
         CHECK_NOTHROW(verify(make_async_prog(72, true, false)));
         auto sync_out = run(s4, make_async_prog(72, true, false), vals4)[1];
-        CHECK(sync_out == std::vector<double>{10, 20, 30, 40});
+        CHECK(sync_out == vals4[0]);
+        // A body that moves a single element per call is not what one 16-byte transfer does.
+        {
+            auto narrow = make_async_prog(72, true, false);
+            auto& atom  = narrow.body[0].body[0].body[0];
+            REQUIRE(atom.k == StK::Atom);
+            atom.body[0].hi = ex_c(1);
+            CHECK_THROWS_AS(verify(narrow), Violation);
+        }
         // Synchronous 73 without barrier: same-thread read is immediately visible and passes!
         CHECK_NOTHROW(verify(make_async_prog(73, false, false)));
         auto simt_out = run(s4, make_async_prog(73, false, false), vals4)[1];
-        CHECK(simt_out == std::vector<double>{10, 20, 30, 40});
+        CHECK(simt_out == vals4[0]);
     }
 }
 
