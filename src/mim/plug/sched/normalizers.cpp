@@ -1,9 +1,14 @@
+#include <algorithm>
+#include <cstdlib>
+#include <thread>
+
 #include <mim/driver.h>
 #include <mim/nom.h>
 #include <mim/world.h>
 
 #include <mim/plug/ll/ll.h>
 
+#include "mim/plug/sched/fusion.h"
 #include "mim/plug/sched/math_spec.h"
 #include "mim/plug/sched/prog.h"
 #include "mim/plug/sched/run.h"
@@ -151,6 +156,139 @@ const Def* normalize_lower_with(const Def* type, const Def* c, const Def* arg) {
     auto ms = math_spec_from_nat(*ms_nat);
     if (!ms) return reject(type, arg, "sched.lower_with", ir::Violation{std::format("unknown math specification id {}", *ms_nat)});
     return lower_impl(type, c, arg, spec, s, h, holes, *ms, "sched.lower_with");
+}
+
+namespace {
+
+bool same_cut(const ir::Cut& a, const ir::Cut& b) {
+    if (a.shift != b.shift || a.den != b.den || a.terms.size() != b.terms.size()) return false;
+    for (size_t i = 0; i < a.terms.size(); ++i)
+        if (a.terms[i].d != b.terms[i].d || a.terms[i].c != b.terms[i].c) return false;
+    return true;
+}
+
+bool same_access(const ir::Access& a, const ir::Access& b) {
+    if (a.v != b.v || a.pad != b.pad || a.off != b.off || a.idx.size() != b.idx.size()) return false;
+    for (size_t i = 0; i < a.idx.size(); ++i)
+        if (!same_cut(a.idx[i], b.idx[i])) return false;
+    return true;
+}
+
+bool same_search_spec(const ir::Spec& a, const ir::Spec& b) {
+    if (a.ext != b.ext || a.outs != b.outs || a.vals.size() != b.vals.size()) return false;
+    for (size_t i = 0; i < a.vals.size(); ++i) {
+        const auto& va = a.vals[i];
+        const auto& vb = b.vals[i];
+        if (va.input != vb.input || va.op != vb.op || va.comb != vb.comb || va.fn != vb.fn
+            || va.dims != vb.dims || va.red != vb.red || va.reads.size() != vb.reads.size())
+            return false;
+        for (size_t j = 0; j < va.reads.size(); ++j)
+            if (!same_access(va.reads[j], vb.reads[j])) return false;
+    }
+    return true;
+}
+
+bool same_options(const ir::fusion::Options& a, const ir::fusion::Options& b) {
+    return a.widths == b.widths && a.prune == b.prune && a.budget == b.budget && a.simd == b.simd
+        && a.allow_split == b.allow_split && a.try_tree == b.try_tree && a.revised == b.revised
+        && a.fallback == b.fallback && a.gpu == b.gpu && a.gpu_sm == b.gpu_sm && a.gpu_f16 == b.gpu_f16
+        && a.gpu_threads == b.gpu_threads && a.allow_lift == b.allow_lift
+        && a.cpu_layout == b.cpu_layout && a.cpu_cores == b.cpu_cores && a.top_k == b.top_k;
+}
+
+const ir::fusion::Result& cached_search(const ir::Spec& sp, const ir::fusion::Options& opts) {
+    struct Entry {
+        ir::Spec spec;
+        ir::fusion::Options opts;
+        ir::fusion::Result result;
+    };
+    static thread_local std::vector<Entry> cache;
+    for (size_t i = 0; i < cache.size(); ++i) {
+        if (same_options(cache[i].opts, opts) && same_search_spec(cache[i].spec, sp)) {
+            if (i + 1 != cache.size()) {
+                auto hit = std::move(cache[i]);
+                cache.erase(cache.begin() + i);
+                cache.push_back(std::move(hit));
+            }
+            return cache.back().result;
+        }
+    }
+    auto res = ir::fusion::search(sp, opts);
+    if (cache.size() >= 16) cache.erase(cache.begin());
+    cache.push_back({sp, opts, std::move(res)});
+    return cache.back().result;
+}
+
+} // namespace
+
+static const Def* fusion_impl(const Def* type, const Def* c, const Def* arg, bool indexed) {
+    auto [V, X]         = c->as<App>()->arg()->projs<2>([](const Def* d) { return Lit::isa(d); });
+    auto [spec, budget] = arg->projs<2>();
+    auto cells          = Lit::isa(budget);
+    if (!V || !X || !cells) return nullptr;
+    auto sp = ir::decode_spec(spec, *V, *X);
+    if (!sp) return nullptr;
+    try {
+        auto& driver = type->world().driver();
+        auto ms      = math_spec(driver);
+        auto lanes   = cpu_lanes(driver);
+        ir::fusion::Options opts;
+        auto refine = driver.arg_nat("sched", "refine").value_or(0);
+        if (driver.arg_nat("sched", "v2").value_or(0)) {
+            opts.revised  = true;
+            opts.fallback = true;
+        }
+        if (indexed && refine) {
+            opts.try_tree    = refine >= 2;
+            opts.simd        = lanes;
+            opts.allow_split = ms != MathSpec::Strict;
+        }
+        bool gpu         = driver.is_loaded("sgpu");
+        opts.gpu         = gpu;
+        if (gpu) {
+            opts.gpu_sm      = driver.arg_nat("nvptx", "sm").value_or(86);
+            if (auto sm_ov = driver.arg_nat("sched", "sm")) opts.gpu_sm = *sm_ov;
+            opts.gpu_f16     = driver.arg_nat("sched", "f16").value_or(0) != 0;
+            opts.gpu_threads = driver.arg_nat("sched", "threads").value_or(0);
+            opts.allow_lift  = ms != MathSpec::Strict;
+        } else {
+            auto lay_opt = driver.arg_nat("sched", "layout");
+            bool enable_cpu_layout = lay_opt ? (*lay_opt != 0) : !indexed;
+            if (enable_cpu_layout) {
+                opts.cpu_layout  = true;
+                opts.simd        = lanes;
+                opts.allow_split = ms != MathSpec::Strict;
+                opts.allow_lift  = ms != MathSpec::Strict;
+                u64 def_cores    = std::clamp<u64>(std::thread::hardware_concurrency(), 1, 64);
+                if (const char* omp = std::getenv("OMP_NUM_THREADS")) {
+                    if (long v = std::strtol(omp, nullptr, 10); v > 0) def_cores = std::clamp<u64>(u64(v), 1, 64);
+                }
+                opts.cpu_cores = driver.arg_nat("sched", "cores").value_or(def_cores);
+            }
+        }
+        const auto& result = cached_search(*sp, opts);
+        if (indexed && *cells >= result.plans.size()) throw ir::Violation{"frontier index out of bounds"};
+        const auto& plan = indexed ? result.plans[*cells] : result.select(*cells);
+        auto root        = plan.schedule();
+        if (driver.arg_nat("sched", "verify").value_or(0)) ir::replay(*sp, *root, {}, ms);
+        auto& w      = type->world();
+        auto target  = gpu ? ir::gpu_target(opts.gpu_sm) : ir::cpu_target(lanes, opts.cpu_cores);
+        auto lowered = ir::lower(*sp, *root, {}, {}, lanes, !gpu, target);
+        if (gpu) ir::verify(lowered, target, opts.gpu_threads);
+        auto prog = encode(w, indexed ? type->op(0) : type, lowered, ms, lanes);
+        if (!indexed) return prog;
+        const auto& cost = plan.cost;
+        return w.tuple({prog, w.lit_nat(result.plans.size()), w.lit_nat(cost.steps), w.lit_nat(cost.traffic),
+                        w.lit_nat(cost.peak), w.lit_nat(cost.stages)});
+    } catch (const ir::Violation& v) { return reject(type, arg, indexed ? "sched.fusion_plan" : "sched.auto_fuse", v); }
+}
+
+const Def* normalize_auto_fuse(const Def* type, const Def* c, const Def* arg) {
+    return fusion_impl(type, c, arg, false);
+}
+
+const Def* normalize_fusion_plan(const Def* type, const Def* c, const Def* arg) {
+    return fusion_impl(type, c, arg, true);
 }
 
 const Def* normalize_naive(const Def* type, const Def* c, const Def* spec) {

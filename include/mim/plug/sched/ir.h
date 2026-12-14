@@ -57,7 +57,20 @@ struct Node {
     Size u;
     std::vector<Cut> cuts;
     Size ts, depth;
+    /// Internal Split variant for schedules that permit reassociating the lane merge.
+    bool tree_merge = false;
 };
+
+/// Fold opposite halves, keeping lane 0 as the result. Unpaired lanes advance unchanged.
+template<class T, class Combine>
+T merge_halves(std::vector<T> lanes, Combine combine) {
+    for (size_t n = lanes.size(); n > 1; n = (n + 1) / 2) {
+        auto half = (n + 1) / 2;
+        for (size_t i = 0; i < n / 2; ++i)
+            lanes[i] = combine(lanes[i], lanes[i + half]);
+    }
+    return lanes.front();
+}
 
 struct Access {
     size_t v = 0;

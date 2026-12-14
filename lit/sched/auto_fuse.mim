@@ -1,0 +1,46 @@
+// RUN: %mim %s -o - | %FileCheck %s
+// RUN: %mim -X sched:lanes=4 -X sched:refine=1 -X sched:math=torch %s -o - | %FileCheck %s --check-prefix=REFINE
+// RUN: %mim -X sched:lanes=4 -X sched:refine=1 -X sched:math=strict %s -o - | %FileCheck %s --check-prefix=STRICT
+// RUN: %mim -X sched:lanes=4 -X sched:refine=2 -X sched:math=torch %s -o - | %FileCheck %s --check-prefix=TREE
+// RUN: %mim -X sched:lanes=4 -X sched:refine=2 -X sched:math=strict %s -o - | %FileCheck %s --check-prefix=STRICT
+// RUN: %if omp %{ %mim -p opt %s -p ll -X ll:o=%t.ll -o %t.mim %}
+// RUN: %if omp %{ clang++ -O2 -fopenmp -I%S %S/exec_auto_fuse_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=4 %t.exec %}
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let V = sched.Val (4, 2);
+let A = sched.Access (4, 2);
+let (r, c) = (0_2, 1_2);
+let (x, p, s, m) = (0_4, 1_4, 2_4, 3_4);
+let dims = sched.list (r, c);
+let rx: A = sched.access (x, sched.list (sched.ax r, sched.ax c));
+let rp: A = sched.access (p, sched.list (sched.ax r, sched.ax c));
+let vx: V = sched.input dims;
+let vp: V = sched.compute (dims, sched.ops.mul, sched.list (rx, rx), sched.list @0 @(Idx 2) (), sched.combs.sum);
+let vs: V = sched.compute (sched.one r, sched.ops.id, sched.one rp, sched.one c, sched.combs.sum);
+let vm: V = sched.compute (sched.one r, sched.ops.id, sched.one rp, sched.one c, sched.combs.max);
+let sp = sched.spec (sched.list (5, 7), sched.list (vx, vp, vs, vm), sched.list (s, m));
+
+// CHECK-DAG: extern con shared
+// CHECK-DAG: extern con split_path
+extern con shared (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.auto_fuse (sp, 7)) (mm, base));
+extern con split_path (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.auto_fuse (sp, 0)) (mm, base));
+extern con shared_ref (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.naive sp) (mm, base));
+extern fun shared_cells (): Nat = return (sched.arena (sched.naive sp));
+extern con shared_outs (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena (sched.outputs sp) (mm, base));
+
+let (indexed, nplans, steps, traffic, peak, stages) = sched.fusion_plan (sp, 0);
+// CHECK-DAG: extern fun frontier_count
+// CHECK-DAG: return 5;
+extern fun frontier_count (): Nat = return nplans;
+extern con first_plan (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena indexed (mm, base));
+
+// REFINE: extern fun frontier_count
+// REFINE-NEXT: return 10;
+// STRICT: extern fun frontier_count
+// STRICT-NEXT: return 5;
+// TREE: extern fun frontier_count
+// TREE-NEXT: return 15;

@@ -13,5 +13,6 @@ if(MIM_HAS_OPENMP)
             rt/mim_omp_rt.c
         COMPILE_OPTIONS
             -fopenmp
+            -fPIC
     )
 endif()

@@ -111,6 +111,7 @@ public:
         , prog_(prog)
         , spec_(spec)
         , lanes_(lanes > 1 && !has_gpu_stmts(prog.body) && !w.driver().is_loaded("sgpu") ? lanes : 1)
+        , horizontal_(lanes_ > 1 && spec != MathSpec::Strict && w.driver().arg_nat("sched", "refine").value_or(0) >= 3)
         , vars_(prog.vars)
         , ex_(w.annex<sched::Ex>())
         , sc_(w.annex<sched::Sc>())
@@ -162,13 +163,40 @@ public:
 
     nat_t comb_tag(u64 comb) const { return comb + 2 * std::to_underlying(spec_); }
 
+    static bool matches_halves(const ISc& s, u64 comb, size_t buf, size_t width, size_t i, size_t step) {
+        if (step == width) return s->k == ScK::Load && s->buf == buf && s->idx->k == ExK::Const && s->idx->c == Int(i);
+        return s->k == ScK::Comb && s->op == comb && matches_halves(s->args[0], comb, buf, width, i, step * 2)
+            && matches_halves(s->args[1], comb, buf, width, i + step, step * 2);
+    }
+
+    const Def* horizontal(const ISc& s) {
+        if (!horizontal_ || s->op > 1) return nullptr;
+        auto left = s;
+        while (left->k == ScK::Comb)
+            left = left->args[0];
+        if (left->k != ScK::Load) return nullptr;
+        auto buf         = left->buf;
+        const auto& info = prog_.bufs[buf];
+        auto width       = u64(info.cells);
+        if (info.own || width < 4 || width > 2 * lanes_ || !std::has_single_bit(width)
+            || !matches_halves(s, s->op, buf, width, 0, 1))
+            return nullptr;
+        auto& fn = horizontal_cache_[{s->op, width}];
+        if (!fn) fn = emit_horizontal(w_, s->op, spec_, width);
+        return w_.inj(sc_, Sc_ctor::Horizontal, w_.tuple({w_.lit_nat(width), w_.lit_nat(buf), fn, scalar_comb(s)}));
+    }
+
+    const Def* scalar_comb(const ISc& s) {
+        return w_.inj(sc_, Sc_ctor::Comb, w_.tuple({w_.lit_nat(comb_tag(s->op)), sc(s->args[0]), sc(s->args[1])}));
+    }
+
     const Def* sc(const ir::Sc& s) {
         auto none = w_.inj(sc_, Sc_ctor::None, w_.tuple());
         switch (s->k) {
             case ScK::Load: return w_.inj(sc_, Sc_ctor::Load, w_.tuple({w_.lit_nat(s->buf), ex(s->idx)}));
             case ScK::Comb:
-                return w_.inj(sc_, Sc_ctor::Comb,
-                              w_.tuple({w_.lit_nat(comb_tag(s->op)), sc(s->args[0]), sc(s->args[1])}));
+                if (auto h = horizontal(s)) return h;
+                return scalar_comb(s);
             case ScK::Op: {
                 if (s->args.size() > 3) throw Violation{"an operator with more than three operands"};
                 DefVec ops{s->fn ? rewrite_fn(w_, s->fn, spec_) : op_fn(s->op)};
@@ -770,7 +798,9 @@ private:
     const ir::Prog& prog_;
     MathSpec spec_;
     u64 lanes_;
+    bool horizontal_;
     size_t vars_;
+    std::unordered_map<std::pair<u64, u64>, const Def*, PairHash> horizontal_cache_;
     std::unordered_map<u64, const Def*> op_cache_;
     std::unordered_map<std::pair<u64, u64>, const Def*, PairHash> op_reg_cache_;
     std::unordered_map<std::pair<const Def*, u64>, const Def*, PairHash> fn_reg_cache_;

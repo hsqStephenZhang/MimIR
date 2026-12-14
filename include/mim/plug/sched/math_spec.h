@@ -56,6 +56,7 @@ struct ScopedMathSpec {
 /// Single-definition evaluation and Mim emission of numbered operators (`sched.ops`).
 double eval_op(u64 op, const std::vector<double>& r, MathSpec spec = MathSpec::Torch);
 const Def* emit_op(World& w, u64 op, MathSpec spec = MathSpec::Torch);
+const Def* emit_horizontal(World& w, u64 comb, MathSpec spec, nat_t lanes);
 bool can_vectorize_op(u64 op);
 const Def* emit_op_reg(World& w, u64 op, MathSpec spec, nat_t lanes);
 

@@ -81,6 +81,10 @@ set(SCHED_DIR ${PROJECT_SOURCE_DIR}/src/mim/plug/sched)
 add_mim_test(mim-sched-test
     SOURCES
         sched.cpp
+        fusion.cpp
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/cost.cpp>
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/fusion.cpp>
+        $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/target_map.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/elab.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/math_spec.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/run.cpp>

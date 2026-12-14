@@ -1,0 +1,44 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu -X sched:f16=1 -X sched:math=fast %s -p nvptx -X nvptx:sm=80 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+
+// End-to-end pure-Spec `sched.auto_fuse` on GPU (zero handwritten schedule):
+// GeGLU diamond (`Y = GeLU_tanh(X*W1 + b1) * (X*W3)`) automatically fuses into a single
+// Tensor Core + swizzled SMEM + cp.async pipelined PTX kernel via `sgpu.prog_nt`.
+// CHECK-COUNT-1: define ptx_kernel void @kernel
+// CHECK: @llvm.nvvm.cp.async.cg.shared.global.16
+// CHECK: @llvm.nvvm.ldmatrix.sync.aligned.m8n8.x4
+// CHECK: @llvm.nvvm.mma.m16n8k16.row.col.f32.f32
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let Val = sched.Val (8, 3);
+let Acc = sched.Access (8, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (x, w1, b1, w3, g, a, u, y) = (0_8, 1_8, 2_8, 3_8, 4_8, 5_8, 6_8, 7_8);
+let none = sched.list @0 @(Idx 3) ();
+
+let vx: Val  = sched.input (sched.list (m, k));
+let vw1: Val = sched.input (sched.list (k, n));
+let vb1: Val = sched.input (sched.one n);
+let vw3: Val = sched.input (sched.list (k, n));
+
+let ax: Acc  = sched.access (x,  sched.list (sched.ax m, sched.ax k));
+let aw1: Acc = sched.access (w1, sched.list (sched.ax k, sched.ax n));
+let ab1: Acc = sched.access (b1, sched.one (sched.ax n));
+let aw3: Acc = sched.access (w3, sched.list (sched.ax k, sched.ax n));
+let ag: Acc  = sched.access (g,  sched.list (sched.ax m, sched.ax n));
+let aa: Acc  = sched.access (a,  sched.list (sched.ax m, sched.ax n));
+let au: Acc  = sched.access (u,  sched.list (sched.ax m, sched.ax n));
+
+let vg: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (ax, aw1), sched.one k, sched.combs.sum);
+let va: Val = sched.compute (sched.list (m, n), sched.ops.gelu_tanh_add, sched.list (ag, ab1), none,        sched.combs.sum);
+let vu: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (ax, aw3), sched.one k, sched.combs.sum);
+let vy: Val = sched.compute (sched.list (m, n), sched.ops.mul,           sched.list (aa, au),  none,        sched.combs.sum);
+let sp = sched.spec (sched.list (128, 128, 128), sched.list (vx, vw1, vb1, vw3, vg, va, vu, vy), sched.one y);
+
+let prog = sched.auto_fuse (sp, 166912);
+extern fun geglu (m0: mem.M 0, px pw1 pb1 pw3 py: sched.Flat): mem.M 0 =
+    return (sgpu.exec_as (prog, sgpu.prog_nt prog, (tt, tt, ff, tt, tt)) (m0, (px, pw1, pb1, pw3, py)));

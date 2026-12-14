@@ -1,0 +1,28 @@
+// RUN: %mim -X sched:lanes=8 -X sched:refine=3 -X sched:math=torch -p opt %s -p ll -X ll:o=%t.ll -o %t.mim
+// RUN: %FileCheck %s < %t.ll
+// RUN: %if omp %{ clang++ -O3 -march=native -fopenmp %S/exec_horizontal_aux.cpp %t.ll -o %t.exec -Wno-override-module %}
+// RUN: %if omp %{ env OMP_NUM_THREADS=1 %t.exec %}
+
+plugin core;
+plugin mem;
+plugin sched;
+
+let V = sched.Val (4, 2);
+let A = sched.Access (4, 2);
+let (r, c) = (0_2, 1_2);
+let (x, p, s, m) = (0_4, 1_4, 2_4, 3_4);
+let dims = sched.list (r, c);
+let rx: A = sched.access (x, sched.list (sched.ax r, sched.ax c));
+let rp: A = sched.access (p, sched.list (sched.ax r, sched.ax c));
+let vx: V = sched.input dims;
+let vp: V = sched.compute (dims, sched.ops.relu, sched.one rx, sched.list @0 @(Idx 2) (), sched.combs.sum);
+let vs: V = sched.compute (sched.one r, sched.ops.id, sched.one rp, sched.one c, sched.combs.sum);
+let vm: V = sched.compute (sched.one r, sched.ops.id, sched.one rp, sched.one c, sched.combs.max);
+let sp = sched.spec (sched.list (5, 17), sched.list (vx, vp, vs, vm), sched.list (s, m));
+
+let (prog, count, steps, traffic, peak, stages) = sched.fusion_plan (sp, 15);
+// CHECK-LABEL: define void @horizontal(
+// CHECK: extractelement <8 x float>
+// CHECK: tail call nsz <8 x float> @llvm.maximum.v8f32
+// CHECK: extractelement <8 x float>
+extern con horizontal (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) = return (sched.exec_arena prog (mm, base));

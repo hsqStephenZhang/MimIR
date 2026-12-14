@@ -1,0 +1,44 @@
+// RUN: rm -f %t.ll %t_dev.ll
+// RUN: %mim -p opt -p gpu -X sched:f16=1 -X sched:verify=1 %s -p nvptx -X nvptx:sm=75 -X nvptx:o=%t.ll -X nvptx:o-dev=%t_dev.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t_dev.ll
+
+// Verify two first-principles invariants end-to-end:
+//  1) SM75 TargetSpec never emits Ampere-only `cp.async` or `mma.m16n8k16` instructions.
+//  2) `cached_search` keys on `op`/`comb`, so two Specs with identical topology/dims
+//     (`sum(mul)` GEMM vs `max(add)` tropical matmul) never alias in the normalizer cache
+//     and both pass exact `-X sched:verify=1` replay.
+// CHECK: define ptx_kernel void @kernel
+// CHECK-NOT: @llvm.nvvm.cp.async
+// CHECK-NOT: @llvm.nvvm.mma.m16n8k16
+// CHECK-NOT: @llvm.nvvm.ldmatrix
+plugin core;
+plugin mem;
+plugin sched;
+plugin sgpu;
+
+let Val = sched.Val (3, 3);
+let Acc = sched.Access (3, 3);
+let (m, n, k) = (0_3, 1_3, 2_3);
+let (a, b, c) = (0_3, 1_3, 2_3);
+
+let va: Val = sched.input (sched.list (m, k));
+let vb: Val = sched.input (sched.list (k, n));
+let aa: Acc = sched.access (a, sched.list (sched.ax m, sched.ax k));
+let ab: Acc = sched.access (b, sched.list (sched.ax k, sched.ax n));
+
+// Spec 1: standard GEMM `sum_k(a * b)`
+let vc_gemm: Val = sched.compute (sched.list (m, n), sched.ops.mul, sched.list (aa, ab), sched.one k, sched.combs.sum);
+let sp_gemm = sched.spec (sched.list (32, 32, 32), sched.list (va, vb, vc_gemm), sched.one c);
+
+// Spec 2: identical topology/dims/axes, different op & comb: `max_k(a + b)`
+let vc_trop: Val = sched.compute (sched.list (m, n), sched.ops.add, sched.list (aa, ab), sched.one k, sched.combs.max);
+let sp_trop = sched.spec (sched.list (32, 32, 32), sched.list (va, vb, vc_trop), sched.one c);
+
+let p_gemm = sched.auto_fuse (sp_gemm, 65536);
+let p_trop = sched.auto_fuse (sp_trop, 65536);
+
+extern fun run_gemm (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 =
+    return (sgpu.exec (p_gemm, sgpu.prog_nt p_gemm) (m0, (pa, pb, pc)));
+
+extern fun run_trop (m0: mem.M 0, pa pb pc: sched.Flat): mem.M 0 =
+    return (sgpu.exec (p_trop, sgpu.prog_nt p_trop) (m0, (pa, pb, pc)));

@@ -1,13 +1,16 @@
 add_mim_plugin(sched
     SOURCES
         bridge.cpp
+        cost.cpp
         decode.cpp
         elab.cpp
         encode.cpp
+        fusion.cpp
         math_spec.cpp
         normalizers.cpp
         run.cpp
         sched.cpp
+        target_map.cpp
     PRIVATE
         salg
         mim_sched_target

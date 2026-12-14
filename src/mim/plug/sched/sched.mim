@@ -646,6 +646,7 @@ anx nom Sc =
     | Unit: Nat
     | Guard: [e: Ex, n: I64, a: Sc]
     | Count: Ex
+    | Horizontal: [W: Nat, buf: Nat, f: «W; math.F32» → math.F32, fallback: Sc]
     | None: [];
 
 anx nom VSc (W: Nat) =
@@ -696,6 +697,13 @@ axm check_launch: [p: Prog, nt: Nat] → Prog, normalize_check_launch;
 axm lower: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower;
 /// Like `lower`, using the math specification `ms` (`sched.math_spec`).
 axm lower_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower_with;
+///
+/// Search small static CPU graphs for a fusion schedule under a logical scratch-cell budget.
+///
+axm auto_fuse: {V X: Nat} → [spec: Spec (V, X), cells: Nat] → Prog, normalize_auto_fuse;
+///
+/// Inspect a zero-based frontier entry for offline benchmarking. Indices are local to this search.
+axm fusion_plan: {V X: Nat} → [spec: Spec (V, X), index: Nat] → [Prog, Nat, Nat, Nat, Nat, Nat], normalize_fusion_plan;
 ///
 /// ### spec_of
 ///
@@ -802,6 +810,10 @@ lam sc_eval {sp nv nb: Nat} (vars: «nv; I64», bufs: «nb; FlatIn sp») (s: Sc,
             (m, combine (comb, x, y))
         | Unit comb => (m, identity comb)
         | Count e => (m, math.conv.s2f math.f32 (ex_eval @nv vars e))
+        | Horizontal (W, buf, f, _) =>
+            let p = cell @(sp, nv, nb) (vars, bufs) (buf, Ex#Const 0I64);
+            let (m, x) = mem.load (m, core.bitcast (mem.Ptr («W; F», sp)) p);
+            (m, f x)
         | Guard (e, n, a) =>
             let (m, x) = sc_eval @(sp, nv, nb) (vars, bufs) (a, m);
             (m, (0.0:F, x)#(core.icmp.ul (ex_eval @nv vars e, n)))

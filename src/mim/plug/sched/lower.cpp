@@ -213,6 +213,7 @@ struct Bind {
     Int cells    = 1;
     size_t buf   = 0;
     size_t lanes = 1, lane_axis = 0;
+    bool tree_merge = false;
     mutable bool written  = false;
     bool rescaled         = false;
     std::optional<size_t> ring;
@@ -262,6 +263,7 @@ struct SplitRule {
     std::vector<size_t> vs;
     size_t r;
     u64 u;
+    bool tree_merge;
 };
 
 class Lower {
@@ -478,9 +480,7 @@ private:
         b->lanes     = lanes;
         b->lane_axis = lane_axis;
         b->stride.assign(box.size(), 1);
-        constexpr u64 Comb    = u64(1) << 20;
-        constexpr u64 Swizzle = u64(1) << 21;
-        if (lay && *lay == Swizzle) {
+        if (lay && *lay == lay::Swizzle) {
             if (box.size() >= 2) {
                 auto cols = u64(std::max<Int>(1, box.back().cap));
                 if (cols >= 16 && std::has_single_bit(cols)) {
@@ -489,10 +489,10 @@ private:
                     b->swiz_shift = std::max(3, logC - 3);
                 }
             }
-        } else if (lay && *lay > Comb && (*lay - Comb - 1) % 8 < box.size()) {
-            auto w = Int((*lay - Comb - 1) / 8);
+        } else if (lay && *lay > lay::Comb && (*lay - lay::Comb - 1) % 8 < box.size()) {
+            auto w = Int((*lay - lay::Comb - 1) / 8);
             if (w > 1 && (w & (w - 1)) == 0) {
-                b->comb   = (*lay - Comb - 1) % 8;
+                b->comb   = (*lay - lay::Comb - 1) % 8;
                 b->comb_w = w;
                 b->comb_n = (std::max<Int>(1, box[*b->comb].cap) + w - 1) / w;
                 b->cells  = b->comb_n * w;
@@ -631,6 +631,14 @@ private:
     Sc value(const Bind& b, const Ex& c) {
         touched_[b.buf] = true;
         if (b.lanes == 1) return load(b.buf, c);
+        if (b.tree_merge) {
+            std::vector<Sc> partials;
+            for (size_t l = 0; l != b.lanes; ++l)
+                partials.push_back(load(b.buf, add(c, cst(Int(l) * b.cells))));
+            return merge_halves(std::move(partials), [&](Sc a, Sc rhs) {
+                return op(ScK::Comb, spec_.vals[b.v].comb, {a, rhs});
+            });
+        }
         auto acc = load(b.buf, c);
         for (size_t l = 1; l != b.lanes; ++l)
             acc = op(ScK::Comb, spec_.vals[b.v].comb, {acc, load(b.buf, add(c, cst(Int(l) * b.cells)))});
@@ -819,7 +827,7 @@ private:
         const Bind* staged = nullptr;
         if (!val.input && b.kind == Kind::Keep && bound_[w].size() >= 2) {
             const auto* prev = bound_[w][bound_[w].size() - 2];
-            if (prev->kind == Kind::Keep && prev->written) staged = prev;
+            if ((prev->kind == Kind::Keep || prev->kind == Kind::Global) && prev->written) staged = prev;
         }
         bool unit_red = std::ranges::all_of(val.red, [&](size_t d) { return r[d].size && *r[d].size == 1; });
         std::vector<size_t> dim_perm(val.dims.size());
@@ -1143,6 +1151,13 @@ private:
                     f.par  = true;
                     f.at   = n.at;
                     f.at_n = n.at_n;
+                    if (n.at == target_.cta_level && n.par_units.kind != Size_ctor::Auto) {
+                        auto nt = size_of(n.par_units, holes_, {0, 1});
+                        if (nt == 0 || nt > target_.max_cta_threads)
+                            throw Violation{std::format("CTA launch requests {} threads (must be in 1..{})", nt,
+                                                        target_.max_cta_threads)};
+                        f.nt = nt;
+                    }
                     if (n.depth.kind == Size_ctor::Lit) f.ahead = size_of(n.depth, holes_, {0, 1});
                     out_.push_back(&f.body);
                     alloc_.push_back(&f.allocs);
@@ -1293,7 +1308,9 @@ private:
                 blocks_.pop_back();
                 break;
             case Sched_ctor::Carry: carry(n, r); break;
-            case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
+            case Sched_ctor::Split:
+                splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1}), n.tree_merge});
+                break;
             case Sched_ctor::Atom: {
                 const auto* spec = target_.find_atom(n.atom);
                 if (!spec)
@@ -1672,7 +1689,7 @@ private:
 
     /// Whether `b` carries the whole reduction of its value, so that it is the value.
     bool complete(const Bind& b) const {
-        if (b.lanes != 1 || lifted(b.v) || !b.count || !is_cst(b.count)) return false;
+        if (lifted(b.v) || !b.count || !is_cst(b.count)) return false;
         Int all = 1;
         for (auto d : spec_.vals[b.v].red)
             all *= Int(spec_.ext[d]);
@@ -2025,11 +2042,12 @@ private:
             for (auto d : val.dims)
                 box.push_back(r[d]);
             size_t lanes = 1, axis = 0;
+            bool tree_merge = false;
             for (auto s = splits_.rbegin(); s != splits_.rend() && lanes == 1; ++s)
                 for (const auto& rule : *s)
                     if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
-                        lanes = rule.u, axis = rule.r;
+                        lanes = rule.u, axis = rule.r, tree_merge = rule.tree_merge;
             auto rule         = lifted(v);
             auto ak           = atom_of(v, rest);
             const auto* aspec = ak ? target_.find_atom(ak) : nullptr;
@@ -2079,6 +2097,7 @@ private:
             }
             scopes_.back().push_back(bind(v, Kind::Carry, std::move(box), lanes, axis, {}, dealt, frag, repl));
             auto& b = *scopes_.back().back();
+            b.tree_merge = tree_merge;
             bound_[v].push_back(&b);
             init(b);
             if (auto rule = lifted(v); rule && rule->law == 4 && rule->vs[1] == v) {

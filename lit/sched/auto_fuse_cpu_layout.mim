@@ -1,0 +1,90 @@
+// RUN: %mim -p opt -X sched:cores=4 -X sched:verify=1 %s -p ll -X ll:o=%t.ll -o %t.mim
+// RUN: %FileCheck %s < %t.ll
+
+// Verify CPU hardware-layout-aligned `sched.auto_fuse` lowers pure Specs for:
+//  1) GEMM + Bias + ReLU (2D parallel BLIS + MRxNR register micro-kernel + fused epilogue)
+//  2) GeGLU Dual-GEMM sharing activation X
+//  3) CPU FlashAttention via `Lift(online_softmax)`
+// with AVX2 `<8 x float>` vectorization, OpenMP `@mim_par_for`, and exact `-X sched:verify=1` replay.
+
+plugin core;
+plugin mem;
+plugin sched;
+
+// 1) GEMM + Bias + ReLU (64x64x64)
+let V1 = sched.Val (6, 3);
+let A1 = sched.Access (6, 3);
+let none3 = sched.list @0 @(Idx 3) ();
+let (m1, n1, k1) = (0_3, 1_3, 2_3);
+let (ga, gb, gbias, gc, gsum, gout) = (0_6, 1_6, 2_6, 3_6, 4_6, 5_6);
+let a1_ga: A1    = sched.access (ga, sched.list (sched.ax m1, sched.ax k1));
+let a1_gb: A1    = sched.access (gb, sched.list (sched.ax k1, sched.ax n1));
+let a1_gbias: A1 = sched.access (gbias, sched.one (sched.ax n1));
+let a1_gc: A1    = sched.access (gc, sched.list (sched.ax m1, sched.ax n1));
+let a1_gsum: A1  = sched.access (gsum, sched.list (sched.ax m1, sched.ax n1));
+let v1_ga: V1    = sched.input (sched.list (m1, k1));
+let v1_gb: V1    = sched.input (sched.list (k1, n1));
+let v1_gbias: V1 = sched.input (sched.one n1);
+let v1_gc: V1    = sched.compute (sched.list (m1, n1), sched.ops.mul, sched.list (a1_ga, a1_gb), sched.one k1, sched.combs.sum);
+let v1_gsum: V1  = sched.compute (sched.list (m1, n1), sched.ops.add, sched.list (a1_gc, a1_gbias), none3, sched.combs.sum);
+let v1_gout: V1  = sched.compute (sched.list (m1, n1), sched.ops.relu, sched.one a1_gsum, none3, sched.combs.sum);
+let sp_gemm_epi  = sched.spec (sched.list (64, 64, 64), sched.list (v1_ga, v1_gb, v1_gbias, v1_gc, v1_gsum, v1_gout), sched.one gout);
+
+// 2) Dual-GEMM GeGLU (64x64x64)
+let V2 = sched.Val (7, 3);
+let A2 = sched.Access (7, 3);
+let (gx, gw1, gw2, gu, gv, gr, gy) = (0_7, 1_7, 2_7, 3_7, 4_7, 5_7, 6_7);
+let a2_x: A2  = sched.access (gx, sched.list (sched.ax m1, sched.ax k1));
+let a2_w1: A2 = sched.access (gw1, sched.list (sched.ax k1, sched.ax n1));
+let a2_w2: A2 = sched.access (gw2, sched.list (sched.ax k1, sched.ax n1));
+let a2_u: A2  = sched.access (gu, sched.list (sched.ax m1, sched.ax n1));
+let a2_v: A2  = sched.access (gv, sched.list (sched.ax m1, sched.ax n1));
+let a2_r: A2  = sched.access (gr, sched.list (sched.ax m1, sched.ax n1));
+let v2_x: V2  = sched.input (sched.list (m1, k1));
+let v2_w1: V2 = sched.input (sched.list (k1, n1));
+let v2_w2: V2 = sched.input (sched.list (k1, n1));
+let v2_u: V2  = sched.compute (sched.list (m1, n1), sched.ops.mul, sched.list (a2_x, a2_w1), sched.one k1, sched.combs.sum);
+let v2_v: V2  = sched.compute (sched.list (m1, n1), sched.ops.mul, sched.list (a2_x, a2_w2), sched.one k1, sched.combs.sum);
+let v2_r: V2  = sched.compute (sched.list (m1, n1), sched.ops.relu, sched.one a2_v, none3, sched.combs.sum);
+let v2_y: V2  = sched.compute (sched.list (m1, n1), sched.ops.mul, sched.list (a2_u, a2_r), none3, sched.combs.sum);
+let sp_geglu  = sched.spec (sched.list (64, 64, 64), sched.list (v2_x, v2_w1, v2_w2, v2_u, v2_v, v2_r, v2_y), sched.one gy);
+
+// 3) FlashAttention (64x64x32x32)
+let V3 = sched.Val (9, 4);
+let A3 = sched.Access (9, 4);
+let none4 = sched.list @0 @(Idx 4) ();
+let (ai, aj, ad, ae) = (0_4, 1_4, 2_4, 3_4);
+let (aq, ak, av, as_, amx, ap, al, ao, aout) = (0_9, 1_9, 2_9, 3_9, 4_9, 5_9, 6_9, 7_9, 8_9);
+let a3_q: A3  = sched.access (aq, sched.list (sched.ax ai, sched.ax ad));
+let a3_k: A3  = sched.access (ak, sched.list (sched.ax aj, sched.ax ad));
+let a3_v: A3  = sched.access (av, sched.list (sched.ax aj, sched.ax ae));
+let a3_s: A3  = sched.access (as_, sched.list (sched.ax ai, sched.ax aj));
+let a3_mx: A3 = sched.access (amx, sched.one (sched.ax ai));
+let a3_p: A3  = sched.access (ap, sched.list (sched.ax ai, sched.ax aj));
+let a3_l: A3  = sched.access (al, sched.one (sched.ax ai));
+let a3_o: A3  = sched.access (ao, sched.list (sched.ax ai, sched.ax ae));
+let v3_q: V3   = sched.input (sched.list (ai, ad));
+let v3_k: V3   = sched.input (sched.list (aj, ad));
+let v3_v: V3   = sched.input (sched.list (aj, ae));
+let v3_s: V3   = sched.compute (sched.list (ai, aj), sched.ops.mul, sched.list (a3_q, a3_k), sched.one ad, sched.combs.sum);
+let v3_mx: V3  = sched.compute (sched.one ai, sched.ops.id, sched.one a3_s, sched.one aj, sched.combs.max);
+let v3_p: V3   = sched.compute (sched.list (ai, aj), sched.ops.exp_sub, sched.list (a3_s, a3_mx), none4, sched.combs.sum);
+let v3_l: V3   = sched.compute (sched.one ai, sched.ops.id, sched.one a3_p, sched.one aj, sched.combs.sum);
+let v3_o: V3   = sched.compute (sched.list (ai, ae), sched.ops.mul, sched.list (a3_p, a3_v), sched.one aj, sched.combs.sum);
+let v3_out: V3 = sched.compute (sched.list (ai, ae), sched.ops.div, sched.list (a3_o, a3_l), none4, sched.combs.sum);
+let sp_attn    = sched.spec (sched.list (64, 64, 32, 32), sched.list (v3_q, v3_k, v3_v, v3_s, v3_mx, v3_p, v3_l, v3_o, v3_out), sched.one aout);
+
+// CHECK-DAG: define void @cpu_gemm_epi(
+// CHECK-DAG: define void @cpu_geglu(
+// CHECK-DAG: define void @cpu_flash_attn(
+// CHECK-DAG: call void @mim_par_for(
+// CHECK-DAG: <8 x float>
+
+extern con cpu_gemm_epi (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.auto_fuse (sp_gemm_epi, 65536)) (mm, base));
+
+extern con cpu_geglu (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.auto_fuse (sp_geglu, 65536)) (mm, base));
+
+extern con cpu_flash_attn (mm: mem.M 0, base: sched.Flat, return: Cn mem.M 0) =
+    return (sched.exec_arena (sched.auto_fuse (sp_attn, 65536)) (mm, base));

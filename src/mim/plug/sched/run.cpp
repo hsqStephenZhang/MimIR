@@ -82,6 +82,7 @@ struct Binding {
     Kind kind;
     Cells cells;
     size_t lanes = 1, lane_axis = 0;
+    bool tree_merge = false;
     size_t epoch = 0;
     std::vector<double> val;
     std::vector<u64> cnt, owner;
@@ -98,6 +99,7 @@ struct SplitRule {
     std::vector<size_t> vs;
     size_t r;
     u64 u;
+    bool tree_merge;
 };
 
 class Run {
@@ -143,7 +145,9 @@ public:
                 close();
                 break;
             case Sched_ctor::Carry: carry(n, r); break;
-            case Sched_ctor::Split: splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1})}); break;
+            case Sched_ctor::Split:
+                splits_.back().push_back({n.vs, n.axis, size_of(n.u, holes_, {0, 1}), n.tree_merge});
+                break;
             case Sched_ctor::Atom: atom(n.vs[0], r); break;
             case Sched_ctor::Either: exec(*n.kids[choice_.at(&n)], r); break;
             case Sched_ctor::Hole:
@@ -215,6 +219,12 @@ private:
     double value(const Binding& b, size_t c) const {
         if (spec_.vals[b.v].red.empty()) return b.val[c];
         auto comb = spec_.vals[b.v].comb;
+        if (b.tree_merge) {
+            std::vector<double> partials;
+            for (size_t l = 0; l != b.lanes; ++l)
+                partials.push_back(b.val[l * b.cells.size() + c]);
+            return merge_halves(std::move(partials), [&](double a, double rhs) { return combine(comb, a, rhs); });
+        }
         auto acc  = identity(comb);
         for (size_t l = 0; l != b.lanes; ++l)
             acc = combine(comb, acc, b.val[l * b.cells.size() + c]);
@@ -291,7 +301,7 @@ private:
         const Binding* staged = nullptr;
         if (!val.input && b.kind == Kind::Keep && bound_[w].size() >= 2) {
             const auto* prev = bound_[w][bound_[w].size() - 2];
-            if (prev->kind == Kind::Keep) {
+            if (prev->kind == Kind::Keep || prev->kind == Kind::Global) {
                 Point q0;
                 for (auto d : val.dims)
                     q0.push_back(r[d].lo);
@@ -707,12 +717,14 @@ private:
             for (auto d : val.dims)
                 cells.box.push_back(r[d]);
             size_t lanes = 1, axis = 0;
+            bool tree_merge = false;
             for (auto s = splits_.rbegin(); s != splits_.rend() && lanes == 1; ++s)
                 for (const auto& rule : *s)
                     if (rule.vs.empty() ? std::ranges::find(val.red, rule.r) != val.red.end()
                                         : std::ranges::find(rule.vs, v) != rule.vs.end())
-                        lanes = rule.u, axis = rule.r;
+                        lanes = rule.u, axis = rule.r, tree_merge = rule.tree_merge;
             scopes_.back().push_back(binding(v, Kind::Carry, std::move(cells), lanes, axis));
+            scopes_.back().back()->tree_merge = tree_merge;
             if (lifted(v)) {
                 u64 need = 1;
                 for (auto d : val.red)

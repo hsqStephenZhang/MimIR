@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -12,6 +13,16 @@
 namespace mim::plug::sched::ir {
 
 using salg::foot::Int;
+
+/// Single source of truth for buffer layout encodings shared across lowering and fusion search.
+namespace lay {
+inline constexpr u64 Rows    = 0;
+inline constexpr u64 Comb    = u64(1) << 20;
+inline constexpr u64 Swizzle = u64(1) << 21;
+
+constexpr u64 panel(u64 axis_pos, u64 w) { return 1 + axis_pos + 8 * w; }
+constexpr u64 comb(u64 axis_pos, u64 w) { return Comb + 1 + axis_pos + 8 * w; }
+} // namespace lay
 
 /// Per-axis distribution of a hardware register fragment: threads in a team tile along `period` in contiguous
 /// chunks of `group` elements (so `period / group` lanes cooperate along that axis).
@@ -100,28 +111,66 @@ struct AtomSpec {
     bool is_async        = false;
 };
 
-/// Formal description of a hardware target's hierarchy and collective atom set.
+/// Formal description of a hardware target's hierarchy, memory physics, and collective atom set (09 §2.3, §5.2).
 struct TargetSpec {
     std::string_view name;
-    u64 cta_level       = 1;
-    u64 thread_level    = 2;
-    u64 warp_size       = 32;
-    u64 max_cta_threads     = 1024;
-    u64 max_smem_bytes      = 166912; ///< Max shared memory per CTA (163 KiB opt-in on SM80; 99 KiB on SM86; 64 KiB on SM75).
-    u64 max_regs_per_thread = 255;    ///< Architectural per-thread 32-bit register limit.
-    u64 max_regs_per_cta    = 65536;  ///< Per-CTA register file limit (32-bit registers).
-    u64 reg_mem             = 0;
-    u64 shared_mem          = 1;
+    bool is_gpu              = true;
+    u64 sm                   = 80;  ///< GPU SM version (0 for CPU targets).
+    u64 cta_level            = 1;   ///< GPU CTA level (or CPU core level).
+    u64 thread_level         = 2;
+    u64 warp_size            = 32;
+    u64 simd_lanes           = 1;   ///< CPU FP32 SIMD vector lanes (1 on GPU SIMT).
+    u64 num_vec_regs         = 0;   ///< CPU vector register file count (e.g. 16 YMM, 32 ZMM).
+    u64 num_exec_units       = 108; ///< GPU SM count or CPU core count.
+    u64 max_cta_threads      = 1024;
+    u64 max_threads_per_unit = 2048; ///< GPU max resident threads/SM.
+    u64 max_ctas_per_unit    = 32;   ///< GPU max resident CTAs/SM.
+    u64 max_smem_bytes       = 166912; ///< Max shared memory per CTA (163 KiB SM80; 99 KiB SM86; 64 KiB SM75).
+    u64 max_regs_per_thread  = 255;    ///< Architectural per-thread 32-bit register limit.
+    u64 max_regs_per_cta     = 65536;  ///< Per-CTA / per-SM register file limit (32-bit registers).
+    u64 l1_bytes             = 81920;  ///< GPU 2-CTA soft SMEM threshold or CPU per-core L1d capacity.
+    u64 l2_bytes             = 40ULL * 1024 * 1024; ///< GPU L2 cache or CPU per-core L2 capacity.
+    u64 l3_bytes             = 0;      ///< CPU shared L3 capacity.
+    u64 sector_bytes         = 32;     ///< Coalescing transaction granule: 32B GPU sector / 64B CPU cache line.
+    double dram_gbps         = 1555.0; ///< HBM / DRAM sustained bandwidth (GB/s).
+    double l2_gbps           = 4000.0; ///< Aggregate L2 bandwidth (GB/s) on GPU, or per-core L2 (GB/s) on CPU.
+    double l1_gbps           = 260.0;  ///< Per-core L1 bandwidth (GB/s) on CPU.
+    double peak_matrix_tflops = 312.0; ///< Tensor Core FP16->FP32 peak throughput (TFLOPS).
+    double peak_scalar_tflops = 19.5;  ///< SIMT FP32 total TFLOPS (GPU) or single-core FP32 TFLOPS (CPU).
+    double launch_us         = 3.5;    ///< GPU kernel launch or CPU OpenMP fork-join barrier latency (us).
+    u64 reg_mem              = 0;
+    u64 shared_mem           = 1;      ///< GPU SMEM or CPU L1.
+    u64 l2_mem               = 2;      ///< CPU L2.
+    u64 l3_mem               = 3;      ///< CPU L3.
     std::vector<AtomSpec> atoms;
 
     const AtomSpec* find_atom(u64 id) const;
+    std::vector<const AtomSpec*> atoms_of(AtomKind kind) const;
+    const AtomSpec* find_copy_atom(bool prefer_async = true) const;
+    const AtomSpec* find_reduce_atom(Int group, bool from_frag) const;
+
     bool is_collective(u64 id) const {
         const auto* a = find_atom(id);
         return a != nullptr && a->kind != AtomKind::Scalar;
     }
 };
 
-/// Built-in Ampere (SM80 / SM86) target specification matching `sched.sm80`.
+/// NVIDIA Turing SM75 target specification (e.g. GTX 1650 SUPER, SIMT-only, 64 KiB SMEM).
+const TargetSpec& sm75_target();
+
+/// Built-in Ampere SM80 target specification matching `sched.sm80` (A100, 163 KiB SMEM).
 const TargetSpec& sm80_target();
+
+/// Built-in Ampere SM86 target specification (RTX 3090, 99 KiB SMEM).
+const TargetSpec& sm86_target();
+
+/// Built-in Ada/Hopper+ SM89+ target specification (163 KiB SMEM).
+const TargetSpec& sm89_target();
+
+/// Construct a GPU target specification for the given SM architecture number.
+TargetSpec gpu_target(u64 sm);
+
+/// Construct a CPU target specification for the given FP32 SIMD vector width and core count.
+TargetSpec cpu_target(u64 simd_lanes, u64 cores);
 
 } // namespace mim::plug::sched::ir

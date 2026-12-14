@@ -613,6 +613,24 @@ const Def* emit_op(World& w, u64 op, MathSpec spec) {
     return lam;
 }
 
+const Def* emit_horizontal(World& w, u64 comb, MathSpec spec, nat_t lanes) {
+    auto f32     = w.annex<math::F32>();
+    auto lam     = w.mut_lam(w.arr(lanes, f32), f32);
+    auto mode    = math::mode(w, comb == 0 ? arith_mode(spec) : extrema_mode(spec));
+    auto ax      = comb == 0 ? w.annex(math::arith::add) : w.annex(math::extrema::ieee754max);
+    auto fn      = w.app(w.app(ax, mode), w.annex<math::f32>());
+    const Def* x = lam->var();
+    // Lane zero follows the same pairings as merge_halves at every distance.
+    for (nat_t d = lanes / 2; d; d /= 2) {
+        DefVec perm(lanes);
+        for (nat_t i = 0; i < lanes; ++i)
+            perm[i] = x->proj(lanes, i ^ d);
+        x = zip2(w, lanes, fn, f32, f32, x, w.tuple(perm));
+    }
+    lam->set(true, x->proj(lanes, 0));
+    return lam;
+}
+
 bool can_vectorize_op(u64 op) { return op < num_ops; }
 
 const Def* emit_op_reg(World& w, u64 op, MathSpec spec, nat_t lanes) {

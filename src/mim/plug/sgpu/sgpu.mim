@@ -136,6 +136,7 @@ lam sc {nv nb r: Nat} (vars rel: «nv; I64», bufs: Bufs nb) (s: sched.Sc, st: S
             (st, sched.op_combine (comb, x, y))
         | Unit comb => (st, sched.op_identity comb)
         | Count e => (st, math.conv.s2f math.f32 (sched.ex_at @nv vars e))
+        | Horizontal (_, _, _, a) => sc @(nv, nb, r) (vars, rel, bufs) (a, st)
         | Guard (e, n, a) =>
             let (st, x) = sc @(nv, nb, r) (vars, rel, bufs) (a, st);
             (st, (0.0:F, x)#(core.icmp.ul (sched.ex_at @nv vars e, n)))
@@ -149,6 +150,7 @@ lam src_half {nb: Nat} (half: «nb; Bool», s: sched.Sc)@(core.pe.is_closed s): 
         | Comb (_, _, _) => ff
         | Unit _ => ff
         | Count _ => ff
+        | Horizontal (_, _, _, _) => ff
         | Guard (_, _, _) => ff
         | None => ff;
 
@@ -174,6 +176,7 @@ lam sc_reads (buf: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
         | Comb (_, a, b) => (sc_reads (buf, b), tt)#(sc_reads (buf, a))
         | Unit _ => ff
         | Count _ => ff
+        | Horizontal (_, _, _, a) => sc_reads (buf, a)
         | Guard (_, _, a) => sc_reads (buf, a)
         | None => ff;
 
@@ -279,6 +282,7 @@ lam is_load (s: sched.Sc)@(core.pe.is_closed s): Bool =
         | Comb (_, _, _) => ff
         | Unit _ => ff
         | Count _ => ff
+        | Horizontal (_, _, _, _) => ff
         | Guard (_, _, _) => ff
         | None => ff;
 
@@ -435,6 +439,7 @@ lam sc_has {nb: Nat} (bufs: Bufs nb, v: Nat, s: sched.Sc)@(core.pe.is_closed s):
         | Comb (_, a, b) => (sc_has @nb (bufs, v, a), tt)#(sc_has @nb (bufs, v, b))
         | Unit _ => ff
         | Count _ => ff
+        | Horizontal (_, _, _, a) => sc_has @nb (bufs, v, a)
         | Guard (_, _, a) => sc_has @nb (bufs, v, a)
         | None => ff;
 
@@ -508,6 +513,7 @@ lam factors (s: sched.Sc)@(core.pe.is_closed s): [sched.Sc, sched.Sc] =
         | Comb (_, a, b) => (a, b)
         | Unit _ => (s, s)
         | Count _ => (s, s)
+        | Horizontal (_, _, _, _) => (s, s)
         | Guard (_, _, _) => (s, s)
         | None => (s, s);
 
@@ -519,6 +525,7 @@ lam load_of (s: sched.Sc)@(core.pe.is_closed s): [Nat, sched.Ex] =
         | Comb (_, _, _) => (0, sched.Ex#Const 0I64)
         | Unit _ => (0, sched.Ex#Const 0I64)
         | Count _ => (0, sched.Ex#Const 0I64)
+        | Horizontal (_, _, _, _) => (0, sched.Ex#Const 0I64)
         | Guard (_, _, _) => (0, sched.Ex#Const 0I64)
         | None => (0, sched.Ex#Const 0I64);
 
@@ -1329,6 +1336,11 @@ anx lam exec_dev_as {np: Nat} (p: sched.Prog, nt: Nat, half: «np; Bool») (m0: 
     let (m0, m1, m4) = host @(nv, nb) (nt, halves) (‹nv; 0I64›, dev, (m0, m1, m4), body);
     let (m0, m1) = gpu.stream_sync (m0, m1, gpu.default_stream);
     gpu.auto_deinit (m0, drop_all @nb (m1, dev, halves, allocs), m4);
+
+anx lam prog_nt (p: sched.Prog): Nat =
+    let nt = p#nt;
+    let mn = p#min_nt;
+    core.select (core.ncmp.g (nt, 0), nt, core.select (core.ncmp.g (mn, 0), mn, 128));
 
 anx lam exec_dev {np: Nat} (p: sched.Prog, nt: Nat) (m0: mem.M 0, ps: «np; GF»): mem.M 0 = exec_dev_as @np (p, nt, ‹np; ff›) (m0, ps);
 ///

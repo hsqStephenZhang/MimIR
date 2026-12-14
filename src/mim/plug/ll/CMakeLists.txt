@@ -6,4 +6,6 @@ add_mim_plugin(ll
 add_mim_runtime(ll
     SOURCES
         rt/mim_rt.c
+    COMPILE_OPTIONS
+        -fPIC
 )
