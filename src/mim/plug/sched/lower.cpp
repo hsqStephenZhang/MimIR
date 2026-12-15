@@ -966,6 +966,44 @@ private:
         if (!staged)
             if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
         bool inner_panel = b.panel && *b.panel + 1 == val.dims.size();
+        // Over a source whose panel axis is innermost, each group of `pair_v` rows interleaves into whole panel rows.
+        if (b.kind == Kind::Keep && b.pair && inner_panel && val.dims.size() == 2 && val.red.empty() && b.owner.empty()
+            && !b.ring && !staged) {
+            auto rp = r[val.dims[*b.pair]], rn = r[val.dims[*b.panel]];
+            Int v = b.pair_v, pw = b.panel_w;
+            if (rp.size && *rp.size % v == 0 && rp.align % v == 0 && rn.size && *rn.size % pw == 0 && rn.align % pw == 0
+                && b.box[*b.panel].align % pw == 0) {
+                auto loop = [&](const SR& sr, Int step) {
+                    Stmt f;
+                    f.k    = StK::For;
+                    f.var  = vars_++;
+                    f.lo   = sr.lo;
+                    f.hi   = sr.hi;
+                    f.step = step;
+                    return f;
+                };
+                auto rows  = loop(rp, v);
+                auto strip = loop(rn, pw);
+                auto kv = var(rows.var), nv = var(strip.var);
+                SRs srs(2);
+                srs[0] = {nv, add(nv, cst(pw)), pw, pw, rn.bound, std::nullopt, pw};
+                srs[1] = {kv, add(kv, cst(v)), v, v, rp.bound, std::nullopt, v};
+                std::vector<Ex> sps(2);
+                out_.push_back(&rows.body);
+                out_.push_back(&strip.body);
+                nest(srs, 0, sps, [&] {
+                    std::vector<Ex> p(spec_.ext.size(), cst(0)), q(2);
+                    q[*b.panel] = p[val.dims[*b.panel]] = sps[0];
+                    q[*b.pair] = p[val.dims[*b.pair]] = sps[1];
+                    store(b, cell(b, q), val.input ? input(w, q) : eval(w, p), false);
+                });
+                out_.pop_back();
+                emit(std::move(strip));
+                out_.pop_back();
+                emit(std::move(rows));
+                return;
+            }
+        }
         // A pair layout is copied in runs of 32 cells along the pair axis, the panel axis outside them.
         Int run        = b.pair ? std::max<Int>(32, b.pair_v) : 0;
         bool run_pair  = b.pair && run % b.pair_v == 0 && val.dims.size() == 2 && r[val.dims[*b.pair]].size

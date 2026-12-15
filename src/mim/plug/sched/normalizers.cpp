@@ -72,6 +72,21 @@ const Def* normalize_peak(const Def* type, const Def* c, const Def* arg) {
     }
 }
 
+const Def* normalize_lay_of(const Def* type, const Def* c, const Def* arg) {
+    auto& w                     = type->world();
+    auto [spec, s, h, holes, v] = arg->projs<5>();
+    auto in                     = gather(c, spec, s, h, holes);
+    auto val                    = Lit::isa(v);
+    if (!in || !val || !w.driver().is_loaded("samx")) return nullptr;
+    try {
+        auto target = ir::amx_target(w.driver().arg_nat("sched", "cores").value_or(1));
+        ir::pad_tile_tails(in->spec, *in->root, target);
+        for (const auto& n : ir::derive_tile_ports(in->spec, *in->root, target))
+            if (n.val == *val && n.action != "direct") return w.lit_nat(n.lay);
+        throw ir::Violation{std::format("no tile atom reads v{} from a buffer", *val)};
+    } catch (const ir::Violation& e) { return reject(type, arg, "sched.lay_of", e); }
+}
+
 const Def* normalize_spec_of(const Def* type, const Def* c, const Def* arg) {
     auto [V, X] = c->as<App>()->callee()->as<App>()->args<2>([](const Def* d) { return Lit::isa(d); });
     if (!V || !X || !arg->is_closed()) return nullptr;

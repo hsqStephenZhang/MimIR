@@ -1,5 +1,6 @@
 #include <cmath>
 
+#include <optional>
 #include <random>
 
 #include <doctest/doctest.h>
@@ -159,7 +160,8 @@ TEST_CASE("tile-port: NN, NT, TN and TT derive their packing") {
         CHECK(notes[1].runs == 2);
         CHECK(notes[1].bytes == 64 * 64 * 2);
         if (ta) {
-            CHECK(notes[0].lay == lay::panel(0, 32));
+            // Each 16 × 32 tile of the copy of A is contiguous.
+            CHECK(notes[0].lay == lay::pair(1, 16, 0, 32));
             CHECK(notes[0].bytes == 32 * 64 * 2);
         }
         CHECK(notes[1].lay == (tb ? lay::pair(0, 16, 1, 2) : lay::pair(1, 16, 0, 2)));
@@ -294,10 +296,9 @@ TEST_CASE("tile-port: a prepacked B is read as it is") {
     CHECK(wrong == 0);
 }
 
-TEST_CASE("tile-port: K blocks of a prepacked B, and tiles seeded from a carry near the core") {
+TEST_CASE("tile-port: a prepacked B blocked by the K panel its tiles reuse, and tiles seeded from a carry") {
     auto target = amx_target(1);
-    auto lay    = lay::pair(0, 16, 1, 2, 6);
-    auto pre    = [&](size_t v) {
+    auto pre    = [&](size_t v, std::optional<u64> lay) {
         auto n = node(sched::Sched_ctor::Keep);
         n->vs  = {v};
         n->mem = target.l2_mem;
@@ -307,11 +308,6 @@ TEST_CASE("tile-port: K blocks of a prepacked B, and tiles seeded from a carry n
         return n;
     };
     Spec pack{{64, 64, 128}, {input({N, K}), compute({N, K}, 0, {{0, {ax(N), ax(K)}}})}, {1}};
-    auto pack_root = node(sched::Sched_ctor::Block);
-    pack_root->kids.push_back(pre(1));
-    auto copy = node(sched::Sched_ctor::Atom);
-    copy->vs  = {1};
-    pack_root->kids.push_back(over({{N, lit(16)}}, std::move(copy)));
     auto spec = gemm(64, 64, 128, false, true);
     auto a    = node(sched::Sched_ctor::Atom);
     a->vs     = {2};
@@ -331,11 +327,17 @@ TEST_CASE("tile-port: K blocks of a prepacked B, and tiles seeded from a carry n
     blk->kids.push_back(std::move(near));
     blk->kids.push_back(over({{K, lit(64)}}, over({{M, lit(32)}, {N, lit(32)}}, std::move(tile))));
     auto root = node(sched::Sched_ctor::Block);
-    root->kids.push_back(pre(1));
+    root->kids.push_back(pre(1, std::nullopt));
     root->kids.push_back(over({{N, lit(64)}}, over({{M, lit(64)}}, std::move(blk))));
     auto notes = derive_tile_ports(spec, *root, target);
     REQUIRE(notes.size() == 2);
     CHECK(notes[1].action == "prepacked");
+    CHECK(notes[1].lay == lay::pair(0, 16, 1, 2, 6));
+    auto pack_root = node(sched::Sched_ctor::Block);
+    pack_root->kids.push_back(pre(1, notes[1].lay));
+    auto copy = node(sched::Sched_ctor::Atom);
+    copy->vs  = {1};
+    pack_root->kids.push_back(over({{N, lit(16)}}, std::move(copy)));
     auto prog = lower(spec, *root, {}, {}, 1, true, target);
     check_tile_atoms(prog, target);
     // The tiles start from the carry and overwrite it, so nothing is added cell by cell.

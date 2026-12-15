@@ -150,6 +150,9 @@ anx lam keep_as {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl lay: Nat, body: Sch
     (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#Some lay, ff, body, option.Opt#None);
 anx lam prepacked {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl lay: Nat): Sched (V, X) =
     (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#Some lay, tt, (Sched (V, X))#Hole, option.Opt#None);
+/// A `prepacked` in the layout `sched.lower` derives for the tile atoms that read it; `lay_of` names that layout for the packing program.
+anx lam prepacked_auto {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl: Nat): Sched (V, X) =
+    (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#None, tt, (Sched (V, X))#Hole, option.Opt#None);
 /// A `keep` whose box slides along `axis` as a ring: a line buffer.
 anx lam ring {V X: Nat} {n: Nat} (vs: List n (Idx V), lvl: Nat, axis: Idx X, body: Sched (V, X)): Sched (V, X) =
     (Sched (V, X))#Keep (n, vs, option.Opt#Some lvl, option.Opt#None, ff, body, option.Opt#Some axis);
@@ -719,6 +722,8 @@ axm check_launch: [p: Prog, nt: Nat] → Prog, normalize_check_launch;
 axm lower: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower;
 /// Like `lower`, using the math specification `ms` (`sched.math_spec`).
 axm lower_with: {V X: Nat} → [ms: Nat, spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat»] → Prog, normalize_lower_with;
+/// The layout `lower` gives the buffer of value `v` that tile atoms read, as `lays` encodes it.
+axm lay_of: {V X: Nat} → [spec: Spec (V, X), s: Sched (V, X), h: Nat, holes: «h; Nat», v: Nat] → Nat, normalize_lay_of;
 ///
 /// Search small static CPU graphs for a fusion schedule under a logical scratch-cell budget.
 ///

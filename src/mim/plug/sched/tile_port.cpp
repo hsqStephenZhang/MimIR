@@ -1,6 +1,7 @@
 #include "mim/plug/sched/tile_port.h"
 
 #include <algorithm>
+#include <bit>
 #include <format>
 #include <map>
 #include <optional>
@@ -46,6 +47,23 @@ u64 derive_lay(const TilePort& port, std::span<const MmaAxis> axes) {
         return lay::pair(pos(cols[1].axis), u64(cols[1].extent), pos(cols[0].axis), u64(cols[0].extent));
     auto inner = pos(cols[0].axis);
     return inner + 1 == axes.size() ? lay::Rows : lay::panel(inner, u64(port.row_elems));
+}
+
+u64 buffer_lay(const TilePort& port, std::span<const MmaAxis> axes, Int pair_ext, Int block) {
+    auto lay = derive_lay(port, axes);
+    auto pos = [&](MmaAxis a) { return u64(std::ranges::find(axes, a) - axes.begin()); };
+    std::vector<TileDigit> rows, cols;
+    for (const auto& d : port.digits)
+        (d.col ? cols : rows).push_back(d);
+    if (!lay::is_pair(lay) && rows.size() == 1 && cols.size() == 1 && rows[0].axis != cols[0].axis)
+        lay = lay::pair(pos(rows[0].axis), u64(port.rows), pos(cols[0].axis), u64(port.row_elems));
+    if (!lay::is_pair(lay)) return lay;
+    auto pair_pos = (lay >> 3) & 7;
+    auto v        = Int((lay >> 6) & 63);
+    if (axes[pair_pos] == MmaAxis::K && block > 0 && block < pair_ext && std::has_single_bit(u64(block))
+        && block % v == 0)
+        lay |= u64(std::countr_zero(u64(block))) << 24;
+    return lay;
 }
 
 namespace {
@@ -107,18 +125,45 @@ bool path_to(Node& n, const Node* goal, std::vector<Node*>& path) {
     return false;
 }
 
-/// The `keep` of `v` that covers the last node of `path`: an ancestor, or an earlier sibling in a `Block`.
-Node* keep_of(const std::vector<Node*>& path, size_t v) {
+/// The `keep` of `v` that covers the last node of `path`, an ancestor or an earlier sibling in a `Block`, and the
+/// index of the first node of `path` within it.
+std::pair<Node*, size_t> keep_of(const std::vector<Node*>& path, size_t v) {
     auto has = [&](const Node* n) { return n->kind == Sched_ctor::Keep && std::ranges::contains(n->vs, v); };
     for (size_t i = path.size(); i-- != 0;) {
-        if (has(path[i])) return path[i];
+        if (has(path[i])) return {path[i], i + 1};
         if (i + 1 < path.size() && path[i]->kind == Sched_ctor::Block)
             for (auto& k : path[i]->kids) {
                 if (k.get() == path[i + 1]) break;
-                if (has(k.get())) return k.get();
+                if (has(k.get())) return {k.get(), i + 1};
             }
     }
-    return nullptr;
+    return {nullptr, 0};
+}
+
+bool carries_tiles(const Node& n, const TargetSpec& target) {
+    return n.kind == Sched_ctor::Block && std::ranges::any_of(n.kids, [&](const NodeP& k) {
+               return k->kind == Sched_ctor::Carry && k->mem == target.reg_mem;
+           });
+}
+
+/// The extent of axis `d` at `path[w]`, within the tiles of the loops above it.
+Int extent_at(const Spec& spec, const std::vector<Node*>& path, size_t w, size_t d) {
+    auto e = Int(spec.ext[d]);
+    for (size_t i = 0; i != w; ++i)
+        if (path[i]->kind == Sched_ctor::Over)
+            for (const auto& t : path[i]->tiles)
+                if (t.d == d && t.ts.kind == Size_ctor::Lit) e = std::min(e, Int(t.ts.n));
+    return e;
+}
+
+/// The outermost tile of axis `d` from `path[w]` down to the accumulators in tiles: the part of a buffer that the
+/// micro tiles below reuse together.
+Int reuse_tile(const std::vector<Node*>& path, size_t w, size_t d, const TargetSpec& target) {
+    for (size_t i = w; i != path.size() && !carries_tiles(*path[i], target); ++i)
+        if (path[i]->kind == Sched_ctor::Over)
+            for (const auto& t : path[i]->tiles)
+                if (t.d == d && t.ts.kind == Size_ctor::Lit) return Int(t.ts.n);
+    return 0;
 }
 
 } // namespace
@@ -272,12 +317,16 @@ std::vector<PortNote> derive_tile_ports(const Spec& spec, Node& root, const Targ
             note.lay = derive_lay(port, axes);
             std::vector<Node*> path;
             path_to(root, a, path);
-            if (auto* k = keep_of(path, acc.v)) {
+            auto kd       = con->dim[2];
+            auto lay_from = [&](size_t w) {
+                return buffer_lay(port, axes, extent_at(spec, path, w, kd), reuse_tile(path, w, kd, target));
+            };
+            if (auto [k, w] = keep_of(path, acc.v); k) {
                 note.action = k->pre ? "prepacked" : k->lay ? "kept" : src.input ? "keep" : "producer";
                 if (k->lay)
                     note.lay = *k->lay;
                 else
-                    k->lay = note.lay;
+                    k->lay = note.lay = lay_from(w);
                 notes.push_back(std::move(note));
                 continue;
             }
@@ -332,6 +381,7 @@ std::vector<PortNote> derive_tile_ports(const Spec& spec, Node& root, const Targ
             if (!best)
                 throw Violation{std::format("`{}` operand v{} fits no scratch buffer of {} bytes", atom.name, acc.v,
                                             target.l2_bytes)};
+            note.lay     = lay_from(*best);
             auto* parent = path[*best - 1];
             auto& slot   = *std::ranges::find_if(parent->kids, [&](const NodeP& k) { return k.get() == path[*best]; });
             // As `block(keep(v, Hole), body)` in a schedule: the body keeps the ranges it had.

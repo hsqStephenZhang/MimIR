@@ -33,6 +33,9 @@ std::expected<TileBind, TileConflict> bind_tile(const TilePort& port,
 
 /// The layout of a buffer whose dimension `i` is logical axis `axes[i]` and every tile of which binds `port`.
 u64 derive_lay(const TilePort& port, std::span<const MmaAxis> axes);
+/// `derive_lay` for a buffer the schedule materializes: each tile is contiguous, and when the micro tiles reuse
+/// `block` cells of the pair axis out of `pair_ext`, that axis is cut into blocks of `block` outermost.
+u64 buffer_lay(const TilePort& port, std::span<const MmaAxis> axes, Int pair_ext, Int block);
 
 /// Pads the axes of the tile atoms in `root` to whole tiles: a tile atom reads each input it pads through a zero-padded
 /// copy, which `derive_tile_ports` then materializes in the port's layout, and each padded output is copied back to
