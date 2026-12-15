@@ -52,13 +52,32 @@ const Def* Conv::convert(Lam* old_lam) {
     return wrapper;
 }
 
+/// The CPS function behind a direct-style callee - also behind a branch `(f₀, ..., fₙ)#i`, as long as every arm is
+/// one: `core.select` over two direct-style functions builds such a branch.
+static const Def* isa_cps_callee(const Def* callee) {
+    if (auto wrapped = Axm::isa<cps2ds_dep>(callee)) return wrapped->arg();
+
+    if (auto extract = callee->isa<Extract>())
+        if (auto tuple = extract->tuple()->isa<Tuple>()) {
+            auto arms = DefVec(tuple->num_ops());
+            for (size_t i = 0, e = tuple->num_ops(); i != e; ++i) {
+                auto wrapped = Axm::isa<cps2ds_dep>(tuple->op(i));
+                if (!wrapped) return nullptr;
+                arms[i] = wrapped->arg();
+            }
+            auto& w = extract->world();
+            return w.extract(w.tuple(arms), extract->index());
+        }
+
+    return nullptr;
+}
+
 const Def* Conv::rewrite_imm_App(const App* old_app) {
     auto new_arg    = rewrite(old_app->arg());
     auto new_callee = rewrite(old_app->callee());
 
     if (liftable())
-        if (auto wrapped = Axm::isa<cps2ds_dep>(new_callee))
-            return lift(wrapped->arg(), {new_arg}, rewrite(old_app->type()));
+        if (auto k = isa_cps_callee(new_callee)) return lift(k, {new_arg}, rewrite(old_app->type()));
 
     return new_world().app(new_callee, new_arg);
 }

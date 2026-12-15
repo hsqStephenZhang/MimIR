@@ -1,0 +1,21 @@
+// RUN: rm -f %{s:stem}.ll
+// RUN: %mim -p opt %s -p ll -o -
+// RUN: clang %{s:stem}.ll -o %t -Wno-override-module
+// RUN: %t       ; test $? -eq 9
+// RUN: %t 1     ; test $? -eq 14
+
+// A call through a branch between two direct-style functions - what `core.select` over functions builds -
+// is converted like a direct call, to a CPS call through the same branch.
+
+plugin core;
+plugin cps;
+plugin mem;
+
+use core.ops.u.w;
+
+lam f(a: I32): I32 = 2I32 + a;
+lam g(a: I32): I32 = 3I32 * a;
+
+extern fun main(m: mem.M 0, argc: I32, argv: mem.Ptr0 «core.idx2nat argc; mem.Ptr0 mem.Char»): [mem.M 0, I32] =
+    let h = core.select (core.icmp.e (argc, 1I32), g, f);
+    return (m, h argc + f argc + g argc);
