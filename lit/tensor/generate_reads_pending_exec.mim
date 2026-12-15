@@ -1,0 +1,22 @@
+// RUN: %mim -p opt -p ll %s -X ll:o=%t.ll
+// RUN: clang %t.ll %S/generate_reads_pending_aux.c -o %t -Wno-override-module
+// RUN: %t | %FileCheck %s
+
+// A generate body that reads another tensor: `doubled` and the generated tensor are distinct buffers,
+// so the flip does not overwrite rows it still has to read.
+
+plugin core;
+plugin mem;
+plugin tensor;
+plugin math;
+
+use tensor;
+
+let F32 = math.F32;
+
+extern fun flip_sum (x: Tensor 2 (5, 4) F32): Tensor 2 (5, 4) F32 =
+    let doubled = binary (math.arith.add math.mode.none) (x, x);
+    return (generate @(F32, 2) (5, 4) (λ (i: «2; I64»): F32 =
+        get (doubled, (core.conv.u 0 5 (core.wrap.sub 0 (4I64, i#0₂)), core.conv.u 0 4 (i#1₂)))));
+
+// CHECK: ok

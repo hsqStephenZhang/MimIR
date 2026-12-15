@@ -96,9 +96,18 @@ const Def* AddMem::rewrite_imm_Pi(const Pi* pi) {
 
 const Def* AddMem::rewrite_mut_Lam(Lam* old_lam) {
     if (pinned_ || pins_.contains(old_lam)) {
-        auto _  = fe::Restore(pinned_, true);
-        auto __ = fe::Restore<const Def*>(curr_mem_, nullptr);
-        return Rewriter::rewrite_mut_Lam(old_lam);
+        // The chain pauses in here, but rewrite_imm_App may still advance it.
+        auto entering = !pinned_ && curr_mem_;
+        if (entering) frames_[active_].mem = curr_mem_;
+        const Def* new_def;
+        {
+            auto _   = fe::Restore(pinned_, true);
+            auto __  = fe::Restore<const Def*>(curr_mem_, nullptr);
+            auto ___ = fe::Restore(memless_, entering ? old_lam : memless_);
+            new_def  = Rewriter::rewrite_mut_Lam(old_lam);
+        }
+        if (entering) curr_mem_ = frames_[active_].mem;
+        return new_def;
     }
 
     auto& w      = new_world();
@@ -165,8 +174,28 @@ size_t AddMem::owner(const App* app) {
     return active_;
 }
 
+bool AddMem::hoistable(const App* app) {
+    if (!memless_ || !has_mem_ty(app->type())) return false;
+    auto boundary = scheduler_->nest()[memless_];
+    auto early    = scheduler_->early(app);
+    return boundary && early && Nest::lca(early, boundary) != boundary;
+}
+
 const Def* AddMem::rewrite_imm_App(const App* app) {
-    if (!curr_mem_) return Rewriter::rewrite_imm_App(app);
+    if (!curr_mem_) {
+        // A memory operation below a pinned Lam - an `affine.For` body, say - that depends on nothing bound in there
+        // joins the paused chain: left unthreaded, it keeps a memory that the chain's next operation consumes as well,
+        // and an equal allocation there would collapse with it into one buffer.
+        if (hoistable(app)) {
+            auto _               = fe::Restore(pinned_, false);
+            auto __              = fe::Restore<Lam*>(memless_, nullptr);
+            curr_mem_            = frames_[active_].mem;
+            auto new_app         = thread(app);
+            frames_[active_].mem = std::exchange(curr_mem_, nullptr);
+            return new_app;
+        }
+        return Rewriter::rewrite_imm_App(app);
+    }
 
     if (Axm::isa<mem::fresh>(app)) return new_world().app(rewrite(app->arg(2, 1)), curr_mem_);
 

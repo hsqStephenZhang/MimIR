@@ -206,6 +206,10 @@ const Def* LowerToMem::rewrite(const Def* old_def) {
     auto app = old_def->isa<App>();
     if (app && wants_fresh_mem(app)) {
         if (auto new_def = fe::lookup(fresh_memo_, old_def)) return new_def;
+        // Its fresh memory is requested once, in front of the enclosing continuation (see rewrite_mut_Lam); an op
+        // that runs once per call of a direct-style lam would reuse that memory - and its buffer - in every call.
+        if (old_def->has_free_vars_in(ds_vars_))
+            old_def->blame("cannot bufferize: tensor op depends on a direct-style function's parameter").bail();
         auto new_def = rewrite_imm_App(app);
         fresh_memo_.emplace(old_def, new_def);
         return new_def;
@@ -214,10 +218,27 @@ const Def* LowerToMem::rewrite(const Def* old_def) {
 }
 
 const Def* LowerToMem::rewrite_mut_Lam(Lam* lam) {
-    return shape_poly_.contains(lam) ? uncurry(lam) : DS2CPS::rewrite_mut_Lam(lam);
+    if (shape_poly_.contains(lam)) return uncurry(lam);
+    if (Lam::isa_cn(lam) || !liftable()) return DS2CPS::rewrite_mut_Lam(lam);
+
+    // A direct-style lam in a continuation's body - a `generate`'s element body, say - cannot carry a `mem.fresh` in
+    // front of its body; the requests of the ops lowered inside it are wired in front of that continuation instead
+    // (see rewrite_filter_body). So the new lam may mention that continuation's fresh memories, and must be scoped
+    // like any other such rewrite: what depends on its Var lives in the continuation's scope, and a sibling that
+    // reaches the same lam - a closed helper, say - re-derives it with requests of its own.
+    auto var = lam->has_var();
+    bind_old(var);
+    auto _       = fe::Restore(ds_vars_, var ? old_world().vars().insert(ds_vars_, var) : ds_vars_);
+    auto new_lam = DS2CPS::rewrite_mut_Lam(lam);
+    for (auto& scope : scopes_)
+        scope.old2new.erase(lam);
+    return map(lam, new_lam);
 }
 
 std::array<const Def*, 2> LowerToMem::rewrite_filter_body(Lam* old_lam, Lam* new_lam) {
+    // See rewrite_mut_Lam.
+    if (!Lam::isa_cn(new_lam) && liftable()) return RWPhase::rewrite_filter_body(old_lam, new_lam);
+
     auto _ = fe::Restore(fresh_memo_, {});
     return DS2CPS::rewrite_filter_body(old_lam, new_lam);
 }

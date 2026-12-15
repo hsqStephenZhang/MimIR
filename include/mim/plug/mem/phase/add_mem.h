@@ -40,6 +40,8 @@ private:
     void activate(size_t frame);
     Lam* thread(Lam* old_lam, Lam* new_lam);
     size_t owner(const App* app); ///: The Frame whose chain @p app joins.
+    /// Does @p app join the active Frame's chain although reached below AddMem::memless_?
+    bool hoistable(const App* app);
 
     const Def* curr_mem_ = nullptr;  ///< The live memory in the new World, if any.
     fe::Vector<Frame> frames_;       ///< The continuations being rewritten.
@@ -47,6 +49,7 @@ private:
     Scheduler* scheduler_ = nullptr; ///< Of the function being rewritten.
     bool pinned_          = false;   ///< Are we below a Lam of AddMem::pins_?
     LamSet pins_;
+    Lam* memless_ = nullptr; ///< The outermost pinned Lam the active Frame's chain reached, if we are below it.
 };
 
 } // namespace mim::plug::mem::phase

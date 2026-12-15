@@ -64,6 +64,8 @@ private:
     bool tensors_seen_ = false;
     /// Per-lam memo for the ops that consume a fresh memory (see LowerToMem::rewrite).
     DefMap<const Def*> fresh_memo_;
+    /// The Var%s of the direct-style lams whose requests go to the enclosing continuation (see rewrite_mut_Lam).
+    Vars ds_vars_;
 };
 
 } // namespace mim::plug::tensor::phase

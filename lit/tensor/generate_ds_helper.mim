@@ -1,0 +1,28 @@
+// RUN: %mim -p opt -p ll %s -X ll:o=%t.ll
+// RUN: clang %t.ll %S/generate_ds_helper_aux.c -o %t -Wno-override-module
+// RUN: %t | %FileCheck %s
+
+// A closed direct-style helper that lowers a tensor op is reached from two functions: each gets a copy whose
+// memory request is wired into *its* continuation.
+
+plugin core;
+plugin mem;
+plugin tensor;
+plugin math;
+
+use tensor;
+
+let F32 = math.F32;
+
+lam helper (i: «2; I64»)@ff: F32 =
+    let rows = generate @(F32, 2) (5, 4) (λ (j: «2; I64»): F32 = math.conv.s2f (23, 8) (j#0₂));
+    get (binary (math.arith.add math.mode.none) (rows, rows), (core.conv.u 0 5 (core.wrap.sub 0 (4I64, i#0₂)), core.conv.u 0 4 (i#1₂)));
+
+extern fun flip2 (x: Tensor 2 (5, 4) F32): Tensor 2 (5, 4) F32 =
+    return (generate @(F32, 2) (5, 4) (λ (i: «2; I64»): F32 =
+        math.arith.add math.mode.none (helper i, get (x, (core.conv.u 0 5 (i#0₂), core.conv.u 0 4 (i#1₂))))));
+
+extern fun flip_sq (x: Tensor 2 (5, 4) F32): Tensor 2 (5, 4) F32 =
+    return (generate @(F32, 2) (5, 4) (λ (i: «2; I64»): F32 = math.arith.mul math.mode.none (helper i, helper i)));
+
+// CHECK: ok
