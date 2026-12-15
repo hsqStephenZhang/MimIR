@@ -224,6 +224,79 @@ lam load_of (s: sched.Sc)@(core.pe.is_closed s): [Nat, sched.Ex] =
         | Guard (_, _, _) => (0, sched.Ex#Const 0I64)
         | None => (0, sched.Ex#Const 0I64);
 
+/// Whether `s` is a lone `Store` of a loaded cell, and its buffer and cell and those it loads.
+lam copy_of (s: sched.Stmts)@(core.pe.is_closed s): [Bool, Nat, sched.Ex, Nat, sched.Ex] =
+    let no = (ff, 0, sched.Ex#Const 0I64, 0, sched.Ex#Const 0I64);
+    let from = λ (buf: Nat, idx: sched.Ex, val: sched.Sc, next: sched.Stmts): [Bool, Nat, sched.Ex, Nat, sched.Ex] =
+        match val with
+            | Load (src, sidx) => (is_nil next, buf, idx, src, sidx)
+            | Op (_, _, _, _) => no
+            | Call (_, _, _, _) => no
+            | Comb (_, _, _) => no
+            | Unit _ => no
+            | Count _ => no
+            | Horizontal (_, _, _, _) => no
+            | Guard (_, _, _) => no
+            | None => no;
+    match s with
+        | Nil => no
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => no
+        | When (_, _, _) => no
+        | Init (_, _, _, _) => no
+        | Store (buf, idx, val, next) => from (buf, idx, val, next)
+        | Accum (_, _, _, _, _) => no
+        | Atom (_, _, _) => no
+        | Vec (_, _, _, _, _, _, _) => no
+        | Unroll (_, _, _, _, _) => no;
+
+/// Whether `e` is the constant `c`.
+lam is_const (e: sched.Ex, c: Nat)@(core.pe.is_closed e): Bool =
+    match e with
+        | Const x    => core.icmp.e (x, core.bitcast I64 c)
+        | Var _      => ff
+        | Add (_, _) => ff
+        | Sub (_, _) => ff
+        | Mul (_, _) => ff
+        | Shr (_, _) => ff
+        | Mod (_, _) => ff
+        | Min (_, _) => ff
+        | Max (_, _) => ff
+        | Xor (_, _) => ff
+        | Div (_, _) => ff;
+
+/// The rows and columns of a loop nest `s` that copies between a tile buffer and an F32 buffer, if it is one: whether it loads the tiles, the loop variables and starts, the tile buffer and its cell, and the other buffer and its cell.
+lam tile_copy_of {nb: Nat} (env: Env nb, s: sched.Stmts)@(core.pe.is_closed s): [Bool, Bool, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex] =
+    let (vr, lo_r, len_r, _, in_r, _) = sched.head s;
+    let (vc, lo_c, len_c, _, in_c, after_c) = sched.head in_r;
+    let (is_copy, dst, didx, src, sidx) = copy_of in_c;
+    let slots = λ (buf: Nat): Bool = core.ncmp.g ((e_slots @nb env)#(core.idx 0 nb buf), 0);
+    let half = λ (buf: Nat): Bool = (e_half @nb env)#(core.idx 0 nb buf);
+    let load = slots dst;
+    let (tb, tidx, mb, midx) = ((dst, didx, src, sidx), (src, sidx, dst, didx))#(core.bit1.neg 2 load);
+    let one = core.bit2.xor 2 (slots dst, slots src);
+    let tbi = core.idx 0 nb tb;
+    let row = (e_row @nb env)#(tbi);
+    let rows = core.nat.mul (core.nat.div ((e_slots @nb env)#(tbi), core.nat.div (core.select (core.ncmp.e (row, 0), 16, row), 16)), 16);
+    let whole = core.bit2.and 2 (is_const (len_r, rows), is_const (len_c, row));
+    let ok = core.bit2.and 2 (is_copy, core.bit2.and 2 (is_nil after_c, core.bit2.and 2 (one, core.bit2.and 2 (whole, core.bit1.neg 2 (half mb)))));
+    (ok, load, vr, lo_r, vc, lo_c, tb, tidx, mb, midx);
+
+/// Whether the loop nest `s` copies 16 rows of 32 BF16 into the pair-interleaved block of `amx.pair16`, and its loop variables and starts and the buffers and cells it stores and loads.
+lam pair_copy_of {nv nb: Nat} (env: Env nb, s: sched.Stmts)@(core.pe.is_closed s): [Bool, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex] =
+    let (vr, lo_r, len_r, _, in_r, _) = sched.head s;
+    let (vc, lo_c, len_c, _, in_c, after_c) = sched.head in_r;
+    let (is_copy, dst, didx, src, sidx) = copy_of in_c;
+    let plain = λ (buf: Nat): Bool =
+        let b = core.idx 0 nb buf;
+        core.bit2.and 2 ((e_half @nb env)#(b), core.ncmp.e ((e_slots @nb env)#(b), 0));
+    let at = λ (e: sched.Ex, r c: I64): I64 = sched.ex_at @nv ((‹nv; 0I64›#(core.idx 0 nv vr) ← r)#(core.idx 0 nv vc) ← c) e;
+    let d0 = at (didx, 0I64, 0I64);
+    let step = λ (e: sched.Ex, r c x: I64): Bool = core.icmp.e (at (e, r, c), core.wrap.add 0 (at (e, 0I64, 0I64), x));
+    let shape = core.bit2.and 2 (step (didx, 0I64, 1I64, 1I64), core.bit2.and 2 (step (didx, 0I64, 2I64, 32I64), core.bit2.and 2 (step (didx, 1I64, 0I64, 2I64), step (sidx, 0I64, 1I64, 1I64))));
+    let sizes = core.bit2.and 2 (is_const (len_r, 16), is_const (len_c, 32));
+    let ok = core.bit2.and 2 (core.bit2.and 2 (is_copy, is_nil after_c), core.bit2.and 2 (core.bit2.and 2 (sizes, shape), core.bit2.and 2 (plain dst, plain src)));
+    (ok, vr, lo_r, vc, lo_c, dst, didx, src, sidx);
+
 /// The operands of the `tdpbf16ps` whose box `body` loops over: the loop variables and starts of its rows, columns and reduction, and the buffers and cells of C, A and B.
 lam atom_parts (body: sched.Stmts)@(core.pe.is_closed body): [Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex] =
     let (vm, lo_m, _, _, in_m, _) = sched.head body;
@@ -363,6 +436,42 @@ lam move {nb t: Nat} (out: Bool, env: Env nb, bufs: «nb; Flat», buf: Nat, i: N
     let j = core.nat.add (i, 1);
     (λ (s: St t): St t = s, λ (s: St t): St t = move @(nb, t) (out, env, bufs, buf, j, s))#(core.ncmp.l (j, n)) s;
 
+/// Loads or stores the tiles of the tile buffer of `tile_copy_of s`, slot `i` and on, from or to the cells of the other buffer.
+lam copy_tiles {nv nb t: Nat} (env: Env nb, bufs: «nb; Flat», vars rel: «nv; I64», s: sched.Stmts, i: Nat, st: St t)@(core.pe.is_closed s): St t =
+    let (_, load, vr, lo_r, vc, lo_c, tb, tidx, mb, midx) = tile_copy_of @nb (env, s);
+    let b = core.idx 0 nb tb;
+    let (n, row, base) = ((e_slots @nb env)#(b), (e_row @nb env)#(b), (e_base @nb env)#(b));
+    let per = core.nat.div (row, 16);
+    let (dr, dc) = (core.bitcast I64 (core.nat.mul (core.nat.div (i, per), 16)), core.bitcast I64 (core.nat.mul (core.nat.rem (i, per), 16)));
+    let (vr, vc) = (core.idx 0 nv vr, core.idx 0 nv vc);
+    let at_t = rel#vr ← core.wrap.add 0 (sched.ex_at @nv rel lo_r, dr);
+    let j0 = nat_of (sched.ex_at @nv (at_t#vc ← core.wrap.add 0 (sched.ex_at @nv rel lo_c, dc)) tidx);
+    let slot = core.nat.add (base, core.nat.add (core.nat.mul (core.nat.div (core.nat.div (j0, row), 16), per), core.nat.div (core.nat.rem (j0, row), 16)));
+    let slot = core.idx 0 t slot;
+    let r0 = core.wrap.add 0 (sched.ex_at @nv vars lo_r, dr);
+    let at_m = vars#vc ← core.wrap.add 0 (sched.ex_at @nv vars lo_c, dc);
+    let c0 = sched.ex_at @nv (at_m#vr ← r0) midx;
+    let stride = core.wrap.mul 0 (core.wrap.sub 0 (sched.ex_at @nv (at_m#vr ← core.wrap.add 0 (r0, 1I64)) midx, c0), 4I64);
+    let p = cellp @nb (env, bufs) (mb, c0);
+    let (m, ts, ca) = st;
+    let get = λ (_: []): St t = let (m, x) = amx.load @0 (16, 64) (m, p, stride); (m, ts#(slot) ← x, ca);
+    let put = λ (_: []): St t = (amx.store @0 (16, 64) (m, p, stride, ts#(slot)), ts, empty);
+    let st = (put, get)#(load) ();
+    let j = core.nat.add (i, 1);
+    (λ (st: St t): St t = st, λ (st: St t): St t = copy_tiles @(nv, nb, t) (env, bufs, vars, rel, s, j, st))#(core.ncmp.l (j, n)) st;
+
+/// Runs the loop nest `s` of `pair_copy_of` as one `amx.pair16`.
+lam copy_pairs {nv nb t: Nat} (env: Env nb, bufs: «nb; Flat», vars: «nv; I64», s: sched.Stmts, st: St t)@(core.pe.is_closed s): St t =
+    let (_, vr, lo_r, vc, lo_c, dst, didx, src, sidx) = pair_copy_of @(nv, nb) (env, s);
+    let (vr, vc) = (core.idx 0 nv vr, core.idx 0 nv vc);
+    let r0 = sched.ex_at @nv vars lo_r;
+    let at = vars#vc ← sched.ex_at @nv vars lo_c;
+    let s0 = sched.ex_at @nv (at#vr ← r0) sidx;
+    let stride = core.wrap.mul 0 (core.wrap.sub 0 (sched.ex_at @nv (at#vr ← core.wrap.add 0 (r0, 1I64)) sidx, s0), 2I64);
+    let (m, ts, _) = st;
+    let m = amx.pair16 @0 (m, cellp @nb (env, bufs) (src, s0), stride, cellp @nb (env, bufs) (dst, sched.ex_at @nv (at#vr ← r0) didx));
+    (m, ts, empty);
+
 /// `move` of every tile buffer `buf`, `buf + 1`, … that `want` selects.
 lam move_all {nb t: Nat} (out: Bool, env: Env nb, bufs: «nb; Flat», want: Nat → Bool, buf: Nat, s: St t)@(core.ncmp.l (buf, nb)): St t =
     let b = core.idx 0 nb buf;
@@ -463,7 +572,12 @@ mutual
         let (is_init, ibuf) = init_of ss;
         let init = core.bit2.and 2 (is_init, tile_buf ibuf);
         let simple = core.bit2.or 2 (flat, core.bit2.or 2 (init, core.bit2.or 2 (is_nil ss, tiled (ff, ss))));
-        let s = (flat_here, here)#(simple) s;
+        let (copy, _, _, _, _, _, _, _, _, _) = tile_copy_of @nb (env, ss);
+        let copy = core.bit2.and 2 (core.bit1.neg 2 flat, copy);
+        let (pairs, _, _, _, _, _, _, _, _) = pair_copy_of @(nv, nb) (env, ss);
+        let plain = λ (s: St t): St t = (flat_here, here)#(simple) s;
+        let plain = λ (s: St t): St t = (plain, λ (s: St t): St t = copy_pairs @(nv, nb, t) (env, bufs, vars, ss, s))#(pairs) s;
+        let s = (plain, λ (s: St t): St t = copy_tiles @(nv, nb, t) (env, bufs, vars, rel, ss, 0, s))#(copy) s;
         match ss with
             | Nil => s
             | For (_, _, _, _, _, _, _, _, _, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)

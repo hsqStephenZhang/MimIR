@@ -49,3 +49,10 @@ axm store: {a: Nat} → [rows colb: Nat] → [mem.M a, p: mem.Ptr (I8, a), strid
 /// `c[i, j] + Σ_h (a[i, 2h] · B[2h, j] + a[i, 2h+1] · B[2h+1, j])` with products and sums in F32 and denormal inputs flushed to zero.
 ///
 axm dot_bf16: [m n k: Nat] → [c a b: Tile] → Tile;
+///
+/// ### pair16
+///
+/// Copies 16 rows of 16 pairs of BF16 from `src`, `src + stride`, … to the 1 KiB at `dst` with the rows and the pairs swapped: row `h` of `dst` holds pair `h` of each source row, as `dot_bf16` reads its `b`.
+/// It is not a tile instruction: the `ll` backend emits AVX-512 loads, shuffles and stores.
+///
+axm pair16: {a: Nat} → [mem.M a, src: mem.Ptr (I8, a), stride: I64, dst: mem.Ptr (I8, a)] → mem.M a;

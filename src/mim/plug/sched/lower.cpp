@@ -233,6 +233,10 @@ struct Bind {
     /// The axis whose `pair_v` consecutive cells sit innermost within each cell of the panel axis.
     std::optional<size_t> pair;
     Int pair_v = 1;
+    /// When non-zero, the pair axis is cut into blocks of `pair_blk` cells outermost, `pair_blk_cells` apart.
+    Int pair_blk = 0, pair_blk_cells = 0;
+    /// A tile carry that starts from the carry below it and so overwrites it when it closes.
+    bool seeded = false;
     /// Bank-conflict-free XOR swizzle for row-major 2D+ tiles (`idx ^ (((idx >> (swiz_shift + swiz_m)) & ((1 << swiz_bits) - 1)) << swiz_m)`).
     int swiz_bits = 0, swiz_m = 3, swiz_shift = 0;
     /// Distributed register ownership layout, if the buffer is dealt out among parallel executors.
@@ -500,14 +504,15 @@ private:
         b->lane_axis = lane_axis;
         b->stride.assign(box.size(), 1);
         if (lay && lay::is_pair(*lay)) {
-            auto pa = *lay & 7, pp = (*lay >> 3) & 7, pv = (*lay >> 6) & 15, pw = *lay >> 10 & 0x1fff;
+            auto pa = *lay & 7, pp = (*lay >> 3) & 7, pv = (*lay >> 6) & 63, pw = *lay >> 12 & 0x7ff, pb = *lay >> 24 & 31;
             if (box.size() != 2 || pa == pp || pa >= 2 || pp >= 2 || pv < 2 || pw < 2)
                 throw Violation{
                     std::format("pair layout ({}, {}, {}, {}) needs two distinct axes of a 2D box", pa, pw, pp, pv)};
             b->panel   = pa;
             b->panel_w = Int(pw);
-            b->pair    = pp;
-            b->pair_v  = Int(pv);
+            b->pair     = pp;
+            b->pair_v   = Int(pv);
+            b->pair_blk = pb ? Int(1) << pb : 0;
         } else if (lay && *lay == lay::Swizzle) {
             if (box.size() >= 2) {
                 auto cols = u64(std::max<Int>(1, box.back().cap));
@@ -583,11 +588,13 @@ private:
             if (b->panel == i || b->comb == i) continue;
             b->stride[i] = b->cells * b->panel_w;
             auto cap     = std::max<Int>(1, box[i].cap);
-            b->cells *= b->pair == i ? (cap + b->pair_v - 1) / b->pair_v * b->pair_v : cap;
+            auto unit    = b->pair != i ? 1 : b->pair_blk ? b->pair_blk : b->pair_v;
+            b->cells *= (cap + unit - 1) / unit * unit;
         }
         if (b->panel) {
-            b->panel_rest = b->cells;
+            b->panel_rest = b->pair_blk ? b->pair_blk : b->cells;
             auto cap      = std::max<Int>(1, box[*b->panel].cap);
+            b->pair_blk_cells = (cap + b->panel_w - 1) / b->panel_w * b->panel_w * b->panel_rest;
             b->cells *= (cap + b->panel_w - 1) / b->panel_w * b->panel_w;
         }
         b->box = std::move(box);
@@ -624,6 +631,26 @@ private:
         emit(std::move(s));
     }
 
+    bool within(const SR& in, const SR& out) const {
+        if (same(in.lo, out.lo) && same(in.hi, out.hi)) return true;
+        if (is_cst(out.lo) && is_cst(out.hi) && out.lo->c <= in.bound.lo && in.bound.hi <= out.hi->c) return true;
+        if (in.lo->k != ExK::Var) return false;
+        auto it = inside_.find(size_t(in.lo->c));
+        if (it == inside_.end()) return false;
+        const auto& [range, step] = it->second;
+        return same(in.hi, add(in.lo, cst(step))) && within(range, out);
+    }
+
+    /// The range of the loop variable `x` when it stays within one aligned run of `w` cells of axis `i`.
+    const SR* run_of(const Bind& b, size_t i, const Ex& x, Int w) const {
+        if (b.ring == i || x->k != ExK::Var) return nullptr;
+        if (auto it = var_range_.find(size_t(x->c)); it != var_range_.end()) {
+            const auto& rx = it->second;
+            if (rx.cap <= w && b.box[i].align % w == 0 && rx.align % w == 0) return &rx;
+        }
+        return nullptr;
+    }
+
     Ex cell(const Bind& b, const std::vector<Ex>& q) const {
         Ex idx = cst(0);
         for (size_t i = 0; i != q.size(); ++i) {
@@ -640,11 +667,25 @@ private:
                 idx     = add(idx, add(mul(in, b.owner.part_in[i]),
                                        mul(div(sub(x, in), b.owner.part[i]), b.owner.part_out[i])));
             } else if (b.panel == i && b.pair) {
+                if (auto rx = run_of(b, i, q[i], b.panel_w)) {
+                    auto in = sub(q[i], rx->lo);
+                    idx     = add(idx, add(mul(sub(rx->lo, b.box[i].lo), b.panel_rest), mul(in, b.pair_v)));
+                    continue;
+                }
                 auto in = mod(x, b.panel_w);
                 idx     = add(idx, add(mul(sub(x, in), b.panel_rest), mul(in, b.pair_v)));
             } else if (b.pair == i) {
+                if (auto rx = run_of(b, i, q[i], b.pair_v)) {
+                    auto base = sub(rx->lo, b.box[i].lo);
+                    auto blk  = b.pair_blk ? mul(div(base, b.pair_blk), b.pair_blk_cells) : cst(0);
+                    if (b.pair_blk) base = mod(base, b.pair_blk);
+                    idx = add(idx, add(blk, add(mul(base, b.panel_w), sub(q[i], rx->lo))));
+                    continue;
+                }
+                auto blk = b.pair_blk ? mul(div(x, b.pair_blk), b.pair_blk_cells) : cst(0);
+                if (b.pair_blk) x = mod(x, b.pair_blk);
                 auto in = mod(x, b.pair_v);
-                idx     = add(idx, add(mul(sub(x, in), b.panel_w), in));
+                idx     = add(idx, add(blk, add(mul(sub(x, in), b.panel_w), in)));
             } else if (b.panel == i) {
                 if (b.ring != i && q[i]->k == ExK::Var) {
                     if (auto it = var_range_.find(size_t(q[i]->c)); it != var_range_.end()) {
@@ -925,6 +966,10 @@ private:
         if (!staged)
             if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
         bool inner_panel = b.panel && *b.panel + 1 == val.dims.size();
+        // A pair layout is copied in runs of 32 cells along the pair axis, the panel axis outside them.
+        Int run        = b.pair ? std::max<Int>(32, b.pair_v) : 0;
+        bool run_pair  = b.pair && run % b.pair_v == 0 && val.dims.size() == 2 && r[val.dims[*b.pair]].size
+                     && *r[val.dims[*b.pair]].size % run == 0 && r[val.dims[*b.pair]].align % run == 0;
         if (b.kind == Kind::Keep && b.panel && val.red.empty() && b.owner.empty() && !b.ring && b.panel_w > 1
             && (inner_panel ? !b.pair : b.panel_w <= 16)) {
             size_t pa = *b.panel;
@@ -936,12 +981,25 @@ private:
                 for (size_t i = 0; i != val.dims.size(); ++i)
                     if (i != pa) order.push_back(i);
                 order.push_back(pa);
+                if (run_pair) std::swap(order.front(), order.back());
+                auto pr = r[val.dims[order.back()]];
                 auto emit_strip = [&](const SR& strip) {
                     SRs srs;
                     srs.reserve(order.size());
                     for (size_t idx : order)
                         srs.push_back(idx == pa ? strip : r[val.dims[idx]]);
                     std::vector<Ex> sps(order.size());
+                    Stmt runs;
+                    if (run_pair) {
+                        runs.k    = StK::For;
+                        runs.var  = vars_++;
+                        runs.lo   = pr.lo;
+                        runs.hi   = pr.hi;
+                        runs.step = run;
+                        auto v    = var(runs.var);
+                        srs.back() = {v, add(v, cst(run)), run, run, pr.bound, std::nullopt, run};
+                        out_.push_back(&runs.body);
+                    }
                     nest(srs, 0, sps, [&] {
                         std::vector<Ex> p(spec_.ext.size(), cst(0));
                         std::vector<Ex> q(val.dims.size());
@@ -953,6 +1011,10 @@ private:
                         Sc x   = val.input ? input(w, q) : (staged ? value(*staged, cell(*staged, q)) : eval(w, p));
                         store(b, c, x, false);
                     });
+                    if (run_pair) {
+                        out_.pop_back();
+                        emit(std::move(runs));
+                    }
                 };
                 if (pm.cap <= pw) {
                     emit_strip(pm);
@@ -1271,7 +1333,9 @@ private:
             steps_.push_back({t.d, ts, x.lo, par, n.at, n.at_n});
             auto v = var(f.var);
             if (exact) {
+                inside_[f.var] = {x, ts};
                 body(v, add(v, cst(ts)), ts, ts, std::nullopt, step_align);
+                inside_.erase(f.var);
             } else if (x.size && *x.size <= ts) {
                 body(v, x.hi, *x.size, *x.size, std::nullopt, x.align);
             } else {
@@ -1797,10 +1861,7 @@ private:
             std::vector<size_t> guarded_axes;
             if (below.kind != Kind::Global)
                 for (size_t i = 0; i != rs.size(); ++i) {
-                    bool same_box = same(rs[i].lo, below.box[i].lo) && same(rs[i].hi, below.box[i].hi);
-                    bool inside   = is_cst(below.box[i].lo) && is_cst(below.box[i].hi)
-                                 && below.box[i].lo->c <= rs[i].bound.lo && rs[i].bound.hi <= below.box[i].hi->c;
-                    if (same_box || inside) continue;
+                    if (within(rs[i], below.box[i])) continue;
                     covered = false;
                     if (b.space == MemSpace::Reg) {
                         // Keep `rs` on `b.box` so register indexing stays linear in `rel` space (and statically
@@ -1813,7 +1874,7 @@ private:
                     }
                 }
             std::vector<Ex> q(rs.size());
-            bool acc = b.kind == Kind::Carry && !complete(b);
+            bool acc = b.kind == Kind::Carry && !complete(b) && !b.seeded;
             if (acc && below.kind == Kind::Global && b.first_red && b.owner.empty() && names(b.v, *root_) == 1) {
                 {
                     Stmt w;
@@ -2093,6 +2154,18 @@ private:
         return res;
     }
 
+    /// Whether the tile carry `b` can start from the carry below it, which saves adding it back cell by cell.
+    bool seedable(const Bind& b, const Node& n) const {
+        if (!target_.num_tiles || n.mem != target_.reg_mem || bound_[b.v].size() < 2 || lifted(b.v) || b.lanes != 1
+            || !b.owner.empty() || b.ring)
+            return false;
+        const auto& below = *bound_[b.v][bound_[b.v].size() - 2];
+        if (below.kind != Kind::Carry || below.lanes != 1 || !below.owner.empty() || below.ring) return false;
+        for (size_t i = 0; i != b.box.size(); ++i)
+            if (!within(b.box[i], below.box[i])) return false;
+        return true;
+    }
+
     void carry(const Node& n, const SRs& r, std::span<const NodeP> rest = {}) {
         for (auto v : n.vs) {
             const auto& val = spec_.vals[v];
@@ -2158,7 +2231,15 @@ private:
             auto& b = *scopes_.back().back();
             b.tree_merge = tree_merge;
             bound_[v].push_back(&b);
-            init(b);
+            if (seedable(b, n)) {
+                const auto& below = *bound_[v][bound_[v].size() - 2];
+                std::vector<Ex> q(b.box.size());
+                touched_[b.buf] = true;
+                nest(b.box, 0, q, [&] { store(b, cell(b, q), value(below, cell(below, q)), false); });
+                b.seeded = true;
+            } else {
+                init(b);
+            }
             if (auto rule = lifted(v); rule && rule->law == 4 && rule->vs[1] == v) {
                 b.cnt_buf = scratch(b.cells);
                 Stmt init_cnt;
@@ -2298,6 +2379,8 @@ private:
     std::vector<bool> has_raw_acc_;
     int in_peel_ = 0;
     std::map<size_t, SR> var_range_;
+    /// For a tile loop variable `v`, the range that `[v, v + step)` stays within, and the step.
+    std::map<size_t, std::pair<SR, Int>> inside_;
     std::vector<std::vector<Stmt>*> out_;
     std::vector<std::vector<size_t>*> alloc_;
     std::vector<std::vector<Bind*>> bound_;
@@ -2421,3 +2504,4 @@ Prog lower(const Spec& spec,
 }
 
 } // namespace mim::plug::sched::ir
+

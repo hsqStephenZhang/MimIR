@@ -467,7 +467,9 @@ pub mod lays
     pub lam comb (i w: Nat): Nat = core.nat.add (1048577, core.nat.add (i, core.nat.mul (8, w)));
     pub let swizzle = 2097152;
     /// Panels of `w` along the `i`-th axis whose cells each hold `v` consecutive cells of the `j`-th axis innermost: with `(i, j) = (n, k)`, `w = 16` and `v = 2` it is the pair-interleaved B of `amx.tdpbf16ps`.
-    pub lam vnni (i w j v: Nat): Nat = core.nat.add (8388608, core.nat.add (i, core.nat.add (core.nat.mul (8, j), core.nat.add (core.nat.mul (64, v), core.nat.mul (1024, w)))));
+    pub lam vnni (i w j v: Nat): Nat = core.nat.add (8388608, core.nat.add (i, core.nat.add (core.nat.mul (8, j), core.nat.add (core.nat.mul (64, v), core.nat.mul (4096, w)))));
+    /// `vnni` whose `j`-th axis is cut into blocks of `2^lb` cells outermost, each holding all panels.
+    pub lam vnni_blk (i w j v lb: Nat): Nat = core.nat.add (vnni (i, w, j, v), core.nat.mul (16777216, lb));
 end
 ///
 /// ## Target Data
@@ -527,7 +529,7 @@ pub mod amx
     pub let l3 = 3;
     pub let dram = 4;
     pub let tdpbf16ps = 80;
-    pub let b_tile = 8405121;
+    pub let b_tile = lays.vnni (1, 16, 0, 2);
 end
 
 ///

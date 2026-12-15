@@ -28,10 +28,11 @@ constexpr u64 swizzle_bms(u64 b, u64 m_elems_shift, u64 s) {
     return SwizzleParam | ((b & 0xFu) << 0) | ((m_elems_shift & 0xFu) << 4) | ((s & 0xFu) << 8);
 }
 /// Panels of `w` along `panel_pos` whose cells hold `v` consecutive cells of `pair_pos` innermost: VNNI for `v = 2`.
-constexpr u64 pair(u64 panel_pos, u64 w, u64 pair_pos, u64 v) {
-    return Pair | panel_pos | (pair_pos << 3) | (v << 6) | (w << 10);
+/// With `log_blk > 0`, `pair_pos` is cut into blocks of `2^log_blk` cells outermost, each holding all panels.
+constexpr u64 pair(u64 panel_pos, u64 w, u64 pair_pos, u64 v, u64 log_blk = 0) {
+    return Pair | panel_pos | (pair_pos << 3) | (v << 6) | (w << 12) | (log_blk << 24);
 }
-constexpr bool is_pair(u64 lay_id) { return (lay_id & ~(Pair - 1)) == Pair; }
+constexpr bool is_pair(u64 lay_id) { return (lay_id & Pair) && (lay_id >> 29) == 0; }
 constexpr bool is_swizzle_param(u64 lay_id) { return (lay_id & SwizzleParam) != 0; }
 constexpr bool is_swizzle(u64 lay_id) { return lay_id == Swizzle || is_swizzle_param(lay_id); }
 constexpr u64 swizzle_b(u64 lay_id) { return lay_id & 0xFu; }

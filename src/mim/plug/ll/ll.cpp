@@ -1819,6 +1819,38 @@ std::optional<std::string> Emitter::emit_amx(BB& bb, const std::string& name, co
         std::print(bb.body().emplace_back(), "call void @llvm.x86.tilestored64.internal(i16 {}, i16 {}, ptr {}, i64 {}, x86_amx {})",
                    rows, colb, v_p, v_stride, v_t);
         return std::string();
+    } else if (auto pair = Axm::isa<amx::pair16>(def)) {
+        auto [m, src, stride, dst] = pair->args<4>();
+        emit_unsafe(m);
+        auto v_src    = emit(src);
+        auto v_stride = emit(stride);
+        auto v_dst    = emit(dst);
+        std::vector<std::string> rows(16);
+        for (int i = 0; i != 16; ++i) {
+            auto off = bb.assign(std::format("{}.o{}", name, i), "mul i64 {}, {}", v_stride, i);
+            auto p   = bb.assign(std::format("{}.p{}", name, i), "getelementptr i8, ptr {}, i64 {}", v_src, off);
+            rows[i]  = bb.assign(std::format("{}.r{}", name, i), "load <16 x i32>, ptr {}, align 4", p);
+        }
+        // Each round rotates the bits of (row, column) left by one, so four rounds transpose the 16 × 16 cells.
+        std::string lo, hi;
+        for (int j = 0; j != 8; ++j) {
+            lo += std::format("{}i32 {}, i32 {}", j ? ", " : "", j, 16 + j);
+            hi += std::format("{}i32 {}, i32 {}", j ? ", " : "", 8 + j, 24 + j);
+        }
+        for (int round = 0; round != 4; ++round) {
+            std::vector<std::string> next(16);
+            for (int i = 0; i != 8; ++i) {
+                auto n         = std::format("{}.s{}.{}", name, round, i);
+                next[2 * i]     = bb.assign(n + "l", "shufflevector <16 x i32> {}, <16 x i32> {}, <16 x i32> <{}>", rows[i], rows[i + 8], lo);
+                next[2 * i + 1] = bb.assign(n + "h", "shufflevector <16 x i32> {}, <16 x i32> {}, <16 x i32> <{}>", rows[i], rows[i + 8], hi);
+            }
+            rows = std::move(next);
+        }
+        for (int i = 0; i != 16; ++i) {
+            auto p = bb.assign(std::format("{}.d{}", name, i), "getelementptr i8, ptr {}, i64 {}", v_dst, 64 * i);
+            std::print(bb.body().emplace_back(), "store <16 x i32> {}, ptr {}, align 4", rows[i], p);
+        }
+        return std::string();
     } else if (auto dot = Axm::isa<amx::dot_bf16>(def)) {
         declare("x86_amx @llvm.x86.tdpbf16ps.internal(i16, i16, i16, x86_amx, x86_amx, x86_amx)");
         auto [sh, args] = dot->uncurry_args<2>();

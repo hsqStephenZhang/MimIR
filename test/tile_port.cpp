@@ -48,6 +48,14 @@ NodeP gemm_sched(size_t c, u64 nc, u64 kc, u64 mc, u64 mr = 32, u64 nr = 32, u64
     return over({{N, lit(nc)}}, over({{K, lit(kc)}}, over({{M, lit(mc)}}, std::move(micro))));
 }
 
+// The stores that add to a cell outside the atoms.
+size_t accumulations(const std::vector<Stmt>& ss) {
+    size_t n = 0;
+    for (const auto& s : ss)
+        if (s.k != StK::Atom) n += (s.k == StK::Store && s.acc) + accumulations(s.body);
+    return n;
+}
+
 Val input(std::vector<size_t> dims) { return {true, std::move(dims), 0, {}, {}, 0}; }
 Val compute(std::vector<size_t> dims, u64 op, std::vector<Access> reads, std::vector<size_t> red = {}) {
     return {false, std::move(dims), op, std::move(reads), std::move(red), 0};
@@ -284,4 +292,95 @@ TEST_CASE("tile-port: a prepacked B is read as it is") {
             wrong += c[m * 64 + n] != want;
         }
     CHECK(wrong == 0);
+}
+
+TEST_CASE("tile-port: K blocks of a prepacked B, and tiles seeded from a carry near the core") {
+    auto target = amx_target(1);
+    auto lay    = lay::pair(0, 16, 1, 2, 6);
+    auto pre    = [&](size_t v) {
+        auto n = node(sched::Sched_ctor::Keep);
+        n->vs  = {v};
+        n->mem = target.l2_mem;
+        n->lay = lay;
+        n->pre = true;
+        n->kids.push_back(node(sched::Sched_ctor::Hole));
+        return n;
+    };
+    Spec pack{{64, 64, 128}, {input({N, K}), compute({N, K}, 0, {{0, {ax(N), ax(K)}}})}, {1}};
+    auto pack_root = node(sched::Sched_ctor::Block);
+    pack_root->kids.push_back(pre(1));
+    auto copy = node(sched::Sched_ctor::Atom);
+    copy->vs  = {1};
+    pack_root->kids.push_back(over({{N, lit(16)}}, std::move(copy)));
+    auto spec = gemm(64, 64, 128, false, true);
+    auto a    = node(sched::Sched_ctor::Atom);
+    a->vs     = {2};
+    a->atom   = 80;
+    auto reg  = node(sched::Sched_ctor::Carry);
+    reg->vs   = {2};
+    reg->mem  = 0;
+    reg->axis = K;
+    auto tile = node(sched::Sched_ctor::Block);
+    tile->kids.push_back(std::move(reg));
+    tile->kids.push_back(over({{K, lit(32)}}, over({{M, lit(16)}, {N, lit(16)}}, std::move(a))));
+    auto near  = node(sched::Sched_ctor::Carry);
+    near->vs   = {2};
+    near->mem  = target.l2_mem;
+    near->axis = K;
+    auto blk   = node(sched::Sched_ctor::Block);
+    blk->kids.push_back(std::move(near));
+    blk->kids.push_back(over({{K, lit(64)}}, over({{M, lit(32)}, {N, lit(32)}}, std::move(tile))));
+    auto root = node(sched::Sched_ctor::Block);
+    root->kids.push_back(pre(1));
+    root->kids.push_back(over({{N, lit(64)}}, over({{M, lit(64)}}, std::move(blk))));
+    auto notes = derive_tile_ports(spec, *root, target);
+    REQUIRE(notes.size() == 2);
+    CHECK(notes[1].action == "prepacked");
+    auto prog = lower(spec, *root, {}, {}, 1, true, target);
+    check_tile_atoms(prog, target);
+    // The tiles start from the carry and overwrite it, so nothing is added cell by cell.
+    CHECK(accumulations(prog.body) == 0);
+    auto x = random(64 * 128, 9), w = random(64 * 128, 10);
+    auto packed = run(pack, lower(pack, *pack_root, {}, {}, 1, true, target), {w, {}}, target)[1];
+    // W[0, 64] starts the second K block, which follows the 64 rows of the first.
+    CHECK(packed[64 * 64] == w[64]);
+    auto c       = run(spec, prog, {x, packed}, target)[2];
+    size_t wrong = 0;
+    for (size_t m = 0; m != 64; ++m)
+        for (size_t n = 0; n != 64; ++n) {
+            double want = 0;
+            for (size_t k = 0; k != 128; ++k)
+                want += x[m * 128 + k] * w[n * 128 + k];
+            wrong += c[m * 64 + n] != want;
+        }
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("tile-port: a padded K adds nothing when both operands come from producers with a bias") {
+    auto target = amx_target(1);
+    // c = (x + a) · (y + b): neither producer is zero where K is padded, only its copy for the atom is.
+    for (u64 k : {33, 63}) {
+        Spec spec{{32, 32, k},
+                  {input({M, K}), input({K, N}), input({M}), input({N}),
+                   compute({M, K}, 2, {{0, {ax(M), ax(K)}}, {2, {ax(M)}}}),
+                   compute({K, N}, 2, {{1, {ax(K), ax(N)}}, {3, {ax(N)}}}),
+                   compute({M, N}, 1, {{4, {ax(M), ax(K)}}, {5, {ax(K), ax(N)}}}, {K})},
+                  {6}};
+        auto root = gemm_sched(6, 32, 64, 32);
+        pad_tile_tails(spec, *root, target);
+        derive_tile_ports(spec, *root, target);
+        auto prog = lower(spec, *root, {}, {}, 1, true, target);
+        check_tile_atoms(prog, target);
+        auto x = random(32 * k, 11), y = random(32 * k, 12), a = random(32, 13), b = random(32, 14);
+        auto c       = run(spec, prog, {x, y, a, b}, target).at(spec.outs[0]);
+        size_t wrong = 0;
+        for (size_t m = 0; m != 32; ++m)
+            for (size_t n = 0; n != 32; ++n) {
+                double want = 0;
+                for (size_t h = 0; h != k; ++h)
+                    want += (x[m * k + h] + a[m]) * (y[h * 32 + n] + b[n]);
+                wrong += std::abs(c[m * 32 + n] - want) > 1e-9 * (1 + std::abs(want));
+            }
+        CHECK(wrong == 0);
+    }
 }

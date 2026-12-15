@@ -174,6 +174,32 @@ std::vector<std::string> pad_tile_tails(Spec& spec, Node& root, const TargetSpec
             std::ranges::transform(val.dims, val.dims.begin(), to_real);
             remapped[v] = true;
         }
+    // A producer is not zero beyond the reduction axes it shares with a tile atom, so it and what it reads keep their
+    // real extent, and the atom reads it through a zero-padded copy as it reads an input.
+    auto padded_dim
+        = [&](const Val& val) { return std::ranges::any_of(val.dims, [&](size_t d) { return real.contains(d); }); };
+    std::vector<size_t> work;
+    for (auto t : tiled)
+        for (const auto& acc : spec.vals[t].reads)
+            if (!spec.vals[acc.v].input && std::ranges::any_of(spec.vals[t].red, [&](size_t d) {
+                    return real.contains(d)
+                        && std::ranges::find(spec.vals[acc.v].dims, d) != spec.vals[acc.v].dims.end();
+                }))
+                work.push_back(acc.v);
+    while (!work.empty()) {
+        auto v = work.back();
+        work.pop_back();
+        if (remapped[v]) continue;
+        auto& val = spec.vals[v];
+        std::ranges::transform(val.dims, val.dims.begin(), to_real);
+        for (auto& r : val.reads) {
+            for (auto& cut : r.idx)
+                for (auto& term : cut.terms)
+                    term.d = to_real(term.d);
+            if (!spec.vals[r.v].input && padded_dim(spec.vals[r.v])) work.push_back(r.v);
+        }
+        remapped[v] = true;
+    }
     std::map<std::pair<size_t, std::vector<size_t>>, size_t> copies;
     for (size_t v = 0, n = spec.vals.size(); v != n; ++v)
         for (size_t i = 0; i != spec.vals[v].reads.size(); ++i) {
