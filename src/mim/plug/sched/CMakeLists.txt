@@ -22,7 +22,7 @@ add_mim_plugin(sched
 #   - `mim_sched_target` (T) has zero dependency on Lower or Machine.
 #   - `mim_sched_lower` (L) links T, never Machine.
 #   - `mim_sched_machine` (verification VM) links T, never Lower.
-add_library(mim_sched_target STATIC target.cpp)
+add_library(mim_sched_target STATIC target.cpp layout_port.cpp)
 add_dependencies(mim_sched_target mim_internal_sched)
 target_include_directories(mim_sched_target
     PRIVATE

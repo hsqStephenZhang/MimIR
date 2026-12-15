@@ -230,8 +230,8 @@ struct Bind {
     /// The axis stored innermost as `comb_n` panels of `comb_w` with the offset within a panel major.
     std::optional<size_t> comb;
     Int comb_w = 1, comb_n = 1;
-    /// Bank-conflict-free 16B-granule XOR swizzle for row-major 2D+ tiles (`idx ^ (((idx >> (swiz_shift + 3)) & ((1 << swiz_bits) - 1)) << 3)`).
-    int swiz_bits = 0, swiz_shift = 0;
+    /// Bank-conflict-free XOR swizzle for row-major 2D+ tiles (`idx ^ (((idx >> (swiz_shift + swiz_m)) & ((1 << swiz_bits) - 1)) << swiz_m)`).
+    int swiz_bits = 0, swiz_m = 3, swiz_shift = 0;
     /// Distributed register ownership layout, if the buffer is dealt out among parallel executors.
     OwnerLayout owner;
     /// Physical memory space where this binding resides (`Global`, `Shared`, or `Reg`).
@@ -486,8 +486,18 @@ private:
                 if (cols >= 16 && std::has_single_bit(cols)) {
                     int logC      = std::countr_zero(cols);
                     b->swiz_bits  = std::min(3, logC - 3);
+                    b->swiz_m     = 3;
                     b->swiz_shift = std::max(3, logC - 3);
                 }
+            }
+        } else if (lay && lay::is_swizzle_param(*lay)) {
+            int sb = int(lay::swizzle_b(*lay));
+            int sm = int(lay::swizzle_m(*lay));
+            int ss = int(lay::swizzle_s(*lay));
+            if (sb > 0 && sm >= 0 && ss >= sb) {
+                b->swiz_bits  = sb;
+                b->swiz_m     = sm;
+                b->swiz_shift = ss;
             }
         } else if (lay && *lay > lay::Comb && (*lay - lay::Comb - 1) % 8 < box.size()) {
             auto w = Int((*lay - lay::Comb - 1) / 8);
@@ -622,8 +632,8 @@ private:
             }
         }
         if (b.swiz_bits > 0) {
-            auto row_bits = mod(div(idx, Int(1) << (b.swiz_shift + 3)), Int(1) << b.swiz_bits);
-            idx           = bxor(idx, mul(row_bits, 8));
+            auto row_bits = mod(div(idx, Int(1) << (b.swiz_shift + b.swiz_m)), Int(1) << b.swiz_bits);
+            idx           = bxor(idx, mul(row_bits, Int(1) << b.swiz_m));
         }
         return idx;
     }

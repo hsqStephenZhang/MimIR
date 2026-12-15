@@ -55,8 +55,12 @@ struct GpuStageMetrics {
     u64 warp_n               = 0;
     u64 reg_tile_m           = 1; ///< SIMT per-thread register tile M (for arithmetic intensity).
     u64 reg_tile_n           = 1; ///< SIMT per-thread register tile N.
-    u64 elem_bytes           = 4;
-    u64 bk_step              = 0; ///< Reduction tile size BK (0 if non-tiled).
+    u64 elem_bytes             = 4;
+    u64 bk_step                = 0;     ///< Reduction tile size BK (0 if non-tiled).
+    u64 stage_smem_bytes       = 0;     ///< Per-stage SMEM payload loaded per K-step per CTA (0 -> smem_bytes / pipe_stages).
+    bool o2_ring               = false; ///< True when `sgpu.mim:o2_ring_exec` double-buffers k-group fragments + overlaps wait/bar.
+    double smem_bank_conflicts = 1.0;   ///< Worst-case SMEM 32-bank conflict factor (1.0 = conflict-free).
+    double fill_copy_eff       = 1.0;   ///< Effective thread utilization of `fill_16` async copy (`std::gcd(nt, cols/8)`).
 };
 
 /// Evaluate one GPU stage strictly from `TargetSpec` and physical metrics (zero ad-hoc class offsets).

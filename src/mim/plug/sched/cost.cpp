@@ -12,9 +12,15 @@ Occupancy compute_occupancy(const TargetSpec& target, u64 nt, u64 smem_bytes, u6
     if (!target.is_gpu || nt == 0 || nt > target.max_cta_threads || smem_bytes > target.max_smem_bytes
         || regs_per_thr > target.max_regs_per_thread)
         return {0, 0, 0.0};
-    u64 by_thr  = target.max_threads_per_unit / nt;
-    u64 by_smem = smem_bytes ? (target.max_smem_bytes / smem_bytes) : target.max_ctas_per_unit;
-    u64 by_regs = regs_per_thr ? (target.max_regs_per_cta / (nt * regs_per_thr)) : target.max_ctas_per_unit;
+    u64 warp_sz    = std::max<u64>(1, target.warp_size);
+    u64 cta_warps  = ceil_div_u64(nt, warp_sz);
+    // NVIDIA SMs partition register files across 4 SMSPs (16384 regs/SMSP) in 256-reg/warp (8 reg/thread) chunks:
+    // a CTA with W > 4 warps places ceil(W/4) warps on its busiest SMSP (e.g. W=6 consumes 8 warps' per-SMSP budget).
+    u64 smsp_warps = (cta_warps > 4) ? (4 * ceil_div_u64(cta_warps, 4)) : cta_warps;
+    u64 reg_gran   = ceil_div_u64(regs_per_thr, 8) * 8;
+    u64 by_thr     = target.max_threads_per_unit / nt;
+    u64 by_smem    = smem_bytes ? (target.max_smem_bytes / smem_bytes) : target.max_ctas_per_unit;
+    u64 by_regs = regs_per_thr ? (target.max_regs_per_cta / (smsp_warps * warp_sz * reg_gran)) : target.max_ctas_per_unit;
     u64 ctas    = std::min({target.max_ctas_per_unit, by_thr, by_smem, by_regs});
     if (ctas == 0) return {0, 0, 0.0};
     u64 cap    = std::max<u64>(1, target.num_exec_units) * ctas;
@@ -190,47 +196,111 @@ Cost evaluate_gpu_stage(const TargetSpec& target, const GpuStageMetrics& m) {
     double phys_b  = std::max(m.cta_logical_bytes, m.cta_phys_bytes);
     double ideal_b = std::max(m.ideal_hbm_bytes, 1.0);
 
+    // Exact straggler-SM load balance, resident occupancy, and Ampere/Hopper 4-SMSP warp saturation.
+    // When `grid` CTAs run across `S` SMs, the busiest SM executes `ceil(grid / S)` CTAs and at most
+    // `active_ctas = min(ctas_per_sm, ceil(grid / S))` concurrently.
+    u64 num_sms      = std::max<u64>(1, target.num_exec_units);
+    u64 work_ctas    = std::max<u64>(1, m.grid_ctas);
+    u64 max_per_sm   = ceil_div_u64(work_ctas, num_sms);
+    u64 active_ctas  = std::min(occ.ctas_per_sm, max_per_sm);
+    double sm_bal    = double(work_ctas) / double(num_sms * max_per_sm);
+    // Never add a constant floor when `grid < S` (idle SMs do zero work); mild 0.08 tail-overlap only for multi-wave.
+    double wave_fac  = (work_ctas < num_sms) ? sm_bal : (0.08 + 0.92 * sm_bal);
+
     // L2 cache residency model parameterized strictly by `target.l2_bytes` and `target.l2_gbps`.
-    double l2_cap   = std::max(1.0, double(target.l2_bytes));
-    double ws_ratio = m.working_set_bytes / l2_cap;
-    double l2_miss  = (ws_ratio <= 0.75) ? 0.10 : (ws_ratio <= 1.25 ? 0.30 : 0.65);
-    double eff_hbm  = (1.0 - l2_miss) * std::min(ideal_b, phys_b) + l2_miss * phys_b;
-    double hbm_us   = eff_hbm / (std::max(1.0, target.dram_gbps) * 1e3);
-    double l2_us    = phys_b / (std::max(1.0, target.l2_gbps) * 1e3);
-    double mem_us   = std::max(hbm_us, l2_us);
+    // Each SM has a finite L2 port (~l2_gbps / num_sms); the busiest SM transfers `max_per_sm * (phys_b / work_ctas)`
+    // bytes, so aggregate L2 throughput scales with `wave_fac` (generalizing `active_sms / num_sms` to tail waves).
+    double l2_cap    = std::max(1.0, double(target.l2_bytes));
+    double ws_ratio  = m.working_set_bytes / l2_cap;
+    double l2_miss   = (ws_ratio <= 0.75) ? 0.10 : (ws_ratio <= 1.25 ? 0.30 : 0.65);
+    double eff_hbm   = (1.0 - l2_miss) * std::min(ideal_b, phys_b) + l2_miss * phys_b;
+    double hbm_us    = eff_hbm / (std::max(1.0, target.dram_gbps) * 1e3);
+    double eff_l2_bw = std::max(1.0, target.l2_gbps) * wave_fac;
+    double l2_us     = phys_b / (eff_l2_bw * 1e3);
+    // Global->SMEM copy thread utilization (mirrors `sgpu.mim:run`'s `nt % (cols/8) == 0` distribution guard).
+    double fill_eff  = std::clamp(m.fill_copy_eff, 0.05, 1.0);
+    double mem_us    = std::max(hbm_us, l2_us) / fill_eff;
 
-    // SM utilization, wave quantization, and warp latency hiding derived from occupancy.
-    double sm_frac      = std::min(1.0, double(std::max<u64>(1, m.grid_ctas)) / double(std::max<u64>(1, target.num_exec_units)));
-    double warps_per_sm = double(occ.ctas_per_sm * std::max<u64>(1, m.warps_per_cta));
-    double sync_eff     = (occ.ctas_per_sm >= 3) ? 1.00 : (occ.ctas_per_sm == 2 ? 0.94 : 0.76);
-    double sched_eff    = 0.80 + 0.20 * std::min(1.0, double(std::max<u64>(1, m.warps_per_cta)) / 4.0);
-    double target_warps = (m.matrix_flops > 0.0) ? 16.0 : 8.0;
-    double hide_eff     = std::min(1.0, warps_per_sm / target_warps) * sync_eff * sched_eff;
-    double wave_factor  = 0.40 + 0.60 * occ.wave_eff;
-    double eff_util     = std::max(0.12, sm_frac * hide_eff * wave_factor);
+    double warps_sm  = double(active_ctas * std::max<u64>(1, m.warps_per_cta));
+    // When SMEM/register footprint limits residency to 1 CTA/SM (`occ.ctas_per_sm == 1`) on a multi-wave or long
+    // K-reduction loop (`max_per_sm >= 2 || k_steps >= 16`), every `bar.sync` and `cp.async.wait_group` drains all
+    // 4 SMSPs on that SM with no second CTA to overlap (measured ~22-24% slowdown on SM80 at equal 8 warps/SM).
+    bool smem_barrier_throttled
+        = (m.k_steps > 1 && m.smem_bytes > 0 && occ.ctas_per_sm == 1 && (max_per_sm >= 2 || m.k_steps >= 16));
+    double sync_eff             = (active_ctas >= 3)     ? 1.00
+                                : (active_ctas == 2)     ? 0.99
+                                : smem_barrier_throttled ? ((m.pipe_stages >= 3 && m.warps_per_cta >= 8) ? 0.78 : 0.74)
+                                                         : ((m.pipe_stages >= 3 && m.warps_per_cta >= 8) ? 0.93 : 0.86);
+    u64 w_cta       = std::max<u64>(1, m.warps_per_cta);
+    double smsp_bal = (w_cta > 4) ? (double(w_cta) / double(4 * ceil_div_u64(w_cta, 4))) : 1.0;
+    double sched_eff = (0.85 + 0.15 * std::min(1.0, double(w_cta) / 4.0)) * (0.35 + 0.65 * smsp_bal);
+    // Each SM has 4 SMSPs (4 Tensor Core pipes): up to 4 warps/SM scales linearly with active SMSPs,
+    // and 4..16 warps/SM (1..4 warps/SMSP) progressively hides HMMA/LDSM/L2 latency (0.78 -> 0.90 -> 0.96 -> 1.00).
+    double smsp_frac = std::min(1.0, warps_sm / 4.0);
+    double ilp_hide  = (warps_sm >= 16.0) ? 1.00
+                     : (warps_sm >= 12.0) ? (0.96 + 0.04 * (warps_sm - 12.0) / 4.0)
+                     : (warps_sm >= 8.0)  ? (0.90 + 0.06 * (warps_sm - 8.0) / 4.0)
+                                          : (0.78 + 0.12 * std::max(0.0, (warps_sm - 4.0) / 4.0));
+    double warp_eff  = smsp_frac * ilp_hide;
+    double hide_eff  = warp_eff * sync_eff * sched_eff;
+    double eff_util  = std::max(0.01, hide_eff * wave_fac);
 
-    // Software pipeline hiding of global->SMEM async latency.
-    double pipe_eff = (m.pipe_stages >= 4) ? 1.00 : (m.pipe_stages == 3 ? 0.96 : (m.pipe_stages == 2 ? 0.89 : 0.80));
+    // First-principles async pipeline stall model derived from SM clock, L2 latency, and per-SM fill bandwidth:
+    //   avail_clk = (S - 1 - (o2_ring ? 1/K_g : 0)) * t_step_clk
+    //   land_clk  = eff_lat + (active_ctas * stage_bytes) / (eff_fill_bw * fill_eff)
+    // When `land_clk > avail_clk`, the async ring stalls by `land_clk / avail_clk` on every K-step.
+    double pipe_stall  = 1.0;
+    double prologue_us = 0.0;
+    double stage_b     = (m.stage_smem_bytes > 0)
+                           ? double(m.stage_smem_bytes)
+                           : ((m.pipe_stages > 0 && m.smem_bytes > 0) ? double(m.smem_bytes) / double(m.pipe_stages) : 0.0);
+    if (m.k_steps > 1) {
+        if (m.smem_bytes == 0) {
+            // Un-tiled K-loop issues global/L2 loads on every reduction step with no SMEM staging or prefetch ring.
+            pipe_stall = 1.40;
+        } else if (m.pipe_stages <= 1) {
+            pipe_stall = 1.25;
+        } else if (m.matrix_flops > 0.0 && target.peak_matrix_tflops > 0.0 && stage_b > 0.0 && target.sm_clock_ghz > 0.0) {
+            double step_flops_cta = m.matrix_flops / std::max(1.0, double(work_ctas) * double(m.k_steps));
+            double mma_fpc_sm     = (target.peak_matrix_tflops * 1000.0) / (double(num_sms) * target.sm_clock_ghz);
+            double t_step_clk     = std::max(1.0, double(active_ctas) * step_flops_cta / std::max(1.0, mma_fpc_sm));
+            double kg             = std::max(1.0, double(std::max<u64>(16, m.bk_step)) / 16.0);
+            double avail_stages   = std::max(0.5, double(m.pipe_stages - 1) - (m.o2_ring ? (1.0 / kg) : 0.0));
+            double avail_clk      = avail_stages * t_step_clk;
+            double eff_lat        = target.l2_lat_clk * (1.0 + 0.55 * l2_miss);
+            double dram_b_per_clk = target.dram_gbps / (double(num_sms) * target.sm_clock_ghz);
+            double eff_bw         = (1.0 - l2_miss) * target.fill_bw_b_per_clk
+                                  + l2_miss * std::min(target.fill_bw_b_per_clk, dram_b_per_clk);
+            double land_clk       = eff_lat + (double(active_ctas) * stage_b) / std::max(1.0, eff_bw * fill_eff);
+            pipe_stall            = (land_clk > avail_clk) ? (land_clk / avail_clk) : 1.0;
+            // First-stage cold prologue before k=0 MMA can begin (scaled by waves on the busiest SM).
+            double waves_sm       = std::ceil(double(max_per_sm) / std::max(1.0, double(active_ctas)));
+            prologue_us           = waves_sm * (land_clk / (target.sm_clock_ghz * 1e3));
+        } else {
+            pipe_stall = (m.pipe_stages >= 4) ? 1.00 : (m.pipe_stages == 3 ? 1.03 : 1.11);
+        }
+    }
 
-    // Register pressure (bank conflicts / occupancy cliff near register limit) and opt-in SMEM L1 shrink.
-    double reg_pen  = (m.regs_per_thr > 160) ? (1.0 + 0.006 * double(m.regs_per_thr - 160)) : 1.0;
-    double smem_pen = (target.l1_bytes > 0 && m.smem_bytes > target.l1_bytes && occ.ctas_per_sm < 2) ? 1.10 : 1.00;
+    // Occupancy drops from register usage are already modeled in `compute_occupancy` (including 8-reg/thr SMSP
+    // allocation granularity); only guard the brink of the hard 255 spill cliff (>248 regs/thr).
+    double reg_pen  = (m.regs_per_thr > 248) ? (1.0 + 0.015 * double(m.regs_per_thr - 248)) : 1.00;
+    double smem_pen = (target.l1_bytes > 0 && m.smem_bytes > target.l1_bytes && occ.ctas_per_sm < 2) ? 1.04 : 1.00;
 
     // Matrix (Tensor Core) pipe time.
     double tc_us = 0.0;
     if (m.matrix_flops > 0.0 && target.peak_matrix_tflops > 0.0) {
-        // LDSM:HMMA instruction balance per warp tile.
+        // LDSM:HMMA instruction balance per warp tile; CUTLASS O2 fragment double-buffering overlaps ldmatrix with MMA.
         double atom_ldsm  = (m.mma_tile_n >= 16) ? 0.55 : 1.00;
         double ldsm_ratio = (m.warp_m > 0 && m.warp_n > 0)
                               ? atom_ldsm * (16.0 / double(m.warp_m) + 16.0 / double(m.warp_n))
                               : 1.0;
-        // High matrix:scalar ratio architectures (e.g. A100 312/19.5) are more LDSM-sensitive than GA102 (71/35.6).
         double tc_to_simt = target.peak_matrix_tflops / std::max(1.0, target.peak_scalar_tflops);
-        double ldsm_w     = std::clamp(0.45 + 0.055 * tc_to_simt, 0.65, 1.40);
-        double ldsm_pen   = 1.0 + ldsm_w * 0.25 * ldsm_ratio;
-        double bk_pen     = (m.bk_step > 0 && m.bk_step <= 16) ? 1.14 : 1.00;
+        double ldsm_w     = std::clamp(0.45 + 0.055 * tc_to_simt, 0.65, 1.40) * (m.o2_ring ? 0.70 : 1.0);
+        double bank_pen   = 1.0 + 0.18 * std::max(0.0, m.smem_bank_conflicts - 1.0);
+        double ldsm_pen   = (1.0 + ldsm_w * 0.25 * ldsm_ratio) * bank_pen;
+        double bk_pen     = (m.bk_step > 0 && m.bk_step <= 16) ? 1.10 : 1.00;
         tc_us = (m.matrix_flops / (target.peak_matrix_tflops * 1e6)) * ldsm_pen * bk_pen * reg_pen * smem_pen
-              / std::max(0.10, eff_util * pipe_eff);
+              * pipe_stall / std::max(0.01, eff_util);
     }
 
     // SIMT scalar/ALU pipe time (with per-thread register blocking arithmetic intensity factor).
@@ -238,26 +308,32 @@ Cost evaluate_gpu_stage(const TargetSpec& target, const GpuStageMetrics& m) {
     if (m.scalar_flops > 0.0) {
         double ai_pen = 1.0 + 0.55 * (1.0 / double(std::max<u64>(1, m.reg_tile_m))
                                       + 1.0 / double(std::max<u64>(1, m.reg_tile_n)));
-        simt_us       = (m.scalar_flops / (std::max(0.1, target.peak_scalar_tflops) * 1e6)) * ai_pen * reg_pen
-                / std::max(0.10, eff_util * pipe_eff);
+        if (m.smem_bytes > 0 && m.smem_bank_conflicts > 1.0)
+            ai_pen *= (1.0 + 0.12 * (m.smem_bank_conflicts - 1.0));
+        simt_us = (m.scalar_flops / (std::max(0.1, target.peak_scalar_tflops) * 1e6)) * ai_pen * reg_pen * pipe_stall
+                / std::max(0.01, eff_util);
     }
 
     // SFU / softmax / rescaling pipe time (runs concurrently with TC when both active, partial overlap).
     double sfu_us = 0.0;
     if (m.sfu_flops > 0.0) {
-        sfu_us = (m.sfu_flops / (std::max(0.1, target.peak_scalar_tflops) * 1e6)) * reg_pen / std::max(0.10, eff_util);
+        sfu_us = (m.sfu_flops / (std::max(0.1, target.peak_scalar_tflops) * 1e6)) * reg_pen / std::max(0.01, eff_util);
     }
 
     // Multi-pipe overlap: max pipe + partial serialization of concurrent pipes (09 §5.2).
     double main_comp = std::max(tc_us, simt_us) + 0.5 * std::min(tc_us, simt_us);
     double comp_us   = main_comp + (tc_us > 0.0 ? 0.65 * sfu_us : sfu_us);
 
-    // Per-k-step CTA synchronization & async commit overhead.
-    double sync_us = (m.k_steps > 1 && m.smem_bytes > 0)
-                       ? (double(m.k_steps) * double(occ.waves) * 0.20) / std::max(1.0, double(occ.ctas_per_sm) * 0.70)
-                       : 0.0;
+    // Per-k-step CTA barrier + loop-control overhead on the busiest SM (wait stalls are modeled by `pipe_stall`).
+    // Under CUTLASS O2 (`o2_ring`), `wait_group` + `bar.sync` overlap with the final k-group's MMAs.
+    double per_step_sync_us = m.o2_ring ? 0.015 : 0.030;
+    double sync_us          = (m.k_steps > 1 && m.smem_bytes > 0)
+                                ? (double(m.k_steps) * double(max_per_sm) * per_step_sync_us)
+                                      / std::max(1.0, double(active_ctas) * 0.75)
+                                : 0.0;
 
-    double total_us = target.launch_us + std::max(mem_us, comp_us) + 0.20 * std::min(mem_us, comp_us) + sync_us;
+    double total_us
+        = target.launch_us + std::max(mem_us, comp_us) + 0.20 * std::min(mem_us, comp_us) + sync_us + prologue_us;
     u64 total_ops   = u64(std::max<long long>(1, std::llround(m.matrix_flops + m.scalar_flops + m.sfu_flops)));
     u64 est_ns      = u64(std::max<long long>(1, std::llround(total_us * 1000.0)));
 

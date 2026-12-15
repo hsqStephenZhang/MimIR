@@ -35,6 +35,31 @@ constexpr u64 COMB_MAX = 1;
 constexpr u64 ATOM_SCALAR = 0;
 constexpr u64 ATOM_STORE  = 3;
 
+thread_local LayoutPortSearchStats g_lp_stats{};
+
+bool check_async_ring_preflight(u64 stages, u64 total_iters) {
+    if (stages < 2) return true;
+    ++g_lp_stats.async_ring_checks;
+    port::AsyncRingSpec ring;
+    ring.num_stages    = stages;
+    ring.total_iters   = std::max<u64>(stages, total_iters);
+    ring.wait_distance = stages - 1;
+    auto err           = port::verify_async_ring(ring);
+    if (err.has_value()) {
+        ++g_lp_stats.async_ring_rejected;
+        return false;
+    }
+    return true;
+}
+
+// Compute the bank-conflict metric of a candidate's SMEM operands (worst operand conflict factor >= 1).
+u64 combine_bank_conflicts(std::initializer_list<u64> cs) {
+    u64 m = 1;
+    for (u64 c : cs)
+        m = std::max(m, c);
+    return m;
+}
+
 // ---------------------------------------------------------------------------
 // Unified Schedule IR builder helpers (shared by GPU and CPU mapping).
 // ---------------------------------------------------------------------------
@@ -163,6 +188,18 @@ NodeP mk_fill_node(const Spec& spec, const TargetSpec& target, size_t v, u64 cop
     return mk_lane_over(target, std::move(unit_tiles), mk_atom(copy_atom_id, v));
 }
 
+/// Exact thread utilization of `sgpu.mim:run`'s 16B `fill_16` loop on a `[rows, cols]` f16 tile.
+/// Matches `sgpu.mim:nat_gcd(nt, chunks)` thread distribution on static inner copy chunks.
+double fill16_thread_eff(u64 nt, u64 rows, u64 cols) {
+    u64 chunks      = std::max<u64>(1, cols / 8);
+    u64 total       = std::max<u64>(1, rows * chunks);
+    u64 nt_s        = std::max<u64>(1, nt);
+    u64 below       = (chunks >= nt_s) ? nt_s : std::gcd(nt_s, chunks);
+    u64 active_rows = std::min(std::max<u64>(1, rows), nt_s / std::max<u64>(1, below));
+    u64 rounds      = ceil_div_u64(std::max<u64>(1, rows), active_rows) * ceil_div_u64(chunks, std::max<u64>(1, below));
+    return double(total) / double(rounds * nt_s);
+}
+
 NodeP mk_mma_warp(const TargetSpec& target,
                   const AtomSpec& mma,
                   size_t v,
@@ -171,7 +208,7 @@ NodeP mk_mma_warp(const TargetSpec& target,
                   size_t k_axis,
                   u64 WM,
                   u64 WN,
-                  bool k_outer = false) {
+                  bool k_outer = true) {
     u64 tm = u64(mma.tile_shape[0]);
     u64 tn = u64(mma.tile_shape[1]);
     u64 tk = u64(mma.tile_shape[2]);
@@ -429,18 +466,22 @@ void map_gpu_online_softmax(const Spec& spec,
         && DV % 16 == 0 && M % 16 == 0 && N % 16 == 0) {
         auto s_to_red = unify_layout(target, mma_16x16->out_frag, quad_red->in_contracts[0], true, true, N, N, 0, 1);
         auto p_to_pv  = unify_layout(target, mma_16x16->out_frag, mma_16x16->in_contracts[0], true, true, N, N, 0, 1);
-        auto q_lay    = unify_layout(target, std::nullopt, mma_16x16->in_contracts[0], false, true, D, D, 0, 1);
-        auto v_lay    = unify_layout(target, std::nullopt, mma_16x16->in_contracts[1], false, true, DV, DV, 0, 1);
+        auto q_lay    = unify_layout(target, std::nullopt, mma_16x16->in_contracts[0], false, true, D, D, 0, 1, false,
+                                     std::min<u64>(M, 64));
+        auto v_lay    = unify_layout(target, std::nullopt, mma_16x16->in_contracts[1], false, true, DV, DV, 0, 1, false,
+                                     std::min<u64>(N, 64));
         if (s_to_red.space == HandoffSpace::RegFrag && p_to_pv.space == HandoffSpace::RegFrag
-            && q_lay.layout_id == lay::Swizzle && v_lay.layout_id == lay::Swizzle) {
+            && q_lay.layout_id && lay::is_swizzle(*q_lay.layout_id)
+            && v_lay.layout_id && lay::is_swizzle(*v_lay.layout_id)) {
             auto br_cands = tile_candidates_aligned(M, 16, {32, 64, 128});
             auto bc_cands = tile_candidates_aligned(N, 16, {32, 64, 128});
             const u64 wm_list[] = {16, 32};
 
             for (u64 BR : br_cands) {
                 for (u64 BC : bc_cands) {
-                    auto k_lay = unify_layout(target, std::nullopt, mma_16x16->in_contracts[1], false, true, N, BC, 0, 1);
-                    if (k_lay.layout_id != lay::Swizzle) continue;
+                    auto k_lay = unify_layout(target, std::nullopt, mma_16x16->in_contracts[1], false, true, N, BC, 0,
+                                              1, false, D);
+                    if (!k_lay.layout_id || !lay::is_swizzle(*k_lay.layout_id)) continue;
                     for (u64 WM : wm_list) {
                         if (BR % WM != 0) continue;
                         u64 warps = BR / WM;
@@ -448,90 +489,105 @@ void map_gpu_online_softmax(const Spec& spec,
                         if (nt < 64 || nt > 256) continue;
                         if (opts.gpu_threads > 0 && nt != opts.gpu_threads) continue;
 
-                        u64 stages   = (N / BC >= 2) ? 2 : 1;
-                        u64 smem_est = (BR * D + stages * (D * BC + BC * DV)) * 2;
-                        if (smem_est > target.max_smem_bytes) continue;
-                        u64 regs_est = (WM * DV) / 32 + (WM * BC * 3) / 64 + 52 + (WM > 16 ? 22 : 0);
-                        if (regs_est > target.max_regs_per_thread) continue;
+                        u64 max_j_steps = N / BC;
+                        for (u64 st_req : {u64(2), u64(3)}) {
+                            if (st_req > max_j_steps && st_req > 2) continue;
+                            u64 stages = std::max<u64>(1, std::min(st_req, max_j_steps));
+                            if (!check_async_ring_preflight(stages, max_j_steps)) continue;
+                            u64 smem_est = (BR * D + stages * (D * BC + BC * DV)) * 2;
+                            if (smem_est > target.max_smem_bytes) continue;
+                            u64 regs_est = (WM * DV) / 32 + (WM * BC * 3) / 64 + 52 + (WM > 16 ? 22 : 0);
+                            if (regs_est > target.max_regs_per_thread) continue;
 
-                        std::vector<Tile> cta_tiles;
-                        for (auto d : sc->batch_axes)
-                            cta_tiles.push_back(Tile{d, lit_sz(1)});
-                        cta_tiles.push_back(Tile{i_axis, lit_sz(BR)});
+                            u64 bc_conflict = combine_bank_conflicts(
+                                {q_lay.smem_bank_conflicts, k_lay.smem_bank_conflicts, v_lay.smem_bank_conflicts});
 
-                        auto load_q = mk_keep({sc->a_v}, target.shared_mem, q_lay.layout_id,
-                                              mk_fill_node(spec, target, sc->a_v, q_lay.copy_atom_id));
-                        auto lift_n = mk_lift({lift.mx_v, lift.l_v, o_v}, LAW_ONLINE_SOFTMAX, j_axis);
+                            std::vector<Tile> cta_tiles;
+                            for (auto d : sc->batch_axes)
+                                cta_tiles.push_back(Tile{d, lit_sz(1)});
+                            cta_tiles.push_back(Tile{i_axis, lit_sz(BR)});
 
-                        std::vector<NodeP> pipe_stages;
-                        pipe_stages.push_back(mk_keep({sc->b_v}, target.shared_mem, k_lay.layout_id,
-                                                      mk_fill_node(spec, target, sc->b_v, k_lay.copy_atom_id)));
-                        pipe_stages.push_back(mk_keep({v_v}, target.shared_mem, v_lay.layout_id,
-                                                      mk_fill_node(spec, target, v_v, v_lay.copy_atom_id)));
-                        pipe_stages.push_back(mk_carry({*lift.score_red}, target.reg_mem, d_axis));
-                        pipe_stages.push_back(mk_carry({lift.mx_v, lift.l_v}, target.reg_mem, j_axis));
-                        pipe_stages.push_back(
-                            mk_mma_warp(target, *mma_16x16, *lift.score_red, i_axis, j_axis, d_axis, WM, BC, true));
-                        pipe_stages.push_back(
-                            mk_warp_over(target, {Tile{i_axis, lit_sz(WM)}}, mk_atom(quad_red->id, lift.mx_v)));
-                        pipe_stages.push_back(
-                            mk_keep({lift.p_v}, target.reg_mem, std::nullopt, mk_atom(ATOM_SCALAR, lift.p_v)));
-                        pipe_stages.push_back(
-                            mk_warp_over(target, {Tile{i_axis, lit_sz(WM)}}, mk_atom(quad_red->id, lift.l_v)));
-                        pipe_stages.push_back(
-                            mk_mma_warp(target, *mma_16x16, o_v, i_axis, dv_axis, j_axis, WM, DV, true));
+                            auto load_q = mk_keep({sc->a_v}, target.shared_mem, q_lay.layout_id,
+                                                  mk_fill_node(spec, target, sc->a_v, q_lay.copy_atom_id));
+                            auto lift_n = mk_lift({lift.mx_v, lift.l_v, o_v}, LAW_ONLINE_SOFTMAX, j_axis);
 
-                        NodeP stream = (stages >= 2)
-                                         ? mk_pipeline(j_axis, BC, stages, std::move(pipe_stages))
-                                         : mk_over_seq({Tile{j_axis, lit_sz(BC)}}, mk_block(std::move(pipe_stages)));
+                            std::vector<NodeP> pipe_stages;
+                            pipe_stages.push_back(mk_keep({sc->b_v}, target.shared_mem, k_lay.layout_id,
+                                                          mk_fill_node(spec, target, sc->b_v, k_lay.copy_atom_id)));
+                            pipe_stages.push_back(mk_keep({v_v}, target.shared_mem, v_lay.layout_id,
+                                                          mk_fill_node(spec, target, v_v, v_lay.copy_atom_id)));
+                            pipe_stages.push_back(mk_carry({*lift.score_red}, target.reg_mem, d_axis));
+                            pipe_stages.push_back(mk_carry({lift.mx_v, lift.l_v}, target.reg_mem, j_axis));
+                            pipe_stages.push_back(
+                                mk_mma_warp(target, *mma_16x16, *lift.score_red, i_axis, j_axis, d_axis, WM, BC, true));
+                            pipe_stages.push_back(
+                                mk_warp_over(target, {Tile{i_axis, lit_sz(WM)}}, mk_atom(quad_red->id, lift.mx_v)));
+                            pipe_stages.push_back(
+                                mk_keep({lift.p_v}, target.reg_mem, std::nullopt, mk_atom(ATOM_SCALAR, lift.p_v)));
+                            pipe_stages.push_back(
+                                mk_warp_over(target, {Tile{i_axis, lit_sz(WM)}}, mk_atom(quad_red->id, lift.l_v)));
+                            pipe_stages.push_back(
+                                mk_mma_warp(target, *mma_16x16, o_v, i_axis, dv_axis, j_axis, WM, DV, true));
 
-                        std::vector<NodeP> cta_body;
-                        cta_body.push_back(std::move(load_q));
-                        cta_body.push_back(mk_carry({lift.mx_v, lift.l_v}, target.reg_mem, j_axis));
-                        cta_body.push_back(mk_carry({o_v}, target.reg_mem, j_axis));
-                        cta_body.push_back(std::move(stream));
-                        for (size_t ov_out : spec.outs)
-                            cta_body.push_back(mk_atom(ATOM_SCALAR, ov_out));
+                            NodeP stream = (stages >= 2)
+                                             ? mk_pipeline(j_axis, BC, stages, std::move(pipe_stages))
+                                             : mk_over_seq({Tile{j_axis, lit_sz(BC)}}, mk_block(std::move(pipe_stages)));
 
-                        std::vector<NodeP> top_body;
-                        top_body.push_back(std::move(lift_n));
-                        top_body.push_back(mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
-                                                       mk_block(std::move(cta_body))));
+                            std::vector<NodeP> cta_body;
+                            cta_body.push_back(std::move(load_q));
+                            cta_body.push_back(mk_carry({lift.mx_v, lift.l_v}, target.reg_mem, j_axis));
+                            cta_body.push_back(mk_carry({o_v}, target.reg_mem, j_axis));
+                            cta_body.push_back(std::move(stream));
+                            for (size_t ov_out : spec.outs)
+                                cta_body.push_back(mk_atom(ATOM_SCALAR, ov_out));
 
-                        u64 grid        = B * ceil_div_u64(M, BR);
-                        double q_tiles  = double(ceil_div_u64(M, BR));
-                        double qo_bytes = double(B) * double(M * (D + DV)) * 2.0;
-                        double kv_bytes = double(B) * q_tiles * double(N * (D + DV)) * 2.0;
-                        double j_steps  = double(ceil_div_u64(N, BC));
+                            std::vector<NodeP> top_body;
+                            top_body.push_back(std::move(lift_n));
+                            top_body.push_back(mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                           mk_block(std::move(cta_body))));
 
-                        GpuStageMetrics gm;
-                        gm.matrix_flops      = 2.0 * double(B) * double(M) * double(N) * double(D + DV);
-                        gm.sfu_flops         = 18.0 * double(B) * double(M) * double(N)
-                                             + 10.0 * j_steps * double(B) * double(M) * double(DV);
-                        gm.ideal_hbm_bytes   = qo_bytes + double(B * N * (D + DV)) * 2.0;
-                        gm.cta_logical_bytes = qo_bytes + kv_bytes;
-                        gm.cta_phys_bytes    = gm.cta_logical_bytes;
-                        gm.working_set_bytes = double(B * N * (D + DV)) * 2.0;
-                        gm.smem_bytes        = smem_est;
-                        gm.regs_per_thr      = regs_est;
-                        gm.nt                = nt;
-                        gm.grid_ctas         = grid;
-                        gm.warps_per_cta     = warps;
-                        gm.k_steps           = u64(j_steps);
-                        gm.pipe_stages       = stages;
-                        gm.mma_tile_n        = 16;
-                        gm.warp_m            = WM;
-                        gm.warp_n            = BC;
-                        gm.elem_bytes        = 2;
+                            u64 grid        = B * ceil_div_u64(M, BR);
+                            double q_tiles  = double(ceil_div_u64(M, BR));
+                            double qo_bytes = double(B) * double(M * (D + DV)) * 2.0;
+                            double kv_bytes = double(B) * q_tiles * double(N * (D + DV)) * 2.0;
+                            double j_steps  = double(ceil_div_u64(N, BC));
+                            double k_eff    = fill16_thread_eff(nt, D, BC);
+                            double v_eff    = fill16_thread_eff(nt, BC, DV);
+                            double kv_eff   = (double(D * BC) * k_eff + double(BC * DV) * v_eff)
+                                            / std::max(1.0, double(D * BC + BC * DV));
 
-                        TargetCandidate cand;
-                        cand.sched      = mk_block(std::move(top_body));
-                        cand.cost       = evaluate_gpu_stage(target, gm);
-                        cand.metrics = gm;
-                        cand.nt         = nt;
-                        cand.smem_bytes = smem_est;
-                        cand.bucket_key = make_bucket(1, mma_16x16->id, true, smem_est);
-                        out.push_back(std::move(cand));
+                            GpuStageMetrics gm;
+                            gm.matrix_flops      = 2.0 * double(B) * double(M) * double(N) * double(D + DV);
+                            gm.sfu_flops         = 18.0 * double(B) * double(M) * double(N)
+                                                 + 10.0 * j_steps * double(B) * double(M) * double(DV);
+                            gm.ideal_hbm_bytes   = qo_bytes + double(B * N * (D + DV)) * 2.0;
+                            gm.cta_logical_bytes = qo_bytes + kv_bytes;
+                            gm.cta_phys_bytes    = gm.cta_logical_bytes;
+                            gm.working_set_bytes = double(B * N * (D + DV)) * 2.0;
+                            gm.smem_bytes        = smem_est;
+                            gm.regs_per_thr      = regs_est;
+                            gm.nt                = nt;
+                            gm.grid_ctas         = grid;
+                            gm.warps_per_cta     = warps;
+                            gm.k_steps           = u64(j_steps);
+                            gm.pipe_stages       = stages;
+                            gm.mma_tile_n        = 16;
+                            gm.warp_m              = WM;
+                            gm.warp_n              = BC;
+                            gm.elem_bytes          = 2;
+                            gm.smem_bank_conflicts = double(bc_conflict);
+                            gm.fill_copy_eff       = kv_eff;
+
+                            TargetCandidate cand;
+                            cand.sched               = mk_block(std::move(top_body));
+                            cand.cost                = evaluate_gpu_stage(target, gm);
+                            cand.metrics             = gm;
+                            cand.nt                  = nt;
+                            cand.smem_bytes          = smem_est;
+                            cand.smem_bank_conflicts = bc_conflict;
+                            cand.bucket_key          = make_bucket(1, mma_16x16->id, true, smem_est);
+                            out.push_back(std::move(cand));
+                        }
                     }
                 }
             }
@@ -668,22 +724,49 @@ void map_gpu_contraction_group(const Spec& spec,
             u64 tk = u64(mma->tile_shape[2]);
             if (M % tm != 0 || N % tn != 0 || K % tk != 0) continue;
 
-            auto bm_list = tile_candidates_aligned(M, tm, {32, 48, 64, 96, 128});
-            auto bn_list = tile_candidates_aligned(N, tn, {32, 48, 64, 96, 128});
+            auto bm_list = tile_candidates_aligned(M, tm, {32, 48, 64, 96, 128, 256});
+            auto bn_list = tile_candidates_aligned(N, tn, {32, 48, 64, 96, 128, 256});
             auto bk_list = tile_candidates_aligned(K, tk, {16, 32, 64});
             const u64 wm_list[] = {16, 32, 64};
             const u64 wn_list[] = {16, 32, 64};
 
             for (u64 BM : bm_list) {
                 for (u64 BN : bn_list) {
+                    if (BM * BN > 32768) continue; // Max 8 warps * 64x64 warp tile fits nt <= 256.
                     u64 b_inner = any_b_transposed ? K : N;
                     for (u64 BK : bk_list) {
-                        auto a_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K, BK, 0, 1);
+                        bool any_warp = false;
+                        for (u64 WM : wm_list) {
+                            if (BM % WM != 0) continue;
+                            for (u64 WN : wn_list) {
+                                if (BN % WN != 0) continue;
+                                u64 nt_try = 0;
+                                if (!can_mma_tile(*mma, target, BM, BN, BK, WM, WN, nt_try)) continue;
+                                if (nt_try < 64 || nt_try > 256) continue;
+                                if (opts.gpu_threads > 0 && nt_try != opts.gpu_threads) continue;
+                                u64 acc_r  = G * ((WM * WN) / 32);
+                                u64 frag_r = (WM / 16) * 4 + (WN / 8) * 2;
+                                u64 base_r = 48 + 12 * (G > 1 ? G - 1 : 0);
+                                if (acc_r + frag_r + base_r <= target.max_regs_per_thread) {
+                                    any_warp = true;
+                                    break;
+                                }
+                            }
+                            if (any_warp) break;
+                        }
+                        if (!any_warp) continue;
+
+                        auto a_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K, BK, 0, 1,
+                                                  false, BM);
+                        u64 b_tile_rows = any_b_transposed ? BN : BK;
                         u64 b_tile_cols = any_b_transposed ? BK : BN;
                         auto b_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, b_inner,
-                                                  b_tile_cols, 0, 1);
+                                                  b_tile_cols, 0, 1, false, b_tile_rows);
                         bool is_ldm = mma->in_contracts[1].space == OperandContract::Placement::Shared;
-                        if (is_ldm && (a_lay.layout_id != lay::Swizzle || b_lay.layout_id != lay::Swizzle)) continue;
+                        bool a_swz  = a_lay.layout_id && lay::is_swizzle(*a_lay.layout_id);
+                        bool b_swz  = b_lay.layout_id && lay::is_swizzle(*b_lay.layout_id);
+                        if (is_ldm && (!a_swz || !b_swz)) continue;
+                        u64 bc_conflict = combine_bank_conflicts({a_lay.smem_bank_conflicts, b_lay.smem_bank_conflicts});
 
                         for (u64 WM : wm_list) {
                             if (BM % WM != 0) continue;
@@ -695,18 +778,52 @@ void map_gpu_contraction_group(const Spec& spec,
                                 if (opts.gpu_threads > 0 && nt != opts.gpu_threads) continue;
 
                                 u64 acc_regs  = G * ((WM * WN) / 32);
-                                u64 frag_regs = (WM / 16) * 4 + (WN / 8) * 2;
-                                u64 base_regs = 48 + 12 * (G > 1 ? G - 1 : 0);
-                                u64 regs_est  = acc_regs + frag_regs + base_regs;
-                                if (regs_est > target.max_regs_per_thread) continue;
+                                u64 frag_regs = unique_a.size() * (WM / 16) * 4 + unique_b.size() * (WN / 8) * 2;
+                                bool has_fused_epilogue = false;
+                                for (size_t ov : spec.outs)
+                                    if (std::ranges::find(gemm_vs, ov) == gemm_vs.end()) has_fused_epilogue = true;
+                                u64 base_regs = 48 + 12 * (G > 1 ? G - 1 : 0)
+                                              + (G > 1 && has_fused_epilogue ? 28 : 0);
 
                                 u64 max_k_steps = K / BK;
-                                for (u64 st_req : {u64(2), u64(3), u64(4)}) {
+                                double a_fill_eff = fill16_thread_eff(nt, BM, BK);
+                                double b_fill_eff = fill16_thread_eff(nt, b_tile_rows, b_tile_cols);
+                                double ab_fill_eff
+                                    = (double(unique_a.size() * BM * BK) * a_fill_eff
+                                       + double(unique_b.size() * b_tile_rows * b_tile_cols) * b_fill_eff)
+                                    / std::max(1.0, double(unique_a.size() * BM * BK
+                                                           + unique_b.size() * b_tile_rows * b_tile_cols));
+                                for (u64 st_req : {u64(2), u64(3), u64(4), u64(5)}) {
                                     if (st_req > max_k_steps && st_req > 2) continue;
                                     u64 eff_stages = std::max<u64>(1, std::min(st_req, max_k_steps));
-                                    u64 smem_est
-                                        = eff_stages * (unique_a.size() * BM * BK + unique_b.size() * BK * BN) * 2;
+                                    if (!check_async_ring_preflight(eff_stages, max_k_steps)) continue;
+                                    u64 stage_smem_b = (unique_a.size() * BM * BK + unique_b.size() * BK * BN) * 2;
+                                    u64 smem_est     = eff_stages * stage_smem_b;
                                     if (smem_est > target.max_smem_bytes) continue;
+                                    // Match `sgpu.mim:o2_probe` exactly (single Atom-69 GEMM, K_g >= 2, M_t/N_t in 1..4,
+                                    // spill guard excluding M_t*N_t >= 16 && K_g >= 4).
+                                    u64 mt_o2     = WM / 16;
+                                    u64 nt_o2     = WN / 16;
+                                    u64 kg_o2     = BK / 16;
+                                    bool o2_active = (G == 1 && mma->id == 69 && eff_stages >= 2 && kg_o2 >= 2
+                                                      && mt_o2 >= 1 && mt_o2 <= 4 && nt_o2 >= 1 && nt_o2 <= 4
+                                                      && mt_o2 * nt_o2 <= 16 && !(mt_o2 * nt_o2 >= 16 && kg_o2 >= 4));
+                                    // Non-power-of-2 ring stages (`st=3,5`) emit `% st` modular stage indexing, and
+                                    // non-power-of-2 global strides (`N`/`K`) emit multiply-add offsets instead of shifts,
+                                    // keeping ~16 extra live registers across O2 k-group unrolling.
+                                    bool non_pow2_st     = (eff_stages & (eff_stages - 1)) != 0;
+                                    bool non_pow2_stride = ((N & (N - 1)) != 0) || ((K & (K - 1)) != 0);
+                                    u64 cp_per_thr = ceil_div_u64(stage_smem_b, 16 * nt);
+                                    u64 regs_est   = o2_active
+                                                       ? (acc_regs + 8 * (mt_o2 + nt_o2) + 45 + 2 * cp_per_thr
+                                                          + (kg_o2 > 2 ? 12 : 0) + (non_pow2_st ? 16 : 0)
+                                                          + (non_pow2_stride ? 12 : 0))
+                                                       : (acc_regs + frag_regs + base_regs + 4 * eff_stages
+                                                          + (acc_regs >= 128
+                                                                 ? (2 * cp_per_thr + (non_pow2_st ? 8 : 0)
+                                                                    + (non_pow2_stride ? 8 : 0))
+                                                                 : 0));
+                                    if (regs_est > target.max_regs_per_thread) continue;
 
                                     std::vector<Tile> cta_tiles;
                                     for (auto d : gemms[0].batch_axes)
@@ -759,19 +876,24 @@ void map_gpu_contraction_group(const Spec& spec,
                                     gm.k_steps           = max_k_steps;
                                     gm.pipe_stages       = eff_stages;
                                     gm.mma_tile_n        = tn;
-                                    gm.warp_m            = WM;
-                                    gm.warp_n            = WN;
-                                    gm.elem_bytes        = 2;
-                                    gm.bk_step           = BK;
+                                    gm.warp_m              = WM;
+                                    gm.warp_n              = WN;
+                                    gm.elem_bytes          = 2;
+                                    gm.bk_step             = BK;
+                                    gm.stage_smem_bytes    = stage_smem_b;
+                                    gm.o2_ring             = o2_active;
+                                    gm.smem_bank_conflicts = double(bc_conflict);
+                                    gm.fill_copy_eff       = ab_fill_eff;
 
                                     TargetCandidate cand;
-                                    cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
-                                                                  mk_block(std::move(body)));
-                                    cand.cost       = evaluate_gpu_stage(target, gm);
-                                    cand.metrics = gm;
-                                    cand.nt         = nt;
-                                    cand.smem_bytes = smem_est;
-                                    cand.bucket_key = make_bucket(1, mma->id, false, smem_est);
+                                    cand.sched               = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                                           mk_block(std::move(body)));
+                                    cand.cost                = evaluate_gpu_stage(target, gm);
+                                    cand.metrics             = gm;
+                                    cand.nt                  = nt;
+                                    cand.smem_bytes          = smem_est;
+                                    cand.smem_bank_conflicts = bc_conflict;
+                                    cand.bucket_key          = make_bucket(1, mma->id, false, smem_est);
                                     out.push_back(std::move(cand));
                                 }
                             }
@@ -808,6 +930,7 @@ void map_gpu_contraction_group(const Spec& spec,
 
                         bool even_k  = (K % bk == 0);
                         u64 stages   = (even_k && K / bk >= 2) ? 2 : 1;
+                        if (!check_async_ring_preflight(stages, ceil_div_u64(K, bk))) continue;
                         u64 smem_est = stages * (unique_a.size() * BM * bk + unique_b.size() * bk * BN) * elem_b;
                         if (smem_est > target.max_smem_bytes) continue;
                         u64 regs_est = G * TM * TN + TM + TN + 28;
@@ -821,12 +944,18 @@ void map_gpu_contraction_group(const Spec& spec,
 
                         std::vector<NodeP> pipe_stages;
                         OperandContract simt_contract{OperandContract::Placement::Shared, {}, 1, 1};
-                        for (size_t av : unique_a)
-                            pipe_stages.push_back(mk_keep({av}, target.shared_mem, lay::Rows,
+                        u64 simt_bc = 1;
+                        for (size_t av : unique_a) {
+                            auto al = unify_layout(target, std::nullopt, simt_contract, false, opts.gpu_f16, K, bk, 0,
+                                                   1, false, BM);
+                            simt_bc = std::max(simt_bc, al.smem_bank_conflicts);
+                            pipe_stages.push_back(mk_keep({av}, target.shared_mem, al.layout_id,
                                                           mk_fill_node(spec, target, av, ATOM_SCALAR)));
+                        }
                         for (size_t bv : unique_b) {
-                            auto bl = unify_layout(target, std::nullopt, simt_contract, false, false, N, BN,
-                                                   spec.vals[bv].dims.size() - 1, TN, !any_b_transposed);
+                            auto bl = unify_layout(target, std::nullopt, simt_contract, false, opts.gpu_f16, N, BN,
+                                                   spec.vals[bv].dims.size() - 1, TN, !any_b_transposed, bk);
+                            simt_bc = std::max(simt_bc, bl.smem_bank_conflicts);
                             pipe_stages.push_back(mk_keep({bv}, target.shared_mem, bl.layout_id,
                                                           mk_fill_node(spec, target, bv, ATOM_SCALAR)));
                         }
@@ -874,19 +1003,21 @@ void map_gpu_contraction_group(const Spec& spec,
                         gm.warps_per_cta     = nt / target.warp_size;
                         gm.k_steps           = k_steps;
                         gm.pipe_stages       = stages;
-                        gm.reg_tile_m        = TM;
-                        gm.reg_tile_n        = TN;
-                        gm.elem_bytes        = elem_b;
-                        gm.bk_step           = bk;
+                        gm.reg_tile_m          = TM;
+                        gm.reg_tile_n          = TN;
+                        gm.elem_bytes          = elem_b;
+                        gm.bk_step             = bk;
+                        gm.smem_bank_conflicts = double(simt_bc);
 
                         TargetCandidate cand;
-                        cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
-                                                      mk_block(std::move(body)));
-                        cand.cost       = evaluate_gpu_stage(target, gm);
-                        cand.metrics = gm;
-                        cand.nt         = nt;
-                        cand.smem_bytes = smem_est;
-                        cand.bucket_key = make_bucket(1, ATOM_SCALAR, false, smem_est);
+                        cand.sched               = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                               mk_block(std::move(body)));
+                        cand.cost                = evaluate_gpu_stage(target, gm);
+                        cand.metrics             = gm;
+                        cand.nt                  = nt;
+                        cand.smem_bytes          = smem_est;
+                        cand.smem_bank_conflicts = simt_bc;
+                        cand.bucket_key          = make_bucket(1, ATOM_SCALAR, false, smem_est);
                         out.push_back(std::move(cand));
                     }
                 }
@@ -941,20 +1072,21 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                 u64 H  = spec.ext[g1->n_axis];
                 u64 N2 = spec.ext[g2->n_axis];
 
-                auto mid_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, H, H, 0, 1);
+                auto mid_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, H, H, 0, 1, false,
+                                            std::min<u64>(M, 64));
                 if (M % 16 == 0 && K1 % 16 == 0 && H % 16 == 0 && N2 % 16 == 0
-                    && mid_lay.layout_id == lay::Swizzle) {
+                    && mid_lay.layout_id && lay::is_swizzle(*mid_lay.layout_id)) {
                     for (u64 BM : tile_candidates_aligned(M, 16, {32, 64})) {
                         for (u64 BN2 : tile_candidates_aligned(N2, 16, {32, 64, 128})) {
                             auto b2_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, N2,
-                                                       BN2, 0, 1);
-                            if (b2_lay.layout_id != lay::Swizzle) continue;
+                                                       BN2, 0, 1, false, std::min<u64>(H, 32));
+                            if (!b2_lay.layout_id || !lay::is_swizzle(*b2_lay.layout_id)) continue;
                             u64 recompute = ceil_div_u64(N2, BN2);
                             if (recompute > 4) continue;
                             for (u64 BK1 : tile_candidates_aligned(K1, 16, {16, 32})) {
                                 auto a1_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K1,
-                                                           BK1, 0, 1);
-                                if (a1_lay.layout_id != lay::Swizzle) continue;
+                                                           BK1, 0, 1, false, BM);
+                                if (!a1_lay.layout_id || !lay::is_swizzle(*a1_lay.layout_id)) continue;
                                 u64 BK2 = (H >= 32 && H % 32 == 0) ? 32 : 16;
                                 u64 WM  = (BM >= 64) ? 32 : 16;
                                 u64 WN1 = (H >= 64) ? 32 : 16;
@@ -964,9 +1096,54 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                                 if (!can_mma_tile(*mma, target, BM, BN2, BK2, WM, WN2, nt2)) continue;
                                 if (nt1 != nt2 || nt1 > 256) continue;
                                 if (opts.gpu_threads > 0 && nt1 != opts.gpu_threads) continue;
+                                u64 st1 = (K1 / BK1 >= 2) ? 2 : 1;
+                                u64 st2 = (H / BK2 >= 2) ? 2 : 1;
+                                if (!check_async_ring_preflight(st1, K1 / BK1)) continue;
+                                if (!check_async_ring_preflight(st2, H / BK2)) continue;
 
-                                u64 smem_est = BM * H * 2 + std::max(2 * (BM * BK1 + BK1 * H) * 2, 2 * (BK2 * BN2) * 2);
-                                if (smem_est > target.max_smem_bytes) continue;
+                                u64 pipe_smem = std::max(st1 * (BM * BK1 + BK1 * H) * 2, st2 * (BK2 * BN2) * 2);
+                                u64 mid_smem  = BM * H * 2;
+                                u64 smem_est  = mid_smem + pipe_smem;
+                                u64 regs_est  = std::max(WM * WN1, WM * WN2) / 32 + 44;
+
+                                // Solve joint SMEM-vs-GlobalSplit layout under hardware ResourceBudget.
+                                port::LayoutGraph lg;
+                                {
+                                    port::LayoutNode pipe_node;
+                                    pipe_node.id   = 0;
+                                    pipe_node.name = "weights_pipe";
+                                    pipe_node.candidates.push_back(port::LayoutCandidate{
+                                        "swz_pipe",
+                                        a1_lay.layout_term.value_or(port::LayoutTerm::row_major(port::Space::Shared, 0, 0, BM, BK1, 2)),
+                                        /*node_cost=*/0, /*regs=*/regs_est, /*smem=*/pipe_smem, /*repl=*/1});
+                                    pipe_node.pinned_candidate = 0;
+                                    lg.nodes.push_back(std::move(pipe_node));
+
+                                    port::LayoutNode mid_node;
+                                    mid_node.id   = 1;
+                                    mid_node.name = "hidden_H";
+                                    mid_node.candidates.push_back(port::LayoutCandidate{
+                                        "swz_smem",
+                                        mid_lay.layout_term.value_or(port::LayoutTerm::row_major(port::Space::Shared, 0, 0, BM, H, 2)),
+                                        /*node_cost=*/4, /*regs=*/regs_est, /*smem=*/mid_smem, /*repl=*/1});
+                                    mid_node.candidates.push_back(port::LayoutCandidate{
+                                        "global_split",
+                                        port::LayoutTerm::row_major(port::Space::Global, 0, 0, BM, H, 2),
+                                        /*node_cost=*/256, /*regs=*/regs_est, /*smem=*/0, /*repl=*/1});
+                                    lg.nodes.push_back(std::move(mid_node));
+                                    // `weights_pipe` and `hidden_H` are distinct logical values sharing CTA SMEM
+                                    // budget (co-occupancy), NOT a value-copy transfer edge.
+                                }
+                                port::ResourceBudget budget{target.max_regs_per_thread, target.max_smem_bytes, 4};
+                                ++g_lp_stats.graph_solves;
+                                auto solved = port::solve_layout_graph(lg, budget);
+                                if (!solved.has_value() || !solved->chosen.contains(1) || solved->chosen.at(1) != 0) {
+                                    ++g_lp_stats.graph_solve_pruned;
+                                    continue;
+                                }
+
+                                u64 bc_conflict = combine_bank_conflicts(
+                                    {a1_lay.smem_bank_conflicts, mid_lay.smem_bank_conflicts, b2_lay.smem_bank_conflicts});
 
                                 std::vector<NodeP> p1_pipe;
                                 p1_pipe.push_back(mk_keep({g1->a_v}, target.shared_mem, a1_lay.layout_id,
@@ -1011,32 +1188,34 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                                 double hbm_b = double(B * (recompute * M * K1 + K1 * H + H * N2 + M * N2)) * 2.0;
 
                                 GpuStageMetrics gm;
-                                gm.matrix_flops      = double(recompute) * 2.0 * double(B * M * K1 * H)
-                                                     + 2.0 * double(B * M * H * N2);
-                                gm.ideal_hbm_bytes   = double(B * (M * K1 + K1 * H + H * N2 + M * N2)) * 2.0;
-                                gm.cta_logical_bytes = hbm_b;
-                                gm.cta_phys_bytes    = hbm_b;
-                                gm.working_set_bytes = double(B * (K1 * H + H * N2)) * 2.0;
-                                gm.smem_bytes        = smem_est;
-                                gm.regs_per_thr      = std::max(WM * WN1, WM * WN2) / 32 + 44;
-                                gm.nt                = nt1;
-                                gm.grid_ctas         = grid;
-                                gm.warps_per_cta     = nt1 / target.warp_size;
-                                gm.k_steps           = K1 / BK1 + H / BK2;
-                                gm.pipe_stages       = 2;
-                                gm.mma_tile_n        = 16;
-                                gm.warp_m            = WM;
-                                gm.warp_n            = WN2;
-                                gm.elem_bytes        = 2;
+                                gm.matrix_flops        = double(recompute) * 2.0 * double(B * M * K1 * H)
+                                                       + 2.0 * double(B * M * H * N2);
+                                gm.ideal_hbm_bytes     = double(B * (M * K1 + K1 * H + H * N2 + M * N2)) * 2.0;
+                                gm.cta_logical_bytes   = hbm_b;
+                                gm.cta_phys_bytes      = hbm_b;
+                                gm.working_set_bytes   = double(B * (K1 * H + H * N2)) * 2.0;
+                                gm.smem_bytes          = smem_est;
+                                gm.regs_per_thr        = regs_est;
+                                gm.nt                  = nt1;
+                                gm.grid_ctas           = grid;
+                                gm.warps_per_cta       = nt1 / target.warp_size;
+                                gm.k_steps             = K1 / BK1 + H / BK2;
+                                gm.pipe_stages         = 2;
+                                gm.mma_tile_n          = 16;
+                                gm.warp_m              = WM;
+                                gm.warp_n              = WN2;
+                                gm.elem_bytes          = 2;
+                                gm.smem_bank_conflicts = double(bc_conflict);
 
                                 TargetCandidate cand;
-                                cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
-                                                              mk_block(std::move(body)));
-                                cand.cost       = evaluate_gpu_stage(target, gm);
-                                cand.metrics = gm;
-                                cand.nt         = nt1;
-                                cand.smem_bytes = smem_est;
-                                cand.bucket_key = make_bucket(1, mma->id, false, smem_est);
+                                cand.sched               = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                                       mk_block(std::move(body)));
+                                cand.cost                = evaluate_gpu_stage(target, gm);
+                                cand.metrics             = gm;
+                                cand.nt                  = nt1;
+                                cand.smem_bytes          = smem_est;
+                                cand.smem_bank_conflicts = bc_conflict;
+                                cand.bucket_key          = make_bucket(1, mma->id, false, smem_est);
                                 out.push_back(std::move(cand));
                             }
                         }
@@ -1085,15 +1264,19 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
         u64 N2 = spec.ext[g2->n_axis];
         if (ok && mma && mid_chain.size() <= 1 && M % 16 == 0 && K1 % 16 == 0 && H % 16 == 0 && N2 % 16 == 0) {
             auto h_to_a = unify_layout(target, mma->out_frag, mma->in_contracts[0], true, true, H, H, 0, 1);
-            auto x_lay  = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K1, K1, 0, 1);
-            auto w2_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, N2, N2, 0, 1);
-            if (h_to_a.space == HandoffSpace::RegFrag && x_lay.layout_id == lay::Swizzle
-                && w2_lay.layout_id == lay::Swizzle) {
+            auto x_lay  = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K1, K1, 0, 1, false,
+                                       std::min<u64>(M, 64));
+            auto w2_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, N2, N2, 0, 1, false,
+                                       std::min<u64>(H, 64));
+            if (h_to_a.space == HandoffSpace::RegFrag
+                && x_lay.layout_id && lay::is_swizzle(*x_lay.layout_id)
+                && w2_lay.layout_id && lay::is_swizzle(*w2_lay.layout_id)) {
                 const u64 wm_list[] = {16, 32};
                 for (u64 BR : tile_candidates_aligned(M, 16, {32, 64, 128}))
                     for (u64 BH : tile_candidates_aligned(H, 16, {16, 32, 64})) {
-                        auto w1_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, H, BH, 0, 1);
-                        if (w1_lay.layout_id != lay::Swizzle) continue;
+                        auto w1_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, H, BH, 0,
+                                                   1, false, K1);
+                        if (!w1_lay.layout_id || !lay::is_swizzle(*w1_lay.layout_id)) continue;
                         for (u64 WM : wm_list) {
                             if (BR % WM != 0) continue;
                             u64 warps = BR / WM;
@@ -1101,10 +1284,47 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                             if (nt < 64 || nt > 256) continue;
                             if (opts.gpu_threads > 0 && nt != opts.gpu_threads) continue;
                             u64 stages   = (H / BH >= 2) ? 2 : 1;
+                            if (!check_async_ring_preflight(stages, H / BH)) continue;
                             u64 smem_est = (BR * K1 + stages * (K1 * BH + BH * N2)) * 2;
-                            if (smem_est > target.max_smem_bytes) continue;
                             u64 regs_est = (WM * N2) / 32 + (WM * BH) / 32 + 44;
-                            if (regs_est > target.max_regs_per_thread) continue;
+
+                            // Solve G6 RegFrag vs SMEM vs GlobalSplit under ResourceBudget.
+                            port::LayoutGraph lg;
+                            {
+                                port::LayoutNode g1_out;
+                                g1_out.id   = 0;
+                                g1_out.name = "g1_out_frag";
+                                g1_out.candidates.push_back(port::LayoutCandidate{
+                                    "mma_frag",
+                                    port::LayoutTerm::mma_frag(0, 0, 0, 0, 0, 2),
+                                    /*node_cost=*/0, /*regs=*/regs_est, /*smem=*/smem_est, /*repl=*/1});
+                                g1_out.pinned_candidate = 0;
+                                lg.nodes.push_back(std::move(g1_out));
+
+                                port::LayoutNode g2_in;
+                                g2_in.id   = 1;
+                                g2_in.name = "g2_a_handoff";
+                                g2_in.candidates.push_back(port::LayoutCandidate{
+                                    "mma_frag",
+                                    port::LayoutTerm::mma_frag(0, 0, 0, 0, 0, 2),
+                                    /*node_cost=*/0, /*regs=*/regs_est, /*smem=*/0, /*repl=*/1});
+                                g2_in.candidates.push_back(port::LayoutCandidate{
+                                    "global_split",
+                                    port::LayoutTerm::row_major(port::Space::Global, 0, 0, BR, BH, 2),
+                                    /*node_cost=*/256, /*regs=*/regs_est, /*smem=*/0, /*repl=*/1});
+                                lg.nodes.push_back(std::move(g2_in));
+                                lg.edges.push_back(port::LayoutEdge{0, 1, /*scope_freq=*/ceil_div_u64(H, BH), std::nullopt});
+                            }
+                            port::ResourceBudget budget{target.max_regs_per_thread, target.max_smem_bytes, 4};
+                            ++g_lp_stats.graph_solves;
+                            auto solved = port::solve_layout_graph(lg, budget);
+                            if (!solved.has_value() || !solved->chosen.contains(1) || solved->chosen.at(1) != 0) {
+                                ++g_lp_stats.graph_solve_pruned;
+                                continue;
+                            }
+
+                            u64 bc_conflict = combine_bank_conflicts(
+                                {x_lay.smem_bank_conflicts, w1_lay.smem_bank_conflicts, w2_lay.smem_bank_conflicts});
 
                             std::vector<NodeP> pipe;
                             pipe.push_back(mk_keep({g1->b_v}, target.shared_mem, w1_lay.layout_id,
@@ -1140,31 +1360,33 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
                             double w_b     = double(B) * m_tiles * double(K1 * H + H * N2) * 2.0;
 
                             GpuStageMetrics gm;
-                            gm.matrix_flops      = 2.0 * double(B * M * H) * double(K1 + N2);
-                            gm.ideal_hbm_bytes   = io_b + double(B * (K1 * H + H * N2)) * 2.0;
-                            gm.cta_logical_bytes = io_b + w_b;
-                            gm.cta_phys_bytes    = gm.cta_logical_bytes;
-                            gm.working_set_bytes = double(B * (K1 * H + H * N2)) * 2.0;
-                            gm.smem_bytes        = smem_est;
-                            gm.regs_per_thr      = regs_est;
-                            gm.nt                = nt;
-                            gm.grid_ctas         = grid;
-                            gm.warps_per_cta     = warps;
-                            gm.k_steps           = ceil_div_u64(H, BH);
-                            gm.pipe_stages       = stages;
-                            gm.mma_tile_n        = 16;
-                            gm.warp_m            = WM;
-                            gm.warp_n            = BH;
-                            gm.elem_bytes        = 2;
+                            gm.matrix_flops        = 2.0 * double(B * M * H) * double(K1 + N2);
+                            gm.ideal_hbm_bytes     = io_b + double(B * (K1 * H + H * N2)) * 2.0;
+                            gm.cta_logical_bytes   = io_b + w_b;
+                            gm.cta_phys_bytes      = gm.cta_logical_bytes;
+                            gm.working_set_bytes   = double(B * (K1 * H + H * N2)) * 2.0;
+                            gm.smem_bytes          = smem_est;
+                            gm.regs_per_thr        = regs_est;
+                            gm.nt                  = nt;
+                            gm.grid_ctas           = grid;
+                            gm.warps_per_cta       = warps;
+                            gm.k_steps             = ceil_div_u64(H, BH);
+                            gm.pipe_stages         = stages;
+                            gm.mma_tile_n          = 16;
+                            gm.warp_m              = WM;
+                            gm.warp_n              = BH;
+                            gm.elem_bytes          = 2;
+                            gm.smem_bank_conflicts = double(bc_conflict);
 
                             TargetCandidate cand;
-                            cand.sched      = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
-                                                          mk_block(std::move(cta_body)));
-                            cand.cost       = evaluate_gpu_stage(target, gm);
-                            cand.metrics    = gm;
-                            cand.nt         = nt;
-                            cand.smem_bytes = smem_est;
-                            cand.bucket_key = make_bucket(1, mma->id, true, smem_est);
+                            cand.sched               = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                                   mk_block(std::move(cta_body)));
+                            cand.cost                = evaluate_gpu_stage(target, gm);
+                            cand.metrics             = gm;
+                            cand.nt                  = nt;
+                            cand.smem_bytes          = smem_est;
+                            cand.smem_bank_conflicts = bc_conflict;
+                            cand.bucket_key          = make_bucket(1, mma->id, true, smem_est);
                             out.push_back(std::move(cand));
                         }
                     }
@@ -1306,6 +1528,286 @@ void map_gpu_producer_consumer_chain(const Spec& spec,
             }
         }
     }
+}
+
+// Generalized L-hop GPU contraction chain (L >= 3, e.g., 3-layer NeRF MLP: GEMM1 -> act -> GEMM2 -> act -> GEMM3).
+// Driven by M3 `port::solve_layout_graph` under hardware `ResourceBudget`: fuses into 1 GPU stage when hidden
+// dimensions fit on-chip in swizzled SMEM, and prunes cleanly to Layer-1 multi-stage split when oversized.
+void map_gpu_multi_hop_contraction_chain(const Spec& spec,
+                                         const Options& opts,
+                                         const TargetSpec& target,
+                                         const std::vector<size_t>& reds,
+                                         std::vector<TargetCandidate>& out) {
+    const size_t L = reds.size();
+    if (L < 3 || spec.outs.size() != 1 || !opts.gpu_f16) return;
+
+    std::vector<ContractionRole> gs;
+    gs.reserve(L);
+    for (size_t r : reds) {
+        auto g = classify_contraction(spec, r);
+        if (!g || g->b_transposed || !spec.vals[g->b_v].input) return;
+        gs.push_back(*g);
+    }
+    if (!spec.vals[gs[0].a_v].input) return;
+    for (size_t i = 1; i < L; ++i) {
+        if (gs[i].batch_axes != gs[0].batch_axes || gs[i].m_axis != gs[0].m_axis) return;
+        if (gs[i].k_axis != gs[i - 1].n_axis) return;
+    }
+
+    // Verify linear chain topology & collect intermediate pointwise chains and epilogue.
+    std::set<size_t> all_claimed;
+    for (const auto& g : gs)
+        all_claimed.insert(g.v);
+
+    std::vector<std::vector<size_t>> mid_chains(L - 1);
+    for (size_t i = 0; i + 1 < L; ++i) {
+        auto deps = topo_deps(spec, {gs[i + 1].a_v});
+        if (std::ranges::find(deps, gs[i].v) == deps.end()) return;
+        // Ensure no earlier reduction other than ancestors of gs[i].v leaks in, and intermediate nodes are pointwise.
+        auto prev_deps = topo_deps(spec, {gs[i].v});
+        std::set<size_t> prev_set(prev_deps.begin(), prev_deps.end());
+        for (size_t v : deps) {
+            if (spec.vals[v].input || prev_set.contains(v)) continue;
+            if (!spec.vals[v].red.empty() || spec.vals[v].dims != spec.vals[gs[i].v].dims) return;
+            mid_chains[i].push_back(v);
+            all_claimed.insert(v);
+        }
+    }
+
+    size_t out_v = spec.outs[0];
+    auto deps_out = topo_deps(spec, {out_v});
+    if (std::ranges::find(deps_out, gs.back().v) == deps_out.end()) return;
+    std::vector<size_t> epi_chain;
+    for (size_t v : deps_out) {
+        if (spec.vals[v].input || all_claimed.contains(v)) continue;
+        if (!spec.vals[v].red.empty() || spec.vals[v].dims != spec.vals[gs.back().v].dims) return;
+        epi_chain.push_back(v);
+    }
+
+    const AtomSpec* mma = nullptr;
+    for (const auto* a : target.atoms_of(AtomKind::Mma))
+        if (a->tile_shape == std::vector<Int>{16, 16, 16} && a->in_contracts.size() >= 2
+            && a->in_contracts[1].space == OperandContract::Placement::Shared)
+            mma = a;
+    if (!mma) return;
+
+    u64 B = 1;
+    for (auto d : gs[0].batch_axes)
+        B *= spec.ext[d];
+    u64 M      = spec.ext[gs[0].m_axis];
+    u64 K0     = spec.ext[gs[0].k_axis];
+    u64 N_last = spec.ext[gs.back().n_axis];
+    if (M % 16 != 0 || K0 % 16 != 0 || N_last % 16 != 0) return;
+
+    std::vector<u64> Hs(L - 1);
+    std::vector<LayoutDecision> mid_lays(L - 1);
+    for (size_t i = 0; i + 1 < L; ++i) {
+        Hs[i] = spec.ext[gs[i].n_axis];
+        if (Hs[i] % 16 != 0) return;
+        mid_lays[i] = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, Hs[i], Hs[i], 0, 1, false,
+                                   std::min<u64>(M, 64));
+        if (!mid_lays[i].layout_id || !lay::is_swizzle(*mid_lays[i].layout_id)) return;
+    }
+
+    bool emitted_any = false;
+    for (u64 BM : tile_candidates_aligned(M, 16, {32, 64})) {
+        for (u64 BN_last : tile_candidates_aligned(N_last, 16, {32, 64, 128})) {
+            auto b_last_lay = unify_layout(target, std::nullopt, mma->in_contracts[1], false, true, N_last, BN_last, 0,
+                                           1, false, std::min<u64>(Hs.back(), 32));
+            if (!b_last_lay.layout_id || !lay::is_swizzle(*b_last_lay.layout_id)) continue;
+            u64 recompute = ceil_div_u64(N_last, BN_last);
+            if (recompute > 4) continue;
+
+            for (u64 BK0 : tile_candidates_aligned(K0, 16, {16, 32})) {
+                auto a0_lay = unify_layout(target, std::nullopt, mma->in_contracts[0], false, true, K0, BK0, 0, 1,
+                                           false, BM);
+                if (!a0_lay.layout_id || !lay::is_swizzle(*a0_lay.layout_id)) continue;
+
+                u64 WM = (BM >= 64) ? 32 : 16;
+                std::vector<u64> BKs(L), WNs(L), stages(L);
+                BKs[0]    = BK0;
+                stages[0] = (K0 / BK0 >= 2) ? 2 : 1;
+                WNs[0]    = (Hs[0] >= 64) ? 32 : 16;
+
+                u64 common_nt = 0;
+                if (!can_mma_tile(*mma, target, BM, Hs[0], BKs[0], WM, WNs[0], common_nt)) continue;
+                if (common_nt < 64 || common_nt > 256) continue;
+                if (opts.gpu_threads > 0 && common_nt != opts.gpu_threads) continue;
+
+                bool layers_ok = check_async_ring_preflight(stages[0], K0 / BKs[0]);
+                for (size_t i = 1; i < L && layers_ok; ++i) {
+                    u64 K_i    = Hs[i - 1];
+                    u64 N_i    = (i + 1 < L) ? Hs[i] : BN_last;
+                    BKs[i]     = (K_i >= 32 && K_i % 32 == 0) ? 32 : 16;
+                    stages[i]  = (K_i / BKs[i] >= 2) ? 2 : 1;
+                    WNs[i]     = (N_i >= 64) ? 32 : 16;
+                    u64 nt_i   = 0;
+                    if (!can_mma_tile(*mma, target, BM, N_i, BKs[i], WM, WNs[i], nt_i) || nt_i != common_nt) {
+                        layers_ok = false;
+                        break;
+                    }
+                    if (!check_async_ring_preflight(stages[i], K_i / BKs[i])) {
+                        layers_ok = false;
+                        break;
+                    }
+                }
+                if (!layers_ok) continue;
+
+                // Estimate exact peak live SMEM across sequential layers + per-thread register peak.
+                u64 peak_pipe_smem = stages[0] * (BM * BKs[0] + BKs[0] * Hs[0]) * 2;
+                u64 sum_mid_smem   = 0;
+                u64 max_regs       = (WM * WNs[0]) / 32 + 44;
+                for (size_t i = 0; i + 1 < L; ++i)
+                    sum_mid_smem += BM * Hs[i] * 2;
+                for (size_t i = 1; i < L; ++i) {
+                    u64 N_i = (i + 1 < L) ? Hs[i] : BN_last;
+                    peak_pipe_smem = std::max(peak_pipe_smem, stages[i] * (BKs[i] * N_i) * 2);
+                    max_regs       = std::max(max_regs, (WM * WNs[i]) / 32 + 44);
+                }
+                u64 smem_est = sum_mid_smem + peak_pipe_smem;
+
+                // Build multi-hop LayoutGraph & invoke M3 global solver under hardware ResourceBudget.
+                port::LayoutGraph lg;
+                {
+                    port::LayoutNode pipe_node;
+                    pipe_node.id   = 0;
+                    pipe_node.name = "chain_weights_pipe";
+                    pipe_node.candidates.push_back(port::LayoutCandidate{
+                        "swz_pipe",
+                        a0_lay.layout_term.value_or(port::LayoutTerm::row_major(port::Space::Shared, 0, 0, BM, BK0, 2)),
+                        /*node_cost=*/0, /*regs=*/max_regs, /*smem=*/peak_pipe_smem, /*repl=*/1});
+                    pipe_node.pinned_candidate = 0;
+                    lg.nodes.push_back(std::move(pipe_node));
+
+                    for (size_t i = 0; i + 1 < L; ++i) {
+                        port::LayoutNode hnode;
+                        hnode.id   = i + 1;
+                        hnode.name = std::format("hidden_H{}", i);
+                        hnode.candidates.push_back(port::LayoutCandidate{
+                            "swz_smem",
+                            mid_lays[i].layout_term.value_or(
+                                port::LayoutTerm::row_major(port::Space::Shared, 0, 0, BM, Hs[i], 2)),
+                            /*node_cost=*/4, /*regs=*/max_regs, /*smem=*/BM * Hs[i] * 2, /*repl=*/1});
+                        hnode.candidates.push_back(port::LayoutCandidate{
+                            "global_split",
+                            port::LayoutTerm::row_major(port::Space::Global, 0, 0, BM, Hs[i], 2),
+                            /*node_cost=*/256, /*regs=*/max_regs, /*smem=*/0, /*repl=*/1});
+                        lg.nodes.push_back(std::move(hnode));
+                        lg.edges.push_back(port::LayoutEdge{i, i + 1, /*scope_freq=*/recompute, std::nullopt});
+                    }
+                }
+
+                port::ResourceBudget budget{target.max_regs_per_thread, target.max_smem_bytes, 4};
+                ++g_lp_stats.graph_solves;
+                auto solved = port::solve_layout_graph(lg, budget);
+                bool all_on_chip = solved.has_value() && solved->chosen.size() == L;
+                for (size_t i = 1; all_on_chip && i < L; ++i)
+                    if (!solved->chosen.contains(i) || solved->chosen.at(i) != 0) all_on_chip = false;
+                if (!all_on_chip) {
+                    ++g_lp_stats.graph_solve_pruned;
+                    continue;
+                }
+
+                u64 bc_conflict = std::max(a0_lay.smem_bank_conflicts, b_last_lay.smem_bank_conflicts);
+                for (const auto& ml : mid_lays)
+                    bc_conflict = std::max(bc_conflict, ml.smem_bank_conflicts);
+
+                // Emit 1-stage fused L-hop schedule.
+                std::vector<NodeP> body;
+                for (size_t i = 0; i + 1 < L; ++i) {
+                    std::vector<NodeP> pipe;
+                    if (i == 0)
+                        pipe.push_back(mk_keep({gs[0].a_v}, target.shared_mem, a0_lay.layout_id,
+                                               mk_fill_node(spec, target, gs[0].a_v, a0_lay.copy_atom_id)));
+                    pipe.push_back(mk_keep({gs[i].b_v}, target.shared_mem, mid_lays[i].layout_id,
+                                           mk_fill_node(spec, target, gs[i].b_v, mid_lays[i].copy_atom_id)));
+                    pipe.push_back(
+                        mk_mma_warp(target, *mma, gs[i].v, gs[i].m_axis, gs[i].n_axis, gs[i].k_axis, WM, WNs[i]));
+
+                    std::vector<NodeP> l_body;
+                    l_body.push_back(mk_carry({gs[i].v}, target.reg_mem, gs[i].k_axis));
+                    l_body.push_back((stages[i] >= 2)
+                                         ? mk_pipeline(gs[i].k_axis, BKs[i], stages[i], std::move(pipe))
+                                         : mk_over_seq({Tile{gs[i].k_axis, lit_sz(BKs[i])}},
+                                                       mk_block(std::move(pipe))));
+                    for (size_t mv : mid_chains[i])
+                        l_body.push_back(mk_atom(ATOM_SCALAR, mv));
+                    body.push_back(
+                        mk_keep({gs[i + 1].a_v}, target.shared_mem, mid_lays[i].layout_id, mk_block(std::move(l_body))));
+                }
+
+                // Final layer L-1.
+                {
+                    const size_t last = L - 1;
+                    std::vector<NodeP> pipe;
+                    pipe.push_back(mk_keep({gs[last].b_v}, target.shared_mem, b_last_lay.layout_id,
+                                           mk_fill_node(spec, target, gs[last].b_v, b_last_lay.copy_atom_id)));
+                    pipe.push_back(mk_mma_warp(target, *mma, gs[last].v, gs[last].m_axis, gs[last].n_axis,
+                                               gs[last].k_axis, WM, WNs[last]));
+                    body.push_back(mk_carry({gs[last].v}, target.reg_mem, gs[last].k_axis));
+                    body.push_back((stages[last] >= 2)
+                                       ? mk_pipeline(gs[last].k_axis, BKs[last], stages[last], std::move(pipe))
+                                       : mk_over_seq({Tile{gs[last].k_axis, lit_sz(BKs[last])}},
+                                                     mk_block(std::move(pipe))));
+                    for (size_t ev : epi_chain)
+                        body.push_back(mk_atom(ATOM_SCALAR, ev));
+                }
+
+                std::vector<Tile> cta_tiles;
+                for (auto d : gs[0].batch_axes)
+                    cta_tiles.push_back(Tile{d, lit_sz(1)});
+                cta_tiles.push_back(Tile{gs[0].m_axis, lit_sz(BM)});
+                cta_tiles.push_back(Tile{gs.back().n_axis, lit_sz(BN_last)});
+
+                u64 grid        = B * ceil_div_u64(M, BM) * ceil_div_u64(N_last, BN_last);
+                double flops    = 0.0;
+                double weight_b = 0.0;
+                u64 total_k_steps = 0;
+                for (size_t i = 0; i < L; ++i) {
+                    u64 K_i = (i == 0) ? K0 : Hs[i - 1];
+                    u64 N_i = (i + 1 < L) ? Hs[i] : N_last;
+                    double mult = (i + 1 < L) ? double(recompute) : 1.0;
+                    flops += mult * 2.0 * double(B * M * K_i * N_i);
+                    weight_b += double(B * K_i * N_i) * 2.0;
+                    total_k_steps += K_i / BKs[i];
+                }
+                double ideal_hbm = double(B * (M * K0 + M * N_last)) * 2.0 + weight_b;
+                double cta_hbm   = double(B * (recompute * M * K0 + M * N_last)) * 2.0 + weight_b;
+
+                GpuStageMetrics gm;
+                gm.matrix_flops        = flops;
+                gm.ideal_hbm_bytes     = ideal_hbm;
+                gm.cta_logical_bytes   = cta_hbm;
+                gm.cta_phys_bytes      = cta_hbm;
+                gm.working_set_bytes   = weight_b;
+                gm.smem_bytes          = smem_est;
+                gm.regs_per_thr        = max_regs;
+                gm.nt                  = common_nt;
+                gm.grid_ctas           = grid;
+                gm.warps_per_cta       = common_nt / target.warp_size;
+                gm.k_steps             = total_k_steps;
+                gm.pipe_stages         = 2;
+                gm.mma_tile_n          = 16;
+                gm.warp_m              = WM;
+                gm.warp_n              = WNs.back();
+                gm.elem_bytes          = 2;
+                gm.smem_bank_conflicts = double(bc_conflict);
+
+                TargetCandidate cand;
+                cand.sched               = mk_cta_over(target, std::move(cta_tiles), opts.gpu_threads,
+                                                       mk_block(std::move(body)));
+                cand.cost                = evaluate_gpu_stage(target, gm);
+                cand.metrics             = gm;
+                cand.nt                  = common_nt;
+                cand.smem_bytes          = smem_est;
+                cand.smem_bank_conflicts = bc_conflict;
+                cand.bucket_key          = make_bucket(1, mma->id, false, smem_est);
+                out.push_back(std::move(cand));
+                emitted_any = true;
+            }
+        }
+    }
+    if (emitted_any) ++g_lp_stats.multi_hop_chains_fused;
 }
 
 void map_gpu_row_reduction(const Spec& spec,
@@ -1500,14 +2002,19 @@ void map_gpu_generic_fallback(const Spec& spec,
     double ops    = 0.0;
     double log_b  = 0.0;
     double phys_b = 0.0;
+    u64 max_red_iters = 1;
     for (size_t v = 0; v < spec.vals.size(); ++v) {
         const auto& val = spec.vals[v];
         if (val.input) continue;
         u64 iters = 1;
         for (auto d : val.dims)
             iters *= spec.ext[d];
-        for (auto d : val.red)
+        u64 red_iters = 1;
+        for (auto d : val.red) {
             iters *= spec.ext[d];
+            red_iters *= spec.ext[d];
+        }
+        max_red_iters = std::max(max_red_iters, red_iters);
         ops += double(iters) * double(std::max<size_t>(1, val.reads.size()));
         for (const auto& acc : val.reads) {
             auto [lb, pb] = physical_access_bytes(spec, v, acc, full, elem_b, target.sector_bytes);
@@ -1538,6 +2045,7 @@ void map_gpu_generic_fallback(const Spec& spec,
     gm.nt                = nt;
     gm.grid_ctas         = std::max<u64>(1, ceil_div_u64(u64(std::max(1.0, ops / 128.0)), nt));
     gm.warps_per_cta     = std::max<u64>(1, nt / target.warp_size);
+    gm.k_steps           = max_red_iters;
     gm.elem_bytes        = elem_b;
 
     TargetCandidate cand;
@@ -2888,6 +3396,10 @@ std::vector<OnlineSoftmaxLift> discover_online_softmax_lifts(const Spec& spec, c
     return out;
 }
 
+void reset_layout_port_stats() { g_lp_stats = {}; }
+
+LayoutPortSearchStats get_layout_port_stats() { return g_lp_stats; }
+
 LayoutDecision unify_layout(const TargetSpec& target,
                             const std::optional<FragLayout>& prod_frag,
                             const OperandContract& cons_contract,
@@ -2897,7 +3409,8 @@ LayoutDecision unify_layout(const TargetSpec& target,
                             u64 tile_cols,
                             u64 panel_axis_pos,
                             u64 panel_w,
-                            bool is_simt_b) {
+                            bool is_simt_b,
+                            u64 tile_rows) {
     LayoutDecision d;
     using P = OperandContract::Placement;
 
@@ -2905,8 +3418,10 @@ LayoutDecision unify_layout(const TargetSpec& target,
     // on an identity read, keep directly in registers with zero SMEM/L2 round-trip!
     if (prod_frag && direct_identity && (cons_contract.space == P::Reg || cons_contract.space == P::RegOrShared)
         && (cons_contract.reg_frag.empty() || *prod_frag == cons_contract.reg_frag)) {
-        d.space     = HandoffSpace::RegFrag;
-        d.mem_level = target.reg_mem;
+        d.space         = HandoffSpace::RegFrag;
+        d.mem_level     = target.reg_mem;
+        d.transfer_kind = port::TransferKind::Zero;
+        d.layout_term   = port::LayoutTerm::mma_frag(0, 0, 0, 0, 0, is_f16 ? 2 : 4);
         return d;
     }
 
@@ -2914,6 +3429,8 @@ LayoutDecision unify_layout(const TargetSpec& target,
     d.mem_level = target.is_gpu ? target.shared_mem : target.l2_mem;
 
     if (target.is_gpu) {
+        d.transfer_kind = port::TransferKind::SmemStage;
+        const u64 elem_b = is_f16 ? 2 : 4;
         // Choose copy atom from `target.atoms` based on alignment contracts.
         const AtomSpec* async_copy = target.find_copy_atom(/*prefer_async=*/true);
         u64 elem_align             = is_f16 ? 8 : 4;
@@ -2924,13 +3441,53 @@ LayoutDecision unify_layout(const TargetSpec& target,
                 d.copy_atom_id = async_copy->id;
             }
         }
-        // Choose conflict-free SMEM layout from hardware granule & consumer pattern.
-        if (is_f16 && tile_cols >= 16 && std::has_single_bit(tile_cols)) {
-            d.layout_id = lay::Swizzle;
+
+        // M2 Two-Stage SMEM Layout Synthesis: solve port stride intersection + optimal Swizzle(B, M, S).
+        u64 synth_rows = std::clamp<u64>(tile_rows > 0 ? tile_rows : 32, 8, 64);
+        if (synth_rows % 8 != 0) synth_rows = align_up(synth_rows, 8);
+        u64 write_elems = (d.copy_atom_id != ATOM_SCALAR) ? (16 / elem_b) : 1;
+        u64 read_elems  = u64(std::max<Int>(1, cons_contract.align_elems));
+        std::vector<port::PortStrideReq> reqs{
+            port::PortStrideReq{/*axis=*/1, /*vec_elems=*/write_elems, /*elem_bytes=*/elem_b},
+            port::PortStrideReq{/*axis=*/1, /*vec_elems=*/read_elems, /*elem_bytes=*/elem_b},
+        };
+        auto synth = port::synthesize_smem_layout(port::Space::Shared, 0, 0, synth_rows, tile_cols, elem_b, reqs);
+        if (synth) {
+            ++g_lp_stats.smem_syntheses;
+            if (synth->max_bank_conflicts < synth->unswizzled_bank_conflicts)
+                ++g_lp_stats.smem_conflicts_eliminated;
+            d.layout_term                    = synth->layout;
+            d.smem_bank_conflicts            = synth->max_bank_conflicts;
+            d.smem_unswizzled_bank_conflicts = synth->unswizzled_bank_conflicts;
+        }
+
+        // Encode synthesized SMEM layout into Schedule IR layout tag.
+        if (is_f16 && tile_cols >= 16 && synth && synth->swizzle_b > 0) {
+            // Preserve legacy `lay::Swizzle` tag on power-of-two widths for full compatibility with existing tests,
+            // and emit parameterized `lay::swizzle_bms(B, M_elems, S)` on non-power-of-two widths (e.g. 48, 96)!
+            if (std::has_single_bit(tile_cols)) {
+                d.layout_id = lay::Swizzle;
+            } else {
+                u64 m_elems = (synth->swizzle_m > 0) ? (synth->swizzle_m - 1) : 3;
+                d.layout_id = lay::swizzle_bms(synth->swizzle_b, m_elems, synth->swizzle_s);
+            }
         } else if (is_simt_b && panel_w > 1 && std::has_single_bit(panel_w)) {
             d.layout_id = lay::comb(panel_axis_pos, panel_w);
         } else {
             d.layout_id = lay::Rows;
+        }
+
+        // Single layout truth: derive `d.layout_term` and `d.smem_bank_conflicts` strictly from the emitted
+        // `d.layout_id` so the verified witness, cost model, and lowered schedule never diverge.
+        if (d.layout_id) {
+            auto emitted = port::from_legacy_lay(*d.layout_id, port::Space::Shared, 0, 0, synth_rows, tile_cols, elem_b,
+                                                 16 / elem_b);
+            if (emitted) {
+                d.layout_term = *emitted;
+                u64 bc_col    = port::measure_smem_bank_conflicts(*emitted, synth_rows, tile_cols, 0, elem_b);
+                u64 bc_row    = port::measure_smem_bank_conflicts(*emitted, synth_rows, tile_cols, 1, elem_b);
+                d.smem_bank_conflicts = std::max(bc_col, bc_row);
+            }
         }
     } else {
         if (panel_w > 1) d.layout_id = lay::panel(panel_axis_pos, panel_w);
@@ -3004,12 +3561,15 @@ std::vector<TargetCandidate> map_region_to_target(const Spec& spec,
     if (!target.is_gpu && contractions.size() == 1 && reds.size() > 1)
         map_cpu_contraction_group(spec, target, contractions, live, cands);
 
-    // 5. Producer-consumer 2-reduction on-chip chain (GEMM1->GEMM2 or DWConv/Stencil->PWConv).
+    // 5. Producer-consumer on-chip chains: 2-reduction (GEMM1->GEMM2 / DWConv->PWConv) and L >= 3 contraction chains
+    //    (e.g. 3-layer NeRF MLP) solved via M3 `solve_layout_graph` under hardware `ResourceBudget`.
     if (reds.size() == 2) {
         if (target.is_gpu)
             map_gpu_producer_consumer_chain(spec, opts, target, reds, cands);
         else
             map_cpu_producer_consumer_chain(spec, target, reds, live, cands);
+    } else if (reds.size() >= 3 && target.is_gpu) {
+        map_gpu_multi_hop_contraction_chain(spec, opts, target, reds, cands);
     }
 
     // 6. GPU row-reduction / softmax / layernorm + always-valid zero-SMEM coalesced fallback.

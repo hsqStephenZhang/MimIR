@@ -7,6 +7,7 @@
 
 #include "mim/plug/sched/cost.h"
 #include "mim/plug/sched/fusion.h"
+#include "mim/plug/sched/layout_port.h"
 #include "mim/plug/sched/target.h"
 
 namespace mim::plug::sched::ir::fusion {
@@ -78,10 +79,15 @@ struct LayoutDecision {
     HandoffSpace space = HandoffSpace::OnChipMem;
     u64 mem_level      = 1;
     std::optional<u64> layout_id;
-    u64 copy_atom_id   = 0;
+    u64 copy_atom_id                   = 0;
+    std::optional<port::LayoutTerm> layout_term;
+    u64 smem_bank_conflicts            = 1;
+    u64 smem_unswizzled_bank_conflicts = 1;
+    port::TransferKind transfer_kind   = port::TransferKind::Zero;
 };
 
-/// Derive handoff storage space, buffer layout, and copy atom strictly from `TargetSpec` + `OperandContract`.
+/// Derive handoff storage space, buffer layout, and copy atom strictly from `TargetSpec` + `OperandContract`
+/// using the two-stage SMEM layout synthesizer (`port::synthesize_smem_layout`).
 LayoutDecision unify_layout(const TargetSpec& target,
                             const std::optional<FragLayout>& prod_frag,
                             const OperandContract& cons_contract,
@@ -91,7 +97,8 @@ LayoutDecision unify_layout(const TargetSpec& target,
                             u64 tile_cols,
                             u64 panel_axis_pos,
                             u64 panel_w,
-                            bool is_simt_b = false);
+                            bool is_simt_b = false,
+                            u64 tile_rows  = 32);
 
 /// Reachability & consumer graph helpers shared by Layer 1 and Layer 2/3.
 std::vector<bool> reachable_from_outs(const Spec& spec);
@@ -106,13 +113,29 @@ bool is_direct_read_epilogue(const Spec& spec,
 struct TargetCandidate {
     NodeP sched;
     Cost cost;
-    u64 nt         = 1;
-    u64 smem_bytes = 0;
-    u64 bucket_key = 0; ///< Diversity bucket key: `(stages, primary_atom, has_lift, scratch_tier)`.
+    u64 nt                  = 1;
+    u64 smem_bytes          = 0;
+    u64 bucket_key          = 0; ///< Diversity bucket key: `(stages, primary_atom, has_lift, scratch_tier)`.
+    u64 smem_bank_conflicts = 1; ///< Worst-case synthesized SMEM bank conflicts across staged operands.
     /// The metrics `cost` was priced from, kept so that verification can price the candidate again
     /// with the shared memory and the thread count the lowered program really has.
     std::optional<GpuStageMetrics> metrics{};
 };
+
+/// Observability counters collected during target-aware layout synthesis & candidate search.
+struct LayoutPortSearchStats {
+    u64 smem_syntheses            = 0;
+    u64 smem_conflicts_eliminated = 0; ///< Count of syntheses where swizzle reduced bank conflicts.
+    u64 graph_solves              = 0;
+    u64 graph_solve_pruned        = 0; ///< Count of candidate tiles pruned by `solve_layout_graph` budget/transfer.
+    u64 async_ring_checks         = 0;
+    u64 async_ring_rejected       = 0;
+    u64 multi_hop_chains_fused    = 0; ///< Count of >=3-reduction contraction chains fused into 1 stage.
+};
+
+/// Reset and read thread-local `LayoutPortSearchStats` for A/B benchmarking.
+void reset_layout_port_stats();
+LayoutPortSearchStats get_layout_port_stats();
 
 /// Map a single fused region (`spec`) to target-specific candidate schedules using `TargetSpec` data
 /// and bottom-up layout unification.

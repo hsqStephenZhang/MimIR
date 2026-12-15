@@ -119,6 +119,9 @@ const TargetSpec& sm75_target() {
         t.sector_bytes         = 32;
         t.dram_gbps            = 192.0;
         t.l2_gbps              = 500.0;
+        t.sm_clock_ghz         = 1.725;
+        t.l2_lat_clk           = 230.0;
+        t.fill_bw_b_per_clk    = 14.5;
         t.peak_matrix_tflops   = 0.0; // No Ampere MMA atoms in SM75 target
         t.peak_scalar_tflops   = 4.4;
         t.launch_us            = 4.0;
@@ -145,10 +148,13 @@ const TargetSpec& sm80_target() {
         t.max_regs_per_thread  = 255;
         t.max_regs_per_cta     = 65536;
         t.l1_bytes             = 81920; // ~80 KiB for 2 CTAs/SM
-        t.l2_bytes             = 40ULL * 1024 * 1024;
+        t.l2_bytes             = 30ULL * 1024 * 1024; // Effective L2 capacity (40 MiB split across 2 partitions w/ dup)
         t.sector_bytes         = 32;
-        t.dram_gbps            = 1555.0;
-        t.l2_gbps              = 4000.0;
+        t.dram_gbps            = 1555.0; // A100-PCIE-40GB HBM2e
+        t.l2_gbps              = 3400.0; // Measured sustained A100 L2 read bandwidth (~3.2-3.5 TB/s)
+        t.sm_clock_ghz         = 1.41;   // A100 P0 sustained SM clock (1410 MHz)
+        t.l2_lat_clk           = 289.0;  // Measured A100 L2 hit latency (chase.cu)
+        t.fill_bw_b_per_clk    = 29.0;   // Measured A100 per-SM cp.async L2 fill rate (fill.cu)
         t.peak_matrix_tflops   = 312.0;
         t.peak_scalar_tflops   = 19.5;
         t.launch_us            = 3.5;
@@ -169,8 +175,11 @@ const TargetSpec& sm86_target() {
         t.max_smem_bytes       = 101376; // 99 KiB opt-in dynamic SMEM on SM86
         t.l1_bytes             = 49152;  // ~48 KiB for >= 2 CTAs/SM
         t.l2_bytes             = 6ULL * 1024 * 1024;
-        t.dram_gbps            = 936.0;
-        t.l2_gbps              = 2400.0;
+        t.dram_gbps            = 820.0;  // Measured sustained RTX 3090 GDDR6X read bandwidth (~809 GB/s)
+        t.l2_gbps              = 2350.0; // Measured sustained RTX 3090 L2 read bandwidth (~2346 GB/s)
+        t.sm_clock_ghz         = 1.695;  // RTX 3090 boost SM clock (1695 MHz)
+        t.l2_lat_clk           = 260.0;  // GA102 L2 hit latency
+        t.fill_bw_b_per_clk    = 16.9;   // 2350 GB/s / 82 SMs / 1.695 GHz
         t.peak_matrix_tflops   = 71.0;
         t.peak_scalar_tflops   = 35.6;
         t.launch_us            = 3.5;
@@ -192,6 +201,9 @@ const TargetSpec& sm89_target() {
         t.l2_bytes             = 50ULL * 1024 * 1024;
         t.dram_gbps            = 2000.0;
         t.l2_gbps              = 5000.0;
+        t.sm_clock_ghz         = 2.52;
+        t.l2_lat_clk           = 270.0;
+        t.fill_bw_b_per_clk    = 15.5;
         t.peak_matrix_tflops   = 330.0;
         t.peak_scalar_tflops   = 60.0;
         t.launch_us            = 3.5;

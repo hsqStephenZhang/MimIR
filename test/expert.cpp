@@ -1666,3 +1666,337 @@ TEST_CASE("expert-47: the 16-byte copy refuses a destination layout that breaks 
     }
     CHECK(tried > 0);
 }
+
+namespace mim::plug::sched::ir::fusion {
+namespace {
+
+struct LayoutRun {
+    size_t plans = 0, illegal = 0, stages_min = size_t(-1), first_stages = 0;
+    bool first_mma = false, any_mma = false;
+    std::map<size_t, std::set<std::string>> keeps;
+    std::set<u64> atoms;
+    std::string first;
+};
+
+void atom_ids(const Node& n, std::set<u64>& ids) {
+    if (n.kind == Sched_ctor::Atom && n.atom) ids.insert(n.atom);
+    for (auto& k : n.kids)
+        atom_ids(*k, ids);
+}
+
+/// Searches for the GPU, applies the legality gate of 36 §3.2 to every plan and records where `watch` is kept.
+LayoutRun layout_gpu(const char* label, const Spec& spec, Options o, std::vector<size_t> watch = {}) {
+    LayoutRun r;
+    o.gpu       = true;
+    auto target = gpu_target(o.gpu_sm);
+    Result res;
+    try {
+        res = search(spec, o);
+    } catch (const Violation& e) {
+        std::printf("LAYOUT %-22s search threw: %s\n", label, e.what.c_str());
+        r.illegal = 1;
+        return r;
+    }
+    r.plans = res.plans.size();
+    for (size_t i = 0; i < res.plans.size(); ++i) {
+        auto root = res.plans[i].schedule();
+        Phys ph(target, *root);
+        std::string why;
+        try {
+            replay(spec, *root, {});
+            auto prog = ir::lower(spec, *root, {}, {}, 1, false, target);
+            if (plan_smem(prog, target) > target.max_smem_bytes) why = "smem over limit";
+            verify(prog, target);
+        } catch (const Violation& e) { why = e.what; }
+        if (!why.empty()) {
+            ++r.illegal;
+            std::printf("LAYOUT %-22s #%zu ILLEGAL: %s | %s\n", label, i, why.c_str(), ph.str().c_str());
+            continue;
+        }
+        r.stages_min = std::min(r.stages_min, ph.stages);
+        for (auto v : watch)
+            if (auto k = ph.keeps.find(v); k != ph.keeps.end())
+                r.keeps[v].insert(k->second.begin(), k->second.end());
+            else
+                r.keeps[v].insert("inline");
+        atom_ids(*root, r.atoms);
+        r.any_mma |= ph.has_kind("mma");
+        if (r.first.empty()) {
+            r.first        = ph.str();
+            r.first_stages = ph.stages;
+            r.first_mma    = ph.has_kind("mma");
+        }
+    }
+    std::string ks, as;
+    for (auto& [v, ls] : r.keeps) {
+        ks += " v" + std::to_string(v) + "{";
+        for (auto& l : ls)
+            ks += l + " ";
+        ks += "}";
+    }
+    for (auto a : r.atoms)
+        as += std::to_string(a) + " ";
+    std::printf("LAYOUT %-22s plans=%zu illegal=%zu stages_min=%zd watch:%s atoms={%s} first: %s\n", label, r.plans,
+                r.illegal, r.plans == r.illegal ? ssize_t(-1) : ssize_t(r.stages_min), ks.c_str(), as.c_str(),
+                r.first.c_str());
+    return r;
+}
+
+/// Runs the logical search and replays every plan of the unpruned space.
+size_t layout_replay_all(const char* label, const Spec& spec, Options o = {}) {
+    size_t bad = 0;
+    o.prune    = false;
+    Result res;
+    try {
+        res = search(spec, o);
+    } catch (const Violation& e) {
+        std::printf("LAYOUT %-22s search threw: %s\n", label, e.what.c_str());
+        return 1;
+    }
+    for (auto& p : res.plans)
+        try {
+            replay(spec, *p.schedule(), {});
+        } catch (const Violation& e) {
+            if (!bad++) std::printf("LAYOUT %-22s plan rejected: %s\n", label, e.what.c_str());
+        }
+    std::printf("LAYOUT %-22s logical plans=%zu rejected=%zu truncated=%d\n", label, res.plans.size(), bad,
+                res.truncated);
+    return bad + res.plans.empty();
+}
+
+// Triton #10342: h = a·b, then a broadcast operand, then h2·c. `row` puts the vector on the row axis.
+// Values: 0 a, 1 b, 2 c, 3 s, 4 h, 5 h2, 6 y.
+Spec chain_broadcast(u64 M, u64 K1, u64 H, u64 N2, bool row, u64 op = 1) {
+    size_t d = row ? 0 : 2;
+    return {{M, K1, H, N2},
+            {src({0, 1}), src({1, 2}), src({2, 3}), src({d}), val({0, 2}, 1, {at(0, {0, 1}), at(1, {1, 2})}, {1}),
+             val({0, 2}, op, {at(4, {0, 2}), at(3, {d})}), val({0, 3}, 1, {at(5, {0, 2}), at(2, {2, 3})}, {2})},
+            {6}};
+}
+
+// The accumulator meets a full tensor that was loaded in its own layout: y = relu(a·b + r).
+Spec gemm_residual(u64 M, u64 N, u64 K) {
+    return {{M, N, K},
+            {src({0, 2}), src({2, 1}), src({0, 1}), val({0, 1}, 1, {at(0, {0, 2}), at(1, {2, 1})}, {2}),
+             val({0, 1}, 9, {at(3, {0, 1}), at(2, {0, 1})})},
+            {4}};
+}
+
+// 40 §1: p = relu(x) is the A operand of one GEMM, the B operand of another and, with `sum`, a row-sum input.
+// Axes: 0 m, 1 k, 2 n, 3 q. Values: 0 x, 1 p, 2 w, 3 u, 4 y1 = p·w, 5 y2 = u·p, 6 Σ_k p.
+Spec dual_role(u64 M, u64 K, u64 N, u64 Q, bool sum) {
+    Spec s{{M, K, N, Q},
+           {src({0, 1}), val({0, 1}, 3, {at(0, {0, 1})}), src({1, 2}), src({3, 0}),
+            val({0, 2}, 1, {at(1, {0, 1}), at(2, {1, 2})}, {1}), val({3, 1}, 1, {at(3, {3, 0}), at(1, {0, 1})}, {0})},
+           {4, 5}};
+    if (sum) {
+        s.vals.push_back(val({0}, 0, {at(1, {0, 1})}, {1}));
+        s.outs.push_back(6);
+    }
+    return s;
+}
+
+// g = p·pᵀ: one value read by both operands of a contraction under two index maps. Axes: 0 i, 1 j, 2 k.
+Spec gram(u64 N, u64 K) {
+    return {{N, N, K},
+            {src({0, 2}), val({0, 2}, 3, {at(0, {0, 2})}), val({0, 1}, 1, {at(1, {0, 2}), at(1, {1, 2})}, {2})},
+            {2}};
+}
+
+// TVM #20594: t = xᵀ on a square shape, then y = id(t). `transposed = false` is the identity it must differ from.
+Spec transpose_id(u64 N, bool transposed) {
+    auto t = transposed ? val({1, 0}, 0, {at(0, {0, 1})}) : val({0, 1}, 0, {at(0, {0, 1})});
+    return {{N, N}, {src({0, 1}), t, val({0, 1}, 3, {at(1, {0, 1})})}, {2}};
+}
+
+// G9: y = a·bᵀ with the transpose as a value of its own. Axes: 0 m, 1 n, 2 k. Values: 0 a, 1 b[n, k], 2 bt, 3 y.
+Spec gemm_transposed_b(u64 M, u64 N, u64 K) {
+    return {{M, N, K},
+            {src({0, 2}), src({1, 2}), val({2, 1}, 0, {at(1, {1, 2})}),
+             val({0, 1}, 1, {at(0, {0, 2}), at(2, {2, 1})}, {2})},
+            {3}};
+}
+
+// Triton #9169: o = u ⊗ v is a rank-one value that a GEMM reads. Axes: 0 m, 1 k, 2 n. Values: 0 u, 1 v, 2 c, 3 o, 4 y.
+Spec outer_gemm(u64 M, u64 K, u64 N) {
+    return {{M, K, N},
+            {src({0}), src({1}), src({1, 2}), val({0, 1}, 1, {at(0, {0}), at(1, {1})}),
+             val({0, 2}, 1, {at(3, {0, 1}), at(2, {1, 2})}, {1})},
+            {4}};
+}
+
+// 44 §1.2: y[i] = Σ_k x[i]·w[k]; the read of x does not move along the reduction axis.
+Spec broadcast_reduction(u64 M, u64 K) {
+    return {{M, K}, {src({0}), src({1}), val({0}, 1, {at(0, {0}), at(1, {1})}, {1})}, {2}};
+}
+
+// Triton #8706 and G2: a' = a·s[k] and b' = relu(b) feed the GEMM. Values: 0 a, 1 s, 2 b, 3 a', 4 b', 5 y.
+Spec gemm_prologue(u64 M, u64 N, u64 K) {
+    return {{M, N, K},
+            {src({0, 2}), src({2}), src({2, 1}), val({0, 2}, 1, {at(0, {0, 2}), at(1, {2})}),
+             val({2, 1}, 3, {at(2, {2, 1})}), val({0, 1}, 1, {at(3, {0, 2}), at(4, {2, 1})}, {2})},
+            {5}};
+}
+
+// Welder §2: s = a·b, p = exp(s - max_j s), y = p / Σ_j p. Values: 0 a, 1 b, 2 s, 3 mx, 4 p, 5 l, 6 y.
+Spec matmul_softmax(u64 M, u64 N, u64 K) {
+    return {{M, N, K},
+            {src({0, 2}), src({2, 1}), val({0, 1}, 1, {at(0, {0, 2}), at(1, {2, 1})}, {2}),
+             val({0}, 0, {at(2, {0, 1})}, {1}, 1), val({0, 1}, 5, {at(2, {0, 1}), at(3, {0})}),
+             val({0}, 0, {at(4, {0, 1})}, {1}), val({0, 1}, 6, {at(4, {0, 1}), at(5, {0})})},
+            {6}};
+}
+
+// TVM depthwise and bias_add: depthwise 3×3 → + bias[c] → relu → pointwise.
+// Axes: 0 h, 1 w, 2 c, 3 kh, 4 kw, 5 co. Values: 0 x, 1 wd, 2 bias, 3 d, 4 r, 5 wp, 6 y.
+Spec dw_bias_pw(u64 H, u64 W, u64 C, u64 CO) {
+    Access xa{0, {sum(0, 3), sum(1, 4), ax(2)}, {1, 1, 0}, true};
+    return {{H, W, C, 3, 3, CO},
+            {src({0, 1, 2}), src({2, 3, 4}), src({2}), val({0, 1, 2}, 1, {xa, at(1, {2, 3, 4})}, {3, 4}),
+             val({0, 1, 2}, 9, {at(3, {0, 1, 2}), at(2, {2})}), src({5, 2}),
+             val({0, 1, 5}, 1, {at(4, {0, 1, 2}), at(5, {5, 2})}, {2})},
+            {6}};
+}
+
+} // namespace
+} // namespace mim::plug::sched::ir::fusion
+
+TEST_CASE("expert-layout: a broadcast operand between two MMAs keeps the register hand-over") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto o    = f16();
+    auto relu = layout_gpu("L1-chain-relu", chain(64, 64, 64, 32), o, {4});
+    auto col  = layout_gpu("L1-chain-bcast-col", chain_broadcast(64, 64, 64, 32, false), o, {5});
+    auto row  = layout_gpu("L1-chain-bcast-row", chain_broadcast(64, 64, 64, 32, true), o, {5});
+    auto bias = layout_gpu("L1-chain-bias-col", chain_broadcast(64, 64, 64, 32, false, 2), o, {5});
+    for (auto* r : {&relu, &col, &row, &bias}) {
+        CHECK(r->plans > 0);
+        CHECK(r->illegal == 0);
+    }
+    CHECK(relu.keeps[4].contains("reg"));
+    for (auto* r : {&col, &row, &bias}) {
+        CHECK(r->keeps[5].contains("reg"));
+        WARN(r->first_stages == 1);
+    }
+}
+
+TEST_CASE("expert-layout: the accumulator meets a full residual tensor in one stage") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto r = layout_gpu("L2-gemm-residual", gemm_residual(96, 96, 64), f16(), {3});
+    CHECK(r.plans > 0);
+    CHECK(r.illegal == 0);
+    WARN(r.first_stages == 1);
+    WARN(r.first_mma);
+}
+
+TEST_CASE("expert-layout: one value as A operand, B operand and row-sum input") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto two   = layout_gpu("L3-dual-role", dual_role(128, 64, 64, 64, false), f16(), {1});
+    auto three = layout_gpu("L3-three-readers", dual_role(128, 64, 64, 64, true), f16(), {1});
+    for (auto* r : {&two, &three}) {
+        CHECK(r->plans > 0);
+        CHECK(r->illegal == 0);
+        WARN(r->first_mma);
+    }
+    CHECK(layout_replay_all("L3-three-readers", dual_role(8, 4, 4, 4, true)) == 0);
+}
+
+TEST_CASE("expert-layout: a Gram matrix reads one value under two index maps") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto r = layout_gpu("L4-gram", gram(128, 64), f16(), {1});
+    CHECK(r.plans > 0);
+    CHECK(r.illegal == 0);
+    WARN(r.first_mma);
+    WARN(r.first_stages == 1);
+    CHECK(layout_replay_all("L4-gram", gram(8, 4)) == 0);
+}
+
+TEST_CASE("expert-layout: a transpose on a square shape is not an identity") {
+    using namespace mim::plug::sched::ir;
+    auto t = fusion::transpose_id(8, true), i = fusion::transpose_id(8, false);
+    CHECK(evaluate(t) != evaluate(i));
+    CHECK(fusion::layout_replay_all("L5-transpose-id", t) == 0);
+    CHECK(fusion::layout_replay_all("L5-transpose-id-simd", t, {.simd = 8}) == 0);
+    auto g = fusion::layout_gpu("L5-transpose-id", fusion::transpose_id(64, true), {.gpu_sm = 80}, {1});
+    CHECK(g.plans > 0);
+    CHECK(g.illegal == 0);
+    auto b = fusion::layout_gpu("L5-gemm-bt", fusion::gemm_transposed_b(96, 96, 64), fusion::f16(), {2});
+    CHECK(b.plans > 0);
+    CHECK(b.illegal == 0);
+    WARN(b.first_stages == 1);
+    WARN(b.first_mma);
+}
+
+TEST_CASE("expert-layout: a replicated value is neither stored at full size nor folded twice") {
+    using namespace mim::plug::sched::ir;
+    auto o = fusion::layout_gpu("L6-outer-gemm", fusion::outer_gemm(96, 64, 96), fusion::f16(), {3});
+    CHECK(o.plans > 0);
+    CHECK(o.illegal == 0);
+    WARN(o.first_stages == 1);
+    WARN(!o.keeps[3].contains("smem"));
+    CHECK(fusion::layout_replay_all("L6-broadcast-red", fusion::broadcast_reduction(8, 16)) == 0);
+    CHECK(fusion::layout_replay_all("L6-broadcast-red-split", fusion::broadcast_reduction(8, 16),
+                                    {.simd = 8, .allow_split = true})
+          == 0);
+    auto g = fusion::layout_gpu("L6-broadcast-red", fusion::broadcast_reduction(256, 1024), {.gpu_sm = 80});
+    CHECK(g.plans > 0);
+    CHECK(g.illegal == 0);
+}
+
+TEST_CASE("expert-layout: operand prologues stay outside the reduction loop") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto r = layout_gpu("L7-gemm-prologue", gemm_prologue(96, 96, 64), f16(), {3, 4});
+    CHECK(r.plans > 0);
+    CHECK(r.illegal == 0);
+    WARN(r.first_stages == 1);
+    WARN(r.first_mma);
+}
+
+TEST_CASE("expert-layout: extents that no tile divides") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto g = layout_gpu("L8-gemm-96x80x48", gemm_epi(96, 80, 48), f16(), {2});
+    auto c = layout_gpu("L8-chain-96-48-40-80", chain(96, 48, 40, 80), f16(), {4});
+    auto n = layout_gpu("L8-rowsum-60x100", rowsum(60, 100), {.gpu_sm = 80});
+    for (auto* r : {&g, &c, &n}) {
+        CHECK(r->plans > 0);
+        CHECK(r->illegal == 0);
+    }
+    WARN(g.first_mma);
+    WARN(c.any_mma);
+}
+
+TEST_CASE("expert-layout: MMA accumulators feed a row reduction") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto o        = f16();
+    auto strict   = layout_gpu("L9-matmul-softmax", matmul_softmax(256, 128, 64), o, {2, 4});
+    o.allow_split = true;
+    auto split    = layout_gpu("L9-matmul-softmax-split", matmul_softmax(256, 128, 64), o, {2, 4});
+    for (auto* r : {&strict, &split}) {
+        CHECK(r->plans > 0);
+        CHECK(r->illegal == 0);
+    }
+    WARN(strict.stages_min == 1);
+    WARN(strict.first_mma);
+    CHECK(!strict.atoms.contains(74));
+    CHECK(!strict.atoms.contains(75));
+}
+
+TEST_CASE("expert-layout: depthwise, bias and pointwise share the channel axis") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto f32 = layout_gpu("L10-dw-bias-pw", dw_bias_pw(16, 16, 32, 64), {.gpu_sm = 80}, {3, 4});
+    auto h16 = layout_gpu("L10-dw-bias-pw-f16", dw_bias_pw(16, 16, 32, 64), f16(), {3, 4});
+    for (auto* r : {&f32, &h16}) {
+        CHECK(r->plans > 0);
+        CHECK(r->illegal == 0);
+    }
+    CHECK(layout_replay_all("L10-dw-bias-pw", dw_bias_pw(4, 4, 2, 2)) == 0);
+}
+
+TEST_CASE("expert-layout: the element type decides the contraction atom") {
+    using namespace mim::plug::sched::ir::fusion;
+    auto h16 = layout_gpu("L11-gemm-f16", gemm_epi(96, 96, 64), f16());
+    auto f32 = layout_gpu("L11-gemm-f32", gemm_epi(96, 96, 64), {.gpu_sm = 80});
+    CHECK(h16.illegal == 0);
+    CHECK(f32.illegal == 0);
+    CHECK(h16.first_mma);
+    CHECK(!f32.any_mma);
+}

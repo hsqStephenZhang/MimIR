@@ -16,12 +16,21 @@ using salg::foot::Int;
 
 /// Single source of truth for buffer layout encodings shared across lowering and fusion search.
 namespace lay {
-inline constexpr u64 Rows    = 0;
-inline constexpr u64 Comb    = u64(1) << 20;
-inline constexpr u64 Swizzle = u64(1) << 21;
+inline constexpr u64 Rows         = 0;
+inline constexpr u64 Comb         = u64(1) << 20;
+inline constexpr u64 Swizzle      = u64(1) << 21;
+inline constexpr u64 SwizzleParam = u64(1) << 22;
 
 constexpr u64 panel(u64 axis_pos, u64 w) { return 1 + axis_pos + 8 * w; }
 constexpr u64 comb(u64 axis_pos, u64 w) { return Comb + 1 + axis_pos + 8 * w; }
+constexpr u64 swizzle_bms(u64 b, u64 m_elems_shift, u64 s) {
+    return SwizzleParam | ((b & 0xFu) << 0) | ((m_elems_shift & 0xFu) << 4) | ((s & 0xFu) << 8);
+}
+constexpr bool is_swizzle_param(u64 lay_id) { return (lay_id & SwizzleParam) != 0; }
+constexpr bool is_swizzle(u64 lay_id) { return lay_id == Swizzle || is_swizzle_param(lay_id); }
+constexpr u64 swizzle_b(u64 lay_id) { return lay_id & 0xFu; }
+constexpr u64 swizzle_m(u64 lay_id) { return (lay_id >> 4) & 0xFu; }
+constexpr u64 swizzle_s(u64 lay_id) { return (lay_id >> 8) & 0xFu; }
 } // namespace lay
 
 /// Per-axis distribution of a hardware register fragment: threads in a team tile along `period` in contiguous
@@ -135,6 +144,9 @@ struct TargetSpec {
     double dram_gbps         = 1555.0; ///< HBM / DRAM sustained bandwidth (GB/s).
     double l2_gbps           = 4000.0; ///< Aggregate L2 bandwidth (GB/s) on GPU, or per-core L2 (GB/s) on CPU.
     double l1_gbps           = 260.0;  ///< Per-core L1 bandwidth (GB/s) on CPU.
+    double sm_clock_ghz      = 1.41;   ///< Sustained GPU SM clock (GHz) for cycle-accurate pipeline stall modeling.
+    double l2_lat_clk        = 289.0;  ///< GPU L2 hit latency in SM clocks (measured via pointer chase on SM80).
+    double fill_bw_b_per_clk = 29.0;   ///< Sustained per-SM L2->SMEM `cp.async` fill bandwidth (bytes/clk/SM).
     double peak_matrix_tflops = 312.0; ///< Tensor Core FP16->FP32 peak throughput (TFLOPS).
     double peak_scalar_tflops = 19.5;  ///< SIMT FP32 total TFLOPS (GPU) or single-core FP32 TFLOPS (CPU).
     double launch_us         = 3.5;    ///< GPU kernel launch or CPU OpenMP fork-join barrier latency (us).

@@ -83,6 +83,7 @@ add_mim_test(mim-sched-test
         sched.cpp
         fusion.cpp
         expert.cpp
+        layout_port.cpp
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/cost.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/fusion.cpp>
         $<$<NOT:$<BOOL:${MIM_STATIC_PLUGINS}>>:${SCHED_DIR}/target_map.cpp>
