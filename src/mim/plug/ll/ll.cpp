@@ -7,6 +7,7 @@
 #include <mim/phase.h>
 #include <mim/plugin.h>
 
+#include <mim/plug/amx/amx.h>
 #include <mim/plug/core/core.h>
 #include <mim/plug/omp/omp.h>
 
@@ -166,6 +167,8 @@ std::string Emitter::convert_impl(const Def* type, bool simd) {
         return types_[simd][type] = "i" + std::to_string(std::max<nat_t>(1, w));
     } else if (math::isa_bf16(type)) {
         return types_[simd][type] = "bfloat";
+    } else if (Axm::isa<amx::Tile>(type)) {
+        return types_[simd][type] = "<256 x float>";
     } else if (auto w = math::isa_f(type)) {
         switch (*w) {
             case 16: return types_[simd][type] = "half";
@@ -1779,6 +1782,59 @@ std::string Emitter::afn_tanhf(BB& bb, const std::string& name, const std::strin
     return keep_nan(bb, name, a, y, mode, lanes);
 }
 
+// Tiles travel as `<256 x float>`; X86LowerAMXCast folds the casts, also across phis.
+std::optional<std::string> Emitter::emit_amx(BB& bb, const std::string& name, const Def* def) {
+    auto to_tile = [&](const std::string& v, const std::string& n) {
+        declare("x86_amx @llvm.x86.cast.vector.to.tile.v256f32(<256 x float>)");
+        return bb.assign(n, "call x86_amx @llvm.x86.cast.vector.to.tile.v256f32(<256 x float> {})", v);
+    };
+    auto to_vec = [&](const std::string& t) {
+        declare("<256 x float> @llvm.x86.cast.tile.to.vector.v256f32(x86_amx)");
+        return bb.assign(name, "call <256 x float> @llvm.x86.cast.tile.to.vector.v256f32(x86_amx {})", t);
+    };
+    auto shape = [](const Def* d) { return d->projs<2>([](const Def* x) { return Lit::expect(x, "an AMX tile shape"); }); };
+    if (auto zero = Axm::isa<amx::zero>(def)) {
+        declare("x86_amx @llvm.x86.tilezero.internal(i16, i16)");
+        auto [rows, colb] = shape(zero->arg());
+        return to_vec(bb.assign(name + ".t", "call x86_amx @llvm.x86.tilezero.internal(i16 {}, i16 {})", rows, colb));
+    } else if (auto load = Axm::isa<amx::load>(def)) {
+        declare("x86_amx @llvm.x86.tileloadd64.internal(i16, i16, ptr, i64)");
+        auto [_, sh, args]  = load->uncurry_args<3>();
+        auto [rows, colb]   = shape(sh);
+        auto [m, p, stride] = args->projs<3>();
+        emit_unsafe(m);
+        auto v_p      = emit(p);
+        auto v_stride = emit(stride);
+        return to_vec(bb.assign(name + ".t", "call x86_amx @llvm.x86.tileloadd64.internal(i16 {}, i16 {}, ptr {}, i64 {})",
+                                rows, colb, v_p, v_stride));
+    } else if (auto store = Axm::isa<amx::store>(def)) {
+        declare("void @llvm.x86.tilestored64.internal(i16, i16, ptr, i64, x86_amx)");
+        auto [_, sh, args]     = store->uncurry_args<3>();
+        auto [rows, colb]      = shape(sh);
+        auto [m, p, stride, t] = args->projs<4>();
+        emit_unsafe(m);
+        auto v_p      = emit(p);
+        auto v_stride = emit(stride);
+        auto v_t      = to_tile(emit(t), name + ".t");
+        std::print(bb.body().emplace_back(), "call void @llvm.x86.tilestored64.internal(i16 {}, i16 {}, ptr {}, i64 {}, x86_amx {})",
+                   rows, colb, v_p, v_stride, v_t);
+        return std::string();
+    } else if (auto dot = Axm::isa<amx::dot_bf16>(def)) {
+        declare("x86_amx @llvm.x86.tdpbf16ps.internal(i16, i16, i16, x86_amx, x86_amx, x86_amx)");
+        auto [sh, args] = dot->uncurry_args<2>();
+        auto [m, n, k]  = sh->projs<3>([](const Def* x) { return Lit::expect(x, "an `amx.dot_bf16` shape"); });
+        auto [c, a, b]  = args->projs<3>([this](const Def* x) { return emit(x); });
+        auto t_c        = to_tile(c, name + ".c");
+        auto t_a        = to_tile(a, name + ".a");
+        auto t_b        = to_tile(b, name + ".b");
+        // The shape operands are the rows and the bytes per row of `c`, and the bytes per row of `a`.
+        return to_vec(bb.assign(name + ".t",
+                                "call x86_amx @llvm.x86.tdpbf16ps.internal(i16 {}, i16 {}, i16 {}, x86_amx {}, x86_amx {}, x86_amx {})",
+                                m, 4 * n, 2 * k, t_c, t_a, t_b));
+    }
+    return std::nullopt;
+}
+
 std::string Emitter::emit_bb_impl(BB& bb, const Def* def) {
     if (auto lam = def->isa<Lam>()) return id(lam);
 
@@ -1789,6 +1845,7 @@ std::string Emitter::emit_bb_impl(BB& bb, const Def* def) {
     if (auto res = emit_mem(bb, name, def)) return *std::move(res);
     if (auto res = emit_math(bb, name, def)) return *std::move(res);
     if (auto res = emit_vec(bb, name, def)) return *std::move(res);
+    if (auto res = emit_amx(bb, name, def)) return *std::move(res);
     def->blame(MIM_LL_BE "unhandled def of type `{}`", def->type()).bail();
 }
 

@@ -1,5 +1,6 @@
 set(MIM_PLUGINS
     affine
+    amx
     autodiff
     btensor
     buffer
@@ -19,6 +20,7 @@ set(MIM_PLUGINS
     ord
     refly
     regex
+    samx
     sched
     sgpu
     tensor

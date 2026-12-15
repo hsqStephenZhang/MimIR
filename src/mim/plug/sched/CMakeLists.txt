@@ -32,7 +32,7 @@ target_include_directories(mim_sched_target
 target_link_libraries(mim_sched_target PRIVATE libmim salg)
 set_target_properties(mim_sched_target PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-add_library(mim_sched_lower STATIC lower.cpp)
+add_library(mim_sched_lower STATIC lower.cpp tile_port.cpp)
 add_dependencies(mim_sched_lower mim_internal_sched)
 target_include_directories(mim_sched_lower
     PRIVATE

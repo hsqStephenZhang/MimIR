@@ -265,4 +265,23 @@ TargetSpec cpu_target(u64 simd_lanes, u64 cores) {
     return t;
 }
 
+TargetSpec amx_target(u64 cores) {
+    using P = OperandContract::Placement;
+    auto t  = cpu_target(16, cores);
+    t.name  = "cpu_amx";
+    t.l1_bytes          = 48ULL * 1024;
+    t.l2_bytes          = 2ULL * 1024 * 1024;
+    t.peak_matrix_tflops = 2.0 * 16 * 16 * 32 / 16 * 2.7e-3;
+    // 80: tdpbf16ps, a 16x16 F32 tile += 16x32 BF16 tile times a pair-interleaved 16x32 BF16 tile.
+    t.num_tiles = 8;
+    using enum MmaAxis;
+    // 80: tdpbf16ps; B row r holds the K pair (2r, 2r + 1) of 16 columns, so its column j is (k mod 2, n).
+    t.atoms.push_back({80, "tdpbf16ps", AtomKind::Mma, 0, 0, {16, 16, 32}, {}, {{P::Any, {}, 32, 32}, {P::Any, {}, 32, 32}}, 0,
+                       {1, 1}, false,
+                       {{16, 32, 2, {{false, 16, M, 1}, {true, 32, K, 1}}},
+                        {16, 32, 2, {{false, 16, K, 2}, {true, 2, K, 1}, {true, 16, N, 1}}},
+                        {16, 16, 4, {{false, 16, M, 1}, {true, 16, N, 1}}}}});
+    return t;
+}
+
 } // namespace mim::plug::sched::ir

@@ -1,0 +1,587 @@
+/// # The samx Plugin {#samx}
+///
+/// @see mim::plug::samx
+///
+/// Runs `sched` loop programs on a CPU core with the AMX tile unit, as `sgpu` runs them on a GPU.
+/// Loading the plugin makes `sched.lower` check atoms against the target `sched.amx`.
+/// A buffer can hold BF16 cells; the scalars of the specification stay F32 and convert where they are loaded and stored.
+/// A buffer that an atom `sched.amx.tdpbf16ps` accumulates into is a tile buffer: its 16 × 16 blocks live in tile registers, which the loops that index them unroll and the other sequential loops carry.
+/// A statement without such an atom that reads or writes a tile buffer sees its cells in memory: the tiles are stored before it and loaded again after it.
+///
+/// [TOC]
+///
+/// ## Dependencies
+///
+plugin core;
+plugin mem;
+plugin math;
+plugin cps;
+plugin omp;
+plugin amx;
+plugin sched;
+///
+/// ## Execution
+///
+let F = math.F32;
+let B = math.BF16;
+let P = mem.Ptr0 I8;
+let Flat = sched.Flat;
+let on_stack = 1024;
+
+/// The operand tiles loaded since the last write to memory or loop boundary: their number, their keys (role and buffer, then the coordinates of the tile relative to the enclosing loops), and the tiles.
+let Cache = [Nat, «8; «3; I64»», «8; amx.Tile»];
+let empty: Cache = (0, ‹8; ‹3; 0I64››, ‹8; ⊥:amx.Tile›);
+lam St (t: Nat): * = [mem.M 0, «t; amx.Tile», Cache];
+lam Reg (t: Nat): * = [mem.M 0, «t; amx.Tile»];
+/// For each buffer: whether it holds BF16, the first tile slot, the number of tile slots and the cells of a row of tiles (0 for no tile buffer).
+lam Env (nb: Nat): * = [half: «nb; Bool», base: «nb; Nat», slots: «nb; Nat», row: «nb; Nat»];
+
+lam e_half {nb: Nat} (env: Env nb): «nb; Bool» = let (x, _, _, _) = env; x;
+lam e_base {nb: Nat} (env: Env nb): «nb; Nat» = let (_, x, _, _) = env; x;
+lam e_slots {nb: Nat} (env: Env nb): «nb; Nat» = let (_, _, x, _) = env; x;
+lam e_row {nb: Nat} (env: Env nb): «nb; Nat» = let (_, _, _, x) = env; x;
+
+lam imax (a b: I64): I64 = (a, b)#(core.icmp.sl (a, b));
+
+lam dloop {T: *} (lo hi step: I64, st: T) (body: [I64, T] → T): T =
+    fun run (st: T)@tt: T =
+        (exit, iter)#(core.icmp.sl (lo, hi)) (lo, st)
+        where
+            con iter (i: I64, st: T) =
+                let st = body (i, st);
+                let j = core.wrap.add core.mode.nsw (i, step);
+                (exit, iter)#(core.icmp.sl (j, hi)) (j, st);
+            con exit (_: I64, st: T) = return st;
+        end;
+    cps.cps2ds run st;
+
+lam unroll {T: *} (i n: Nat, step: I64, st: T, body: [I64, T] → T)@(core.ncmp.l (i, n)): T =
+    let st = body (core.wrap.mul 0 (core.bitcast I64 i, step), st);
+    let j = core.nat.add (i, 1);
+    (λ (st: T): T = st, λ (st: T): T = unroll @T (j, n, step, st, body))#(core.ncmp.l (j, n)) st;
+
+lam nat_of (x: I64): Nat = core.bitcast Nat x;
+
+lam cellp {nb: Nat} (env: Env nb, bufs: «nb; Flat») (buf: Nat, i: I64): P =
+    let b = core.idx 0 nb buf;
+    mem.ptradd (core.bitcast P (bufs#b), core.wrap.mul 0 (i, (4I64, 2I64)#((e_half @nb env)#(b))));
+
+lam ld {nb: Nat} (env: Env nb, bufs: «nb; Flat») (m: mem.M 0, buf: Nat, i: I64): [mem.M 0, F] =
+    let p = cellp @nb (env, bufs) (buf, i);
+    let f = λ (m: mem.M 0): [mem.M 0, F] = mem.load (m, core.bitcast (mem.Ptr0 F) p);
+    let h = λ (m: mem.M 0): [mem.M 0, F] =
+        let (m, x) = mem.load (m, core.bitcast (mem.Ptr0 B) p);
+        (m, math.conv.f2f math.f32 x);
+    (f, h)#((e_half @nb env)#(core.idx 0 nb buf)) m;
+
+lam st {nb: Nat} (env: Env nb, bufs: «nb; Flat») (m: mem.M 0, buf: Nat, i: I64, x: F): mem.M 0 =
+    let p = cellp @nb (env, bufs) (buf, i);
+    let f = λ (m: mem.M 0): mem.M 0 = mem.store (m, core.bitcast (mem.Ptr0 F) p, x);
+    let h = λ (m: mem.M 0): mem.M 0 = mem.store (m, core.bitcast (mem.Ptr0 B) p, math.conv.f2f math.bf16 x);
+    (f, h)#((e_half @nb env)#(core.idx 0 nb buf)) m;
+
+lam sc {nv nb: Nat} (env: Env nb, bufs: «nb; Flat», vars: «nv; I64») (s: sched.Sc, m: mem.M 0)@(core.pe.is_closed s): [mem.M 0, F] =
+    match s with
+        | Load (buf, idx) => ld @nb (env, bufs) (m, buf, sched.ex_at @nv vars idx)
+        | Op (op, a, b, c) =>
+            let (m, x) = sc @(nv, nb) (env, bufs, vars) (a, m);
+            let (m, y) = sc @(nv, nb) (env, bufs, vars) (b, m);
+            let (m, z) = sc @(nv, nb) (env, bufs, vars) (c, m);
+            (m, sched.op_apply (op, x, y, z))
+        | Call (f, a, b, c) =>
+            let (m, x) = sc @(nv, nb) (env, bufs, vars) (a, m);
+            let (m, y) = sc @(nv, nb) (env, bufs, vars) (b, m);
+            let (m, z) = sc @(nv, nb) (env, bufs, vars) (c, m);
+            (m, f (x, y, z))
+        | Comb (comb, a, b) =>
+            let (m, x) = sc @(nv, nb) (env, bufs, vars) (a, m);
+            let (m, y) = sc @(nv, nb) (env, bufs, vars) (b, m);
+            (m, sched.op_combine (comb, x, y))
+        | Unit comb => (m, sched.op_identity comb)
+        | Count e => (m, math.conv.s2f math.f32 (sched.ex_at @nv vars e))
+        | Horizontal (_, _, _, a) => sc @(nv, nb) (env, bufs, vars) (a, m)
+        | Guard (e, n, a) =>
+            let (m, x) = sc @(nv, nb) (env, bufs, vars) (a, m);
+            (m, (0.0:F, x)#(core.icmp.ul (sched.ex_at @nv vars e, n)))
+        | None => (m, 0.0:F);
+///
+/// ### Queries
+///
+lam or (x y: Bool): Bool = (y, tt)#(x);
+
+lam sc_reads (buf: Nat, s: sched.Sc)@(core.pe.is_closed s): Bool =
+    match s with
+        | Load (b, _) => core.ncmp.e (b, buf)
+        | Op (_, a, b, c) => or (sc_reads (buf, a), or (sc_reads (buf, b), sc_reads (buf, c)))
+        | Call (_, a, b, c) => or (sc_reads (buf, a), or (sc_reads (buf, b), sc_reads (buf, c)))
+        | Comb (_, a, b) => or (sc_reads (buf, a), sc_reads (buf, b))
+        | Unit _ => ff
+        | Count _ => ff
+        | Horizontal (_, _, _, a) => sc_reads (buf, a)
+        | Guard (_, _, a) => sc_reads (buf, a)
+        | None => ff;
+
+/// Whether `s` reads or writes `buf` other than by `tdpbf16ps`; `deep` also looks at what follows `s`.
+lam touches (buf: Nat, deep: Bool, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    let rest = λ (n: sched.Stmts): Bool = (ff, touches (buf, tt, n))#(deep);
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (touches (buf, tt, body), rest next)
+        | When (_, body, next) => or (touches (buf, tt, body), rest next)
+        | Init (b, _, _, next) => or (core.ncmp.e (b, buf), rest next)
+        | Store (b, _, val, next) => or (or (core.ncmp.e (b, buf), sc_reads (buf, val)), rest next)
+        | Accum (b, _, val, _, next) => or (or (core.ncmp.e (b, buf), sc_reads (buf, val)), rest next)
+        | Atom (k, body, next) => or ((touches (buf, tt, body), ff)#(core.ncmp.e (k, sched.amx.tdpbf16ps)), rest next)
+        | Vec (_, _, _, _, _, _, next) => rest next
+        | Unroll (_, _, _, body, next) => or (touches (buf, tt, body), rest next);
+
+/// Whether `s` writes `buf` other than by `tdpbf16ps` and `Init`; `deep` also looks at what follows `s`.
+lam writes (buf: Nat, deep: Bool, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    let rest = λ (n: sched.Stmts): Bool = (ff, writes (buf, tt, n))#(deep);
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (writes (buf, tt, body), rest next)
+        | When (_, body, next) => or (writes (buf, tt, body), rest next)
+        | Init (_, _, _, next) => rest next
+        | Store (b, _, _, next) => or (core.ncmp.e (b, buf), rest next)
+        | Accum (b, _, _, _, next) => or (core.ncmp.e (b, buf), rest next)
+        | Atom (k, body, next) => or ((writes (buf, tt, body), ff)#(core.ncmp.e (k, sched.amx.tdpbf16ps)), rest next)
+        | Vec (_, _, _, _, _, _, next) => rest next
+        | Unroll (_, _, _, body, next) => or (writes (buf, tt, body), rest next);
+
+/// Whether `s` holds a `tdpbf16ps`; `deep` also looks at what follows `s`.
+lam tiled (deep: Bool, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    let rest = λ (n: sched.Stmts): Bool = (ff, tiled (tt, n))#(deep);
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (tiled (tt, body), rest next)
+        | When (_, body, next) => or (tiled (tt, body), rest next)
+        | Init (_, _, _, next) => rest next
+        | Store (_, _, _, next) => rest next
+        | Accum (_, _, _, _, next) => rest next
+        | Atom (k, _, next) => or (core.ncmp.e (k, sched.amx.tdpbf16ps), rest next)
+        | Vec (_, _, _, _, _, _, next) => rest next
+        | Unroll (_, _, _, body, next) => or (tiled (tt, body), rest next);
+
+lam is_nil (s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => tt
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => ff
+        | When (_, _, _) => ff
+        | Init (_, _, _, _) => ff
+        | Store (_, _, _, _) => ff
+        | Accum (_, _, _, _, _) => ff
+        | Atom (_, _, _) => ff
+        | Vec (_, _, _, _, _, _, _) => ff
+        | Unroll (_, _, _, _, _) => ff;
+
+/// Whether `s` starts with an `Init`, and of which buffer.
+lam init_of (s: sched.Stmts)@(core.pe.is_closed s): [Bool, Nat] =
+    match s with
+        | Nil => (ff, 0)
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => (ff, 0)
+        | When (_, _, _) => (ff, 0)
+        | Init (buf, _, _, _) => (tt, buf)
+        | Store (_, _, _, _) => (ff, 0)
+        | Accum (_, _, _, _, _) => (ff, 0)
+        | Atom (_, _, _) => (ff, 0)
+        | Vec (_, _, _, _, _, _, _) => (ff, 0)
+        | Unroll (_, _, _, _, _) => (ff, 0);
+
+lam accum_of (s: sched.Stmts)@(core.pe.is_closed s): [Nat, sched.Ex, sched.Sc] =
+    match s with
+        | Nil => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | For (_, _, _, _, _, _, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | When (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Init (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Store (_, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Atom (_, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Accum (buf, idx, val, _, _) => (buf, idx, val)
+        | Vec (_, _, _, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None)
+        | Unroll (_, _, _, _, _) => (0, sched.Ex#Const 0I64, sched.Sc#None);
+
+lam factors (s: sched.Sc)@(core.pe.is_closed s): [sched.Sc, sched.Sc] =
+    match s with
+        | Load (_, _) => (s, s)
+        | Op (_, a, b, _) => (a, b)
+        | Call (_, a, b, _) => (a, b)
+        | Comb (_, a, b) => (a, b)
+        | Unit _ => (s, s)
+        | Count _ => (s, s)
+        | Horizontal (_, _, _, _) => (s, s)
+        | Guard (_, _, _) => (s, s)
+        | None => (s, s);
+
+lam load_of (s: sched.Sc)@(core.pe.is_closed s): [Nat, sched.Ex] =
+    match s with
+        | Load (buf, idx) => (buf, idx)
+        | Op (_, _, _, _) => (0, sched.Ex#Const 0I64)
+        | Call (_, _, _, _) => (0, sched.Ex#Const 0I64)
+        | Comb (_, _, _) => (0, sched.Ex#Const 0I64)
+        | Unit _ => (0, sched.Ex#Const 0I64)
+        | Count _ => (0, sched.Ex#Const 0I64)
+        | Horizontal (_, _, _, _) => (0, sched.Ex#Const 0I64)
+        | Guard (_, _, _) => (0, sched.Ex#Const 0I64)
+        | None => (0, sched.Ex#Const 0I64);
+
+/// The operands of the `tdpbf16ps` whose box `body` loops over: the loop variables and starts of its rows, columns and reduction, and the buffers and cells of C, A and B.
+lam atom_parts (body: sched.Stmts)@(core.pe.is_closed body): [Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex, Nat, sched.Ex] =
+    let (vm, lo_m, _, _, in_m, _) = sched.head body;
+    let (vn, lo_n, _, _, in_n, _) = sched.head in_m;
+    let (vk, lo_k, _, _, in_k, _) = sched.head in_n;
+    let (cbuf, cidx, val) = accum_of in_k;
+    let (fa, fb) = factors val;
+    let (abuf, aidx) = load_of fa;
+    let (bbuf, bidx) = load_of fb;
+    (vm, lo_m, vn, lo_n, vk, lo_k, cbuf, cidx, abuf, aidx, bbuf, bidx);
+
+/// The cells of a row of the first tile buffer `buf` that a `tdpbf16ps` in `s` accumulates into, or 0.
+lam row_of {nv: Nat} (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    let first = λ (a b: Nat): Nat = core.select (core.ncmp.e (a, 0), b, a);
+    match s with
+        | Nil => 0
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => first (row_of @nv (buf, body), row_of @nv (buf, next))
+        | When (_, body, next) => first (row_of @nv (buf, body), row_of @nv (buf, next))
+        | Init (_, _, _, next) => row_of @nv (buf, next)
+        | Store (_, _, _, next) => row_of @nv (buf, next)
+        | Accum (_, _, _, _, next) => row_of @nv (buf, next)
+        | Atom (k, body, next) =>
+            let (vm, _, _, _, _, _, cbuf, cidx, _, _, _, _) = atom_parts body;
+            let zero = ‹nv; 0I64›;
+            let row = core.wrap.sub 0 (sched.ex_at @nv (zero#(core.idx 0 nv vm) ← 1I64) cidx, sched.ex_at @nv zero cidx);
+            let mine = core.bit2.and 2 (core.ncmp.e (k, sched.amx.tdpbf16ps), core.ncmp.e (cbuf, buf));
+            first (core.select (mine, nat_of row, 0), row_of @nv (buf, next))
+        | Vec (_, _, _, _, _, _, next) => row_of @nv (buf, next)
+        | Unroll (_, _, _, body, next) => first (row_of @nv (buf, body), row_of @nv (buf, next));
+
+/// The cells of buffer `buf` among the buffers `bs`, or 0.
+lam cells_in (buf: Nat, bs: sched.Bufs)@(core.pe.is_closed bs): Nat =
+    match bs with
+        | End => 0
+        | Buf (b, cells, _, _, _, _, next) => core.select (core.ncmp.e (b, buf), cells, cells_in (buf, next));
+
+/// The cells of buffer `buf` among the buffers that the loops of `s` allocate, or 0.
+lam cells_of (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Nat =
+    let first = λ (a b: Nat): Nat = core.select (core.ncmp.e (a, 0), b, a);
+    match s with
+        | Nil => 0
+        | For (_, _, _, _, _, _, _, _, _, allocs, body, next) => first (cells_in (buf, allocs), first (cells_of (buf, body), cells_of (buf, next)))
+        | When (_, body, next) => first (cells_of (buf, body), cells_of (buf, next))
+        | Init (_, _, _, next) => cells_of (buf, next)
+        | Store (_, _, _, next) => cells_of (buf, next)
+        | Accum (_, _, _, _, next) => cells_of (buf, next)
+        | Atom (_, body, next) => first (cells_of (buf, body), cells_of (buf, next))
+        | Vec (_, _, _, _, _, _, next) => cells_of (buf, next)
+        | Unroll (_, _, _, body, next) => first (cells_of (buf, body), cells_of (buf, next));
+
+lam src_half {nb: Nat} (half: «nb; Bool», s: sched.Sc)@(core.pe.is_closed s): Bool =
+    match s with
+        | Load (buf, _) => half#(core.idx 0 nb buf)
+        | Op (_, _, _, _) => ff
+        | Call (_, _, _, _) => ff
+        | Comb (_, _, _) => ff
+        | Unit _ => ff
+        | Count _ => ff
+        | Horizontal (_, _, _, _) => ff
+        | Guard (_, _, a) => src_half @nb (half, a)
+        | None => ff;
+
+/// Whether `s` copies a cell of a buffer of BF16 to `buf`.
+lam fed {nb: Nat} (half: «nb; Bool», buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (fed @nb (half, buf, body), fed @nb (half, buf, next))
+        | When (_, body, next) => or (fed @nb (half, buf, body), fed @nb (half, buf, next))
+        | Init (_, _, _, next) => fed @nb (half, buf, next)
+        | Store (dst, _, val, next) => or (core.bit2.and 2 (core.ncmp.e (dst, buf), src_half @nb (half, val)), fed @nb (half, buf, next))
+        | Atom (_, body, next) => or (fed @nb (half, buf, body), fed @nb (half, buf, next))
+        | Accum (_, _, _, _, next) => fed @nb (half, buf, next)
+        | Vec (_, _, _, _, _, _, next) => fed @nb (half, buf, next)
+        | Unroll (_, _, _, body, next) => or (fed @nb (half, buf, body), fed @nb (half, buf, next));
+
+/// Whether `buf` is an `A` or `B` operand of a `tdpbf16ps` in `s`, which reads BF16.
+lam operand_of (buf: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (operand_of (buf, body), operand_of (buf, next))
+        | When (_, body, next) => or (operand_of (buf, body), operand_of (buf, next))
+        | Init (_, _, _, next) => operand_of (buf, next)
+        | Store (_, _, _, next) => operand_of (buf, next)
+        | Accum (_, _, _, _, next) => operand_of (buf, next)
+        | Atom (k, body, next) =>
+            let (_, _, _, _, _, _, _, _, abuf, _, bbuf, _) = atom_parts body;
+            let mine = core.bit2.and 2 (core.ncmp.e (k, sched.amx.tdpbf16ps), or (core.ncmp.e (abuf, buf), core.ncmp.e (bbuf, buf)));
+            or (mine, operand_of (buf, next))
+        | Vec (_, _, _, _, _, _, next) => operand_of (buf, next)
+        | Unroll (_, _, _, body, next) => or (operand_of (buf, body), operand_of (buf, next));
+
+lam ex_has (v: Nat, e: sched.Ex)@(core.pe.is_closed e): Bool =
+    match e with
+        | Const _    => ff
+        | Var i      => core.ncmp.e (i, v)
+        | Add (a, b) => or (ex_has (v, a), ex_has (v, b))
+        | Sub (a, b) => or (ex_has (v, a), ex_has (v, b))
+        | Mul (a, _) => ex_has (v, a)
+        | Shr (a, _) => ex_has (v, a)
+        | Mod (a, _) => ex_has (v, a)
+        | Min (a, b) => or (ex_has (v, a), ex_has (v, b))
+        | Max (a, b) => or (ex_has (v, a), ex_has (v, b))
+        | Xor (a, b) => or (ex_has (v, a), ex_has (v, b))
+        | Div (a, _) => ex_has (v, a);
+/// Whether the loop variable `v` is in the cell of C of a `tdpbf16ps` in `s`, which makes its loop index tile slots.
+lam slot_var (v: Nat, s: sched.Stmts)@(core.pe.is_closed s): Bool =
+    match s with
+        | Nil => ff
+        | For (_, _, _, _, _, _, _, _, _, _, body, next) => or (slot_var (v, body), slot_var (v, next))
+        | When (_, body, next) => or (slot_var (v, body), slot_var (v, next))
+        | Init (_, _, _, next) => slot_var (v, next)
+        | Store (_, _, _, next) => slot_var (v, next)
+        | Accum (_, _, _, _, next) => slot_var (v, next)
+        | Atom (k, body, next) =>
+            let (vm, lo_m, vn, lo_n, _, _, _, _, _, _, _, _) = atom_parts body;
+            let here = or (ex_has (v, lo_m), ex_has (v, lo_n));
+            or (core.bit2.and 2 (core.ncmp.e (k, sched.amx.tdpbf16ps), here), slot_var (v, next))
+        | Vec (_, _, _, _, _, _, next) => slot_var (v, next)
+        | Unroll (_, _, _, body, next) => or (slot_var (v, body), slot_var (v, next));
+
+///
+/// ### Tiles
+///
+/// Stores (`out`) or loads the tiles of buffer `buf`, slot `i` and on, to and from its cells.
+lam move {nb t: Nat} (out: Bool, env: Env nb, bufs: «nb; Flat», buf: Nat, i: Nat, s: St t)@(core.ncmp.l (i, (e_slots @nb env)#(core.idx 0 nb buf))): St t =
+    let b = core.idx 0 nb buf;
+    let (n, row, base) = ((e_slots @nb env)#(b), (e_row @nb env)#(b), (e_base @nb env)#(b));
+    let per = core.nat.div (row, 16);
+    let cell = core.nat.add (core.nat.mul (core.nat.mul (core.nat.div (i, per), 16), row), core.nat.mul (core.nat.rem (i, per), 16));
+    let p = cellp @nb (env, bufs) (buf, core.bitcast I64 cell);
+    let stride = core.bitcast I64 (core.nat.mul (row, 4));
+    let slot = core.idx 0 t (core.nat.add (base, i));
+    let (m, ts, ca) = s;
+    let put = λ (_: []): St t = (amx.store @0 (16, 64) (m, p, stride, ts#(slot)), ts, ca);
+    let get = λ (_: []): St t = let (m, x) = amx.load @0 (16, 64) (m, p, stride); (m, ts#(slot) ← x, ca);
+    let s = (get, put)#out ();
+    let j = core.nat.add (i, 1);
+    (λ (s: St t): St t = s, λ (s: St t): St t = move @(nb, t) (out, env, bufs, buf, j, s))#(core.ncmp.l (j, n)) s;
+
+/// `move` of every tile buffer `buf`, `buf + 1`, … that `want` selects.
+lam move_all {nb t: Nat} (out: Bool, env: Env nb, bufs: «nb; Flat», want: Nat → Bool, buf: Nat, s: St t)@(core.ncmp.l (buf, nb)): St t =
+    let b = core.idx 0 nb buf;
+    let go = core.bit2.and 2 (core.ncmp.g ((e_slots @nb env)#(b), 0), want buf);
+    let s = (λ (s: St t): St t = s, λ (s: St t): St t = move @(nb, t) (out, env, bufs, buf, 0, s))#(go) s;
+    let j = core.nat.add (buf, 1);
+    (λ (s: St t): St t = s, λ (s: St t): St t = move_all @(nb, t) (out, env, bufs, want, j, s))#(core.ncmp.l (j, nb)) s;
+
+/// The zero tiles of buffer `buf`.
+lam zero_all {nb t: Nat} (env: Env nb, buf: Nat, i: Nat, ts: «t; amx.Tile»)@(core.ncmp.l (i, (e_slots @nb env)#(core.idx 0 nb buf))): «t; amx.Tile» =
+    let b = core.idx 0 nb buf;
+    let ts = ts#(core.idx 0 t (core.nat.add ((e_base @nb env)#(b), i))) ← amx.zero (16, 64);
+    let j = core.nat.add (i, 1);
+    (λ (ts: «t; amx.Tile»): «t; amx.Tile» = ts, λ (ts: «t; amx.Tile»): «t; amx.Tile» = zero_all @(nb, t) (env, buf, j, ts))#(core.ncmp.l (j, (e_slots @nb env)#(b))) ts;
+
+lam same (a b: «3; I64»): Bool =
+    core.bit2.and 2 (core.icmp.e (a#0_3, b#0_3), core.bit2.and 2 (core.icmp.e (a#1_3, b#1_3), core.icmp.e (a#2_3, b#2_3)));
+
+/// The first entry `i` or later among the `n` entries of `keys` that is `key`, or 8.
+lam find (n: Nat, keys: «8; «3; I64»», key: «3; I64», i: Nat)@(core.ncmp.l (i, n)): Nat =
+    let j = core.nat.add (i, 1);
+    let rest = (λ (_: []): Nat = 8, λ (_: []): Nat = find (n, keys, key, j))#(core.ncmp.l (j, n)) ();
+    core.select (same (keys#(core.idx 0 8 i), key), i, rest);
+
+/// The operand tile `key` at `p`, from the cache or loaded into it.
+lam fetch (m: mem.M 0, ca: Cache, key: «3; I64», p: P, stride: I64): [mem.M 0, Cache, amx.Tile] =
+    let (n, keys, tiles) = ca;
+    let hit = (λ (_: []): Nat = 8, λ (_: []): Nat = find (n, keys, key, 0))#(core.ncmp.l (0, n)) ();
+    let miss = λ (_: []): [mem.M 0, Cache, amx.Tile] =
+        let (m, x) = amx.load @0 (16, 64) (m, p, stride);
+        let i = core.idx 0 8 (core.nat.rem (n, 8));
+        let keep = λ (_: []): Cache = (core.nat.add (n, 1), keys#i ← key, tiles#i ← x);
+        (m, (λ (_: []): Cache = ca, keep)#(core.ncmp.l (n, 8)) (), x);
+    let found = λ (_: []): [mem.M 0, Cache, amx.Tile] = (m, ca, tiles#(core.idx 0 8 (core.nat.rem (hit, 8))));
+    (miss, found)#(core.ncmp.l (hit, 8)) ();
+
+/// One `tdpbf16ps` over the box that `body` loops over.
+lam dot {nv nb t: Nat} (env: Env nb, bufs: «nb; Flat», vars rel: «nv; I64», s: St t, body: sched.Stmts)@(core.pe.is_closed body): St t =
+    let (vm, lo_m, vn, lo_n, vk, lo_k, cbuf, cidx, abuf, aidx, bbuf, bidx) = atom_parts body;
+    let (vm, vn, vk) = (core.idx 0 nv vm, core.idx 0 nv vn, core.idx 0 nv vk);
+    let (m0, n0, k0) = (sched.ex_at @nv vars lo_m, sched.ex_at @nv vars lo_n, sched.ex_at @nv vars lo_k);
+    let at_c = rel#vm ← sched.ex_at @nv rel lo_m;
+    let at_c = at_c#vn ← sched.ex_at @nv rel lo_n;
+    let j0 = nat_of (sched.ex_at @nv at_c cidx);
+    let c = core.idx 0 nb cbuf;
+    let (row, base) = ((e_row @nb env)#(c), (e_base @nb env)#(c));
+    let slot = core.nat.add (base, core.nat.add (core.nat.mul (core.nat.div (core.nat.div (j0, row), 16), core.nat.div (row, 16)), core.nat.div (core.nat.rem (j0, row), 16)));
+    let slot = core.idx 0 t slot;
+    let a_at = λ (dm: I64): I64 =
+        let at = vars#vm ← core.wrap.add 0 (m0, dm);
+        sched.ex_at @nv (at#vk ← k0) aidx;
+    let b_at = λ (dk: I64): I64 =
+        let at = vars#vk ← core.wrap.add 0 (k0, dk);
+        sched.ex_at @nv (at#vn ← n0) bidx;
+    let (a0, b0) = (a_at 0I64, b_at 0I64);
+    let a_stride = core.wrap.mul 0 (core.wrap.sub 0 (a_at 1I64, a0), 2I64);
+    let b_stride = core.wrap.mul 0 (core.wrap.sub 0 (b_at 2I64, b0), 2I64);
+    let (rm, rn, rk) = (sched.ex_at @nv rel lo_m, sched.ex_at @nv rel lo_n, sched.ex_at @nv rel lo_k);
+    let a_key = (core.bitcast I64 (core.nat.mul (abuf, 2)), rm, rk);
+    let b_key = (core.bitcast I64 (core.nat.add (core.nat.mul (bbuf, 2), 1)), rk, rn);
+    let (m, ts, ca) = s;
+    let (m, ca, ta) = fetch (m, ca, a_key, cellp @nb (env, bufs) (abuf, a0), a_stride);
+    let (m, ca, tb) = fetch (m, ca, b_key, cellp @nb (env, bufs) (bbuf, b0), b_stride);
+    (m, ts#(slot) ← amx.dot_bf16 (16, 16, 32) (ts#(slot), ta, tb), ca);
+
+lam par_range (lo hi step: I64, m: mem.M 0) (range: [I64, I64, mem.M 0] → mem.M 0): mem.M 0 =
+    omp.par_for chunk (m, lo, hi, step)
+    where
+        con chunk (m: mem.M 0, lo hi: I64, k: Cn mem.M 0) = k (range (lo, hi, m));
+    end;
+
+lam allocate {nb: Nat} (m: mem.M 0, bufs: «nb; Flat», bs: sched.Bufs)@(core.pe.is_closed bs): [mem.M 0, «nb; Flat»] =
+    match bs with
+        | End => (m, bufs)
+        | Buf (buf, cells, _, _, _, _, next) =>
+            let heap = λ (m: mem.M 0): [mem.M 0, Flat] = let (m, p) = mem.alloc («cells; F», 0) m; (m, core.bitcast Flat p);
+            let stack = λ (m: mem.M 0): [mem.M 0, Flat] = let (m, p) = cps.cps2ds (mem.slot («cells; F», 0)) m; (m, core.bitcast Flat p);
+            let (m, p) = (heap, stack)#(core.ncmp.le (cells, on_stack)) m;
+            allocate @nb (m, bufs#(core.idx 0 nb buf) ← p, next);
+
+lam release {nb: Nat} (m: mem.M 0, bufs: «nb; Flat», bs: sched.Bufs)@(core.pe.is_closed bs): mem.M 0 =
+    match bs with
+        | End => m
+        | Buf (buf, cells, _, _, _, _, next) =>
+            let m = (mem.free (m, bufs#(core.idx 0 nb buf)), m)#(core.ncmp.le (cells, on_stack));
+            release @nb (m, bufs, next);
+
+mutual
+    /// Runs `s`; with `flat`, tile buffers are only memory, as inside a statement without `tdpbf16ps`.
+    lam run {nv nb t: Nat} (env: Env nb, flat: Bool) (s: St t, bufs: «nb; Flat», vars rel: «nv; I64», ss: sched.Stmts)@(core.pe.is_closed ss): St t =
+        let tile_buf = λ (buf: Nat): Bool = core.ncmp.g ((e_slots @nb env)#(core.idx 0 nb buf), 0);
+        let here = λ (s: St t): St t = here_run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, ss);
+        let flat_here = λ (s: St t): St t =
+            let s = move_all @(nb, t) (tt, env, bufs, λ (b: Nat): Bool = touches (b, ff, ss), 0, s);
+            let s = here_run @(nv, nb, t) (env, tt) (s, bufs, vars, rel, ss);
+            let (m, ts, _) = move_all @(nb, t) (ff, env, bufs, λ (b: Nat): Bool = writes (b, ff, ss), 0, s);
+            (m, ts, empty);
+        let (is_init, ibuf) = init_of ss;
+        let init = core.bit2.and 2 (is_init, tile_buf ibuf);
+        let simple = core.bit2.or 2 (flat, core.bit2.or 2 (init, core.bit2.or 2 (is_nil ss, tiled (ff, ss))));
+        let s = (flat_here, here)#(simple) s;
+        match ss with
+            | Nil => s
+            | For (_, _, _, _, _, _, _, _, _, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | When (_, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Init (_, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Store (_, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Accum (_, _, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Atom (_, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Vec (_, _, _, _, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next)
+            | Unroll (_, _, _, _, next) => run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, next);
+
+    /// The head statement of `ss`, without what follows it.
+    lam here_run {nv nb t: Nat} (env: Env nb, flat: Bool) (s: St t, bufs: «nb; Flat», vars rel: «nv; I64», ss: sched.Stmts)@(core.pe.is_closed ss): St t =
+        let tile_buf = λ (buf: Nat): Bool = core.bit2.and 2 (core.bit1.neg 2 flat, core.ncmp.g ((e_slots @nb env)#(core.idx 0 nb buf), 0));
+        match ss with
+            | Nil => s
+            | For (v, lo, len, step, par, simd, _, _, _, allocs, body, _) =>
+                let iv = core.idx 0 nv v;
+                let base = sched.ex_at @nv vars lo;
+                let rbase = sched.ex_at @nv rel lo;
+                let count = imax (sched.ex_at @nv vars len, 0I64);
+                let one = λ (off roff: I64, s: St t): St t =
+                    let (m, ts, ca) = s;
+                    let (m, bufs) = allocate @nb (m, bufs, allocs);
+                    let (m, ts, ca) = run @(nv, nb, t) (env, flat) ((m, ts, ca), bufs, vars#iv ← core.wrap.add 0 (base, off), rel#iv ← core.wrap.add 0 (rbase, roff), body);
+                    (release @nb (m, bufs, allocs), ts, ca);
+                let trips = core.nat.div (core.nat.sub (core.nat.add (nat_of count, nat_of step), 1), nat_of step);
+                let unrolled = λ (s: St t): St t =
+                    (λ (s: St t): St t = s,
+                     λ (s: St t): St t = unroll @(St t) (0, trips, step, s, λ (off: I64, s: St t): St t = one (off, off, s)))#(core.ncmp.l (0, trips)) s;
+                let carried = λ (s: St t): St t =
+                    let (m, ts, _) = s;
+                    let (m, ts) = dloop @(Reg t) (0I64, count, step, (m, ts)) (λ (off: I64, r: Reg t): Reg t =
+                        let (m, ts) = r;
+                        let (m, ts, _) = one (off, 0I64, (m, ts, empty));
+                        (m, ts));
+                    (m, ts, empty);
+                let parallel = λ (s: St t): St t =
+                    let (m, ts, _) = s;
+                    let range = λ (from to: I64, m: mem.M 0): mem.M 0 =
+                        let (m, bufs) = allocate @nb (m, bufs, allocs);
+                        let m = sched.hinted @0 2 (from, to, step, m) (λ (off: I64, m: mem.M 0): mem.M 0 =
+                            let (m, _, _) = run @(nv, nb, t) (env, flat) ((m, ‹t; ⊥:amx.Tile›, empty), bufs, vars#iv ← core.wrap.add 0 (base, off), rel#iv ← rbase, body);
+                            m);
+                        release @nb (m, bufs, allocs);
+                    (par_range (0I64, count, step, m) range, ts, empty);
+                let plain = λ (s: St t): St t =
+                    let (m, ts, _) = s;
+                    let m = sched.hinted @0 ((0, 1)#(simd)) (0I64, count, step, m) (λ (off: I64, m: mem.M 0): mem.M 0 =
+                        let (m, bufs) = allocate @nb (m, bufs, allocs);
+                        let (m, _, _) = run @(nv, nb, t) (env, flat) ((m, ts, empty), bufs, vars#iv ← core.wrap.add 0 (base, off), rel#iv ← rbase, body);
+                        release @nb (m, bufs, allocs));
+                    (m, ts, empty);
+                let seq = (plain, (carried, unrolled)#(core.bit2.and 2 (core.bit1.neg 2 flat, slot_var (v, body))))#(core.bit2.and 2 (core.bit1.neg 2 flat, tiled (tt, body)));
+                (seq, parallel)#(par) s
+            | When (len, body, _) =>
+                let n = imax (sched.ex_at @nv vars len, 0I64);
+                let (m, ts, _) = s;
+                let (m, ts) = dloop @(Reg t) (0I64, core.select (core.icmp.sl (0I64, n), 1I64, 0I64), 1I64, (m, ts)) (λ (_: I64, r: Reg t): Reg t =
+                    let (m, ts) = r;
+                    let (m, ts, _) = run @(nv, nb, t) (env, flat) ((m, ts, empty), bufs, vars, rel, body);
+                    (m, ts));
+                (m, ts, empty)
+            | Init (buf, cells, comb, _) =>
+                let (m, ts, ca) = s;
+                let mem_init = λ (_: []): St t =
+                    (sched.hinted @0 1 (0I64, core.bitcast I64 cells, 1I64, m) (λ (i: I64, m: mem.M 0): mem.M 0 =
+                        st @nb (env, bufs) (m, buf, i, sched.op_identity comb)), ts, empty);
+                let tile_init = λ (_: []): St t = (m, zero_all @(nb, t) (env, buf, 0, ts), ca);
+                (mem_init, tile_init)#(tile_buf buf) ()
+            | Store (buf, idx, val, _) =>
+                let (m, ts, _) = s;
+                let (m, x) = sc @(nv, nb) (env, bufs, vars) (val, m);
+                (st @nb (env, bufs) (m, buf, sched.ex_at @nv vars idx, x), ts, empty)
+            | Accum (buf, idx, val, comb, _) =>
+                let (m, ts, _) = s;
+                let (m, x) = sc @(nv, nb) (env, bufs, vars) (val, m);
+                let i = sched.ex_at @nv vars idx;
+                let (m, old) = ld @nb (env, bufs) (m, buf, i);
+                (st @nb (env, bufs) (m, buf, i, sched.op_combine (comb, old, x)), ts, empty)
+            | Atom (k, body, _) =>
+                let tile = core.bit2.and 2 (core.bit1.neg 2 flat, core.ncmp.e (k, sched.amx.tdpbf16ps));
+                (λ (s: St t): St t = run @(nv, nb, t) (env, flat) (s, bufs, vars, rel, body),
+                 λ (s: St t): St t = dot @(nv, nb, t) (env, bufs, vars, rel, s, body))#(tile) s
+            | Vec (_, _, _, _, _, _, _) => s
+            | Unroll (_, _, _, _, _) => s;
+end
+
+/// The slots of the buffers `i` to `upto - 1`.
+lam slots_to {nb: Nat} (slots: «nb; Nat», i upto: Nat)@(core.ncmp.l (i, upto)): Nat =
+    let j = core.nat.add (i, 1);
+    core.nat.add (slots#(core.idx 0 nb i), (λ (_: []): Nat = 0, λ (_: []): Nat = slots_to @nb (slots, j, upto))#(core.ncmp.l (j, upto)) ());
+
+lam place {nb: Nat} (base: Flat, bufs: «nb; Flat», off: Nat, ps: sched.Bufs)@(core.pe.is_closed ps): «nb; Flat» =
+    match ps with
+        | End => bufs
+        | Buf (buf, cells, _, _, _, _, next) =>
+            let p = core.bitcast Flat (mem.ptradd (core.bitcast P base, core.bitcast I64 off));
+            place @nb (base, bufs#(core.idx 0 nb buf) ← p, core.nat.add (off, cells), next);
+///
+/// ### exec_as
+///
+/// Runs a loop program on the buffers `ps` of its inputs and outputs, row-major, where `half` marks those of BF16.
+/// A scratch buffer holds BF16 when it is an operand of `tdpbf16ps` or a statement copies a cell of a BF16 buffer to it.
+///
+anx lam exec_as {np: Nat} (p: sched.Prog, half: «np; Bool») (m: mem.M 0, ps: «np; Flat»): mem.M 0 =
+    let (nv, nb, _, params, allocs, body) = sched.parts p;
+    let is_param = λ (i: Nat): Bool = core.ncmp.l (i, np);
+    let halves = ‹i: nb; core.select (is_param (core.idx2nat i), half#(core.idx 0 np (core.idx2nat i)), ff)›;
+    let halves = ‹i: nb; core.select (is_param (core.idx2nat i), halves#i, or (operand_of (core.idx2nat i, body), fed @nb (halves, core.idx2nat i, body)))›;
+    let rows = ‹i: nb; row_of @nv (core.idx2nat i, body)›;
+    let cells = ‹i: nb; core.select (core.ncmp.e (cells_in (core.idx2nat i, allocs), 0), cells_of (core.idx2nat i, body), cells_in (core.idx2nat i, allocs))›;
+    let slots = ‹i: nb; core.select (core.ncmp.e (rows#i, 0), 0, core.nat.div (cells#i, 256))›;
+    let base = ‹i: nb; core.select (core.ncmp.e (core.idx2nat i, 0), 0, slots_to @nb (slots, 0, core.idx2nat i))›;
+    let t = slots_to @nb (slots, 0, nb);
+    let env = (halves, base, slots, rows);
+    let nil = core.bitcast Flat 0I64;
+    let bufs = ‹i: nb; core.select (is_param (core.idx2nat i), ps#(core.idx 0 np (core.idx2nat i)), nil)›;
+    let (m, bufs) = allocate @nb (m, bufs, allocs);
+    let (m, _, _) = run @(nv, nb, t) (env, ff) ((m, ‹t; ⊥:amx.Tile›, empty), bufs, ‹nv; 0I64›, ‹nv; 0I64›, body);
+    release @nb (m, bufs, allocs);

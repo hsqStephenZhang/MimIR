@@ -1,0 +1,42 @@
+// RUN: %mim -p opt %s -p ll -X ll:o=%t.ll -o /dev/null
+// RUN: %FileCheck %s --input-file=%t.ll
+
+// A 16×32 block of C from a 16×K row-major A and a pair-interleaved B, two F32 accumulators carried across the K loop.
+// CHECK: phi <256 x float>
+// CHECK: @llvm.x86.tdpbf16ps.internal(i16 16, i16 64, i16 64
+// CHECK: @llvm.x86.tilestored64.internal
+plugin core;
+plugin mem;
+plugin cps;
+plugin amx;
+
+let P = mem.Ptr0 I8;
+
+lam dloop {T: *} (lo hi step: I64, st: T) (body: [I64, T] → T): T =
+    fun run (st: T)@tt: T =
+        (exit, iter)#(core.icmp.sl (lo, hi)) (lo, st)
+        where
+            con iter (i: I64, st: T) =
+                let st = body (i, st);
+                let j = core.wrap.add core.mode.nsw (i, step);
+                (exit, iter)#(core.icmp.sl (j, hi)) (j, st);
+            con exit (_: I64, st: T) = return st;
+        end;
+    cps.cps2ds run st;
+
+lam at (p: P, off: I64): P = mem.ptradd (p, off);
+
+/// `a` holds 16 rows of `k` BF16, `b` holds `k/2` rows of 32 interleaved pairs, `c` holds 16 rows of 32 F32.
+extern fun gemm_16x32 (m: mem.M 0, a b c: P, k: I64): mem.M 0 =
+    let z = amx.zero (16, 64);
+    let lda = core.wrap.mul 0 (k, 2I64);
+    let (m, accs) = dloop @[mem.M 0, «2; amx.Tile»] (0I64, k, 32I64, (m, (z, z))) (λ (kk: I64, (m: mem.M 0, accs: «2; amx.Tile»)): [mem.M 0, «2; amx.Tile»] =
+        let (m, ta) = amx.load @0 (16, 64) (m, at (a, core.wrap.mul 0 (kk, 2I64)), lda);
+        let boff = core.wrap.mul 0 (kk, 64I64);
+        let (m, tb0) = amx.load @0 (16, 64) (m, at (b, boff), 128I64);
+        let (m, tb1) = amx.load @0 (16, 64) (m, at (b, core.wrap.add 0 (boff, 64I64)), 128I64);
+        let (c0, c1) = accs;
+        (m, (amx.dot_bf16 (16, 16, 32) (c0, ta, tb0), amx.dot_bf16 (16, 16, 32) (c1, ta, tb1))));
+    let (c0, c1) = accs;
+    let m = amx.store @0 (16, 64) (m, c, 128I64, c0);
+    return (amx.store @0 (16, 64) (m, at (c, 64I64), 128I64, c1));

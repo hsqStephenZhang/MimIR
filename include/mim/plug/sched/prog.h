@@ -101,6 +101,9 @@ double combine(u64 comb, double a, double b);
 
 /// The loop program of `root`; `choice` picks the alternative of each `Either` (the first without an entry).
 /// Launch orders other than `Lex` lower to `Lex`: an order is a bijection on the tiles and does not change the result.
+/// A readable listing of `p` for debugging (`-X sched:dump=1`).
+std::string dump(const Prog& p);
+
 /// `hi − lo`, folded where the two differ by a constant.
 Ex span(const Ex& lo, const Ex& hi);
 Prog lower(const Spec& spec,

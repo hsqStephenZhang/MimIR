@@ -13,6 +13,7 @@
 #include "mim/plug/sched/prog.h"
 #include "mim/plug/sched/run.h"
 #include "mim/plug/sched/sched.h"
+#include "mim/plug/sched/tile_port.h"
 
 namespace mim::plug::sched {
 
@@ -106,10 +107,35 @@ const Def* lower_impl(const Def* type,
     if (!in) return nullptr;
     try {
         auto lanes        = cpu_lanes(type->world().driver());
-        bool is_gpu       = type->world().driver().is_loaded("sgpu");
-        auto prog         = ir::lower(in->spec, *in->root, in->holes, {}, lanes, !is_gpu);
+        auto& driver      = type->world().driver();
+        bool is_gpu       = driver.is_loaded("sgpu");
+        bool dump         = driver.arg_nat("sched", "dump").value_or(0);
+        ir::Prog prog;
+        if (driver.is_loaded("samx")) {
+            auto target = ir::amx_target(driver.arg_nat("sched", "cores").value_or(1));
+            auto pads   = ir::pad_tile_tails(in->spec, *in->root, target);
+            auto notes  = ir::derive_tile_ports(in->spec, *in->root, target);
+            if (dump)
+                for (const auto& p : pads)
+                    std::print(stderr, "{}\n", p);
+            if (dump)
+                for (const auto& n : notes)
+                    std::print(stderr, "port {} v{}: {} lay {}{}{}\n", n.role, n.val, n.action, n.lay,
+                               n.runs ? std::format(" ({} runs × {} B)", n.runs, n.bytes) : "",
+                               n.why.empty() ? "" : "; direct: " + n.why);
+            prog       = ir::lower(in->spec, *in->root, in->holes, {}, lanes, true, target);
+            auto plans = ir::check_tile_atoms(prog, target);
+            if (dump) {
+                for (const auto& p : plans)
+                    std::print(stderr, "tiles: {} acc + {} A + {} B, {}\n", p.accs, p.a, p.b,
+                               p.resident ? "resident" : "streamed");
+            }
+        } else {
+            prog = ir::lower(in->spec, *in->root, in->holes, {}, lanes, !is_gpu);
+        }
         // Mandatory pre-emit verification: prevent invalid GPU schedules from bypassing Machine checks.
         if (is_gpu) ir::verify(prog);
+        if (dump) std::fputs(ir::dump(prog).c_str(), stderr);
         return encode(type->world(), type, prog, ms, lanes);
     } catch (const ir::Violation& v) {
         return reject(type, arg, axm, v);

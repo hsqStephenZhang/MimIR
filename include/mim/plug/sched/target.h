@@ -20,12 +20,18 @@ inline constexpr u64 Rows         = 0;
 inline constexpr u64 Comb         = u64(1) << 20;
 inline constexpr u64 Swizzle      = u64(1) << 21;
 inline constexpr u64 SwizzleParam = u64(1) << 22;
+inline constexpr u64 Pair         = u64(1) << 23;
 
 constexpr u64 panel(u64 axis_pos, u64 w) { return 1 + axis_pos + 8 * w; }
 constexpr u64 comb(u64 axis_pos, u64 w) { return Comb + 1 + axis_pos + 8 * w; }
 constexpr u64 swizzle_bms(u64 b, u64 m_elems_shift, u64 s) {
     return SwizzleParam | ((b & 0xFu) << 0) | ((m_elems_shift & 0xFu) << 4) | ((s & 0xFu) << 8);
 }
+/// Panels of `w` along `panel_pos` whose cells hold `v` consecutive cells of `pair_pos` innermost: VNNI for `v = 2`.
+constexpr u64 pair(u64 panel_pos, u64 w, u64 pair_pos, u64 v) {
+    return Pair | panel_pos | (pair_pos << 3) | (v << 6) | (w << 10);
+}
+constexpr bool is_pair(u64 lay_id) { return (lay_id & ~(Pair - 1)) == Pair; }
 constexpr bool is_swizzle_param(u64 lay_id) { return (lay_id & SwizzleParam) != 0; }
 constexpr bool is_swizzle(u64 lay_id) { return lay_id == Swizzle || is_swizzle_param(lay_id); }
 constexpr u64 swizzle_b(u64 lay_id) { return lay_id & 0xFu; }
@@ -97,6 +103,26 @@ struct OperandContract {
     Int min_row_stride   = 1;
 };
 
+/// The logical axes of a matrix atom `C[m, n] += Σ_k A[m, k] · B[k, n]`.
+enum class MmaAxis : u8 { M, N, K };
+
+/// One mixed-radix digit of a tile slot: `extent` consecutive values of the row (or column) index step `axis` by `coef`.
+struct TileDigit {
+    bool col     = false;
+    Int extent   = 1;
+    MmaAxis axis = MmaAxis::M;
+    Int coef     = 1;
+};
+
+/// A two-dimensional operand of a matrix atom: `rows` rows of `row_elems` contiguous elements, any row stride.
+/// `digits` map a slot `(row, col)` to the logical cell it holds, innermost digit of each index first.
+struct TilePort {
+    Int rows       = 0;
+    Int row_elems  = 0;
+    Int elem_bytes = 0;
+    std::vector<TileDigit> digits;
+};
+
 /// Target-owned formal specification of a single hardware atom (`sched.atom(id, v)`).
 /// Serves as the single source of truth for lowering, layout contract verification, and `Machine` execution.
 struct AtomSpec {
@@ -118,6 +144,8 @@ struct AtomSpec {
     FragAxis reduce_axis = {1, 1};
     /// True when the atom issues an asynchronous memory operation requiring explicit wait/commit visibility (e.g. `cp.async`).
     bool is_async        = false;
+    /// For a tile `Mma`: the ports of `A`, `B` and the accumulator `C`, in this order.
+    std::vector<TilePort> tile_ports;
 };
 
 /// Formal description of a hardware target's hierarchy, memory physics, and collective atom set (09 §2.3, §5.2).
@@ -154,6 +182,8 @@ struct TargetSpec {
     u64 shared_mem           = 1;      ///< GPU SMEM or CPU L1.
     u64 l2_mem               = 2;      ///< CPU L2.
     u64 l3_mem               = 3;      ///< CPU L3.
+    /// Tile registers of a tile `Mma` target, shared by accumulators and operands.
+    u64 num_tiles            = 0;
     std::vector<AtomSpec> atoms;
 
     const AtomSpec* find_atom(u64 id) const;
@@ -184,5 +214,8 @@ TargetSpec gpu_target(u64 sm);
 
 /// Construct a CPU target specification for the given FP32 SIMD vector width and core count.
 TargetSpec cpu_target(u64 simd_lanes, u64 cores);
+
+/// A Sapphire Rapids core with AVX-512 and the AMX tile unit.
+TargetSpec amx_target(u64 cores);
 
 } // namespace mim::plug::sched::ir

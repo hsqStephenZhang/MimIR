@@ -262,7 +262,9 @@ protected:
     /// module and break derived backends loaded from a separate plugin).
     virtual std::string emit_slot(BB& bb, const App* app, const Def* pointee, const Def* /*addr_space*/) {
         auto v_ptr = "%" + app->unique_name() + ".slot";
-        std::print(bb.body().emplace_back(), "{} = alloca {}", v_ptr, convert(pointee, false));
+        // A vector or tile row that straddles two cache lines costs two loads.
+        std::print(bb.body().emplace_back(), "{} = alloca {}{}", v_ptr, convert(pointee, false),
+                   pointee->isa<Arr>() ? ", align 64" : "");
         return v_ptr;
     }
 
@@ -332,6 +334,7 @@ private:
     MIM_NOINLINE std::optional<std::string> emit_mem(BB&, const std::string& name, const Def*);
     MIM_NOINLINE std::optional<std::string> emit_math(BB&, const std::string& name, const Def*);
     MIM_NOINLINE std::optional<std::string> emit_vec(BB&, const std::string& name, const Def*);
+    MIM_NOINLINE std::optional<std::string> emit_amx(BB&, const std::string& name, const Def*);
 
     /// An `extractelement`/`insertelement` lane index; LLVM wants a plain `i32`, not the `Idx` carrier.
     std::string emit_simd_index(BB&, const std::string& name, const Def* index);

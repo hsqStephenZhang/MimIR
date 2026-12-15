@@ -230,6 +230,9 @@ struct Bind {
     /// The axis stored innermost as `comb_n` panels of `comb_w` with the offset within a panel major.
     std::optional<size_t> comb;
     Int comb_w = 1, comb_n = 1;
+    /// The axis whose `pair_v` consecutive cells sit innermost within each cell of the panel axis.
+    std::optional<size_t> pair;
+    Int pair_v = 1;
     /// Bank-conflict-free XOR swizzle for row-major 2D+ tiles (`idx ^ (((idx >> (swiz_shift + swiz_m)) & ((1 << swiz_bits) - 1)) << swiz_m)`).
     int swiz_bits = 0, swiz_m = 3, swiz_shift = 0;
     /// Distributed register ownership layout, if the buffer is dealt out among parallel executors.
@@ -285,6 +288,15 @@ public:
         , bound_(spec.vals.size())
         , param_(spec.vals.size()) {}
 
+    /// The parameters that the caller passes in a layout of their own.
+    static void prepacked(const Node& n, std::map<size_t, u64>& pre) {
+        if (n.kind == Sched_ctor::Keep && n.pre && n.lay)
+            for (auto v : n.vs)
+                pre[v] = *n.lay;
+        for (const auto& k : n.kids)
+            prepacked(*k, pre);
+    }
+
     Prog go(const Node& root) {
         root_ = &root;
         blocks_.emplace_back();
@@ -308,14 +320,21 @@ public:
                 has_raw_acc_.push_back(false);
             }
         }
+        std::map<size_t, u64> pre;
+        prepacked(root, pre);
         for (size_t v = 0; v != spec_.vals.size(); ++v) {
             const auto& val = spec_.vals[v];
-            if (val.input || facts_.inlined[v]) continue;
+            auto lay        = pre.contains(v) ? std::optional{pre[v]} : std::nullopt;
+            if ((val.input && !lay) || facts_.inlined[v]) continue;
+            if (lay && !param_[v]) throw Violation{std::format("`prepacked` v{} is not a parameter", v)};
             SRs box;
             for (auto d : val.dims)
                 box.push_back(full[d]);
-            globals_.push_back(bind(v, Kind::Global, std::move(box), 1, 0));
+            globals_.push_back(bind(v, Kind::Global, std::move(box), 1, 0, lay));
             bound_[v].push_back(globals_.back().get());
+            if (lay && globals_.back()->cells != prog_.bufs[*param_[v]].cells)
+                throw Violation{
+                    std::format("the layout of `prepacked` v{} pads it to {} cells", v, globals_.back()->cells)};
             if (!val.red.empty()) init(*globals_.back());
         }
         open();
@@ -480,7 +499,16 @@ private:
         b->lanes     = lanes;
         b->lane_axis = lane_axis;
         b->stride.assign(box.size(), 1);
-        if (lay && *lay == lay::Swizzle) {
+        if (lay && lay::is_pair(*lay)) {
+            auto pa = *lay & 7, pp = (*lay >> 3) & 7, pv = (*lay >> 6) & 15, pw = *lay >> 10 & 0x1fff;
+            if (box.size() != 2 || pa == pp || pa >= 2 || pp >= 2 || pv < 2 || pw < 2)
+                throw Violation{
+                    std::format("pair layout ({}, {}, {}, {}) needs two distinct axes of a 2D box", pa, pw, pp, pv)};
+            b->panel   = pa;
+            b->panel_w = Int(pw);
+            b->pair    = pp;
+            b->pair_v  = Int(pv);
+        } else if (lay && *lay == lay::Swizzle) {
             if (box.size() >= 2) {
                 auto cols = u64(std::max<Int>(1, box.back().cap));
                 if (cols >= 16 && std::has_single_bit(cols)) {
@@ -554,7 +582,8 @@ private:
         for (auto i : b->order | std::views::reverse) {
             if (b->panel == i || b->comb == i) continue;
             b->stride[i] = b->cells * b->panel_w;
-            b->cells *= std::max<Int>(1, box[i].cap);
+            auto cap     = std::max<Int>(1, box[i].cap);
+            b->cells *= b->pair == i ? (cap + b->pair_v - 1) / b->pair_v * b->pair_v : cap;
         }
         if (b->panel) {
             b->panel_rest = b->cells;
@@ -610,6 +639,12 @@ private:
                 auto in = *b.box[i].size == b.owner.part[i] ? x : mod(x, b.owner.part[i]);
                 idx     = add(idx, add(mul(in, b.owner.part_in[i]),
                                        mul(div(sub(x, in), b.owner.part[i]), b.owner.part_out[i])));
+            } else if (b.panel == i && b.pair) {
+                auto in = mod(x, b.panel_w);
+                idx     = add(idx, add(mul(sub(x, in), b.panel_rest), mul(in, b.pair_v)));
+            } else if (b.pair == i) {
+                auto in = mod(x, b.pair_v);
+                idx     = add(idx, add(mul(sub(x, in), b.panel_w), in));
             } else if (b.panel == i) {
                 if (b.ring != i && q[i]->k == ExK::Var) {
                     if (auto it = var_range_.find(size_t(q[i]->c)); it != var_range_.end()) {
@@ -889,8 +924,9 @@ private:
         };
         if (!staged)
             if (auto from = holder(val, rs)) return part_nest(*from, rs, 0, ps, leaf);
-        if (b.kind == Kind::Keep && b.panel && *b.panel + 1 < val.dims.size() && val.red.empty() && b.owner.empty()
-            && !b.ring && b.panel_w > 1 && b.panel_w <= 16) {
+        bool inner_panel = b.panel && *b.panel + 1 == val.dims.size();
+        if (b.kind == Kind::Keep && b.panel && val.red.empty() && b.owner.empty() && !b.ring && b.panel_w > 1
+            && (inner_panel ? !b.pair : b.panel_w <= 16)) {
             size_t pa = *b.panel;
             Int pw    = b.panel_w;
             auto pm   = r[val.dims[pa]];
@@ -1923,11 +1959,7 @@ private:
     }
 
     void keep(const Node& n, std::span<const NodeP> rest, const SRs& r) {
-        if (n.pre) {
-            if (n.lay.value_or(0) != 0)
-                throw Violation{"`prepacked` in a layout is not lowered: a kernel takes its inputs in row-major order"};
-            return;
-        }
+        if (n.pre) return;
         auto inner = keep_ranges(n, rest, r);
         auto fresh = inner;
         bool held  = n.slide.has_value();
@@ -2290,6 +2322,88 @@ void first(const Node& n, std::map<const Node*, size_t>& choice) {
 } // namespace
 
 Ex span(const Ex& lo, const Ex& hi) { return sub(hi, lo); }
+
+namespace {
+
+std::string dump_ex(const Ex& e) {
+    if (!e) return "_";
+    switch (e->k) {
+        case ExK::Const: return std::to_string(e->c);
+        case ExK::Var: return "v" + std::to_string(e->c);
+        case ExK::Add: return "(" + dump_ex(e->a) + " + " + dump_ex(e->b) + ")";
+        case ExK::Sub: return "(" + dump_ex(e->a) + " - " + dump_ex(e->b) + ")";
+        case ExK::Mul: return dump_ex(e->a) + "*" + std::to_string(e->c);
+        case ExK::Div: return dump_ex(e->a) + "/" + std::to_string(e->c);
+        case ExK::Mod: return dump_ex(e->a) + "%" + std::to_string(e->c);
+        case ExK::Min: return "min(" + dump_ex(e->a) + ", " + dump_ex(e->b) + ")";
+        case ExK::Max: return "max(" + dump_ex(e->a) + ", " + dump_ex(e->b) + ")";
+        case ExK::Xor: return "(" + dump_ex(e->a) + " ^ " + dump_ex(e->b) + ")";
+    }
+    return "?";
+}
+
+std::string dump_sc(const Sc& s) {
+    if (!s) return "_";
+    std::string args;
+    for (const auto& a : s->args)
+        args += (args.empty() ? "" : ", ") + dump_sc(a);
+    switch (s->k) {
+        case ScK::Load: return "b" + std::to_string(s->buf) + "[" + dump_ex(s->idx) + "]";
+        case ScK::Op: return std::format("op{}({})", s->op, args);
+        case ScK::Comb: return std::format("comb{}({})", s->op, args);
+        case ScK::Ident: return std::format("id{}", s->op);
+        case ScK::Guard: return std::format("guard({} < {}, {})", dump_ex(s->idx), s->op, args);
+        case ScK::Count: return "count(" + dump_ex(s->idx) + ")";
+    }
+    return "?";
+}
+
+void dump_stmts(std::string& o, const std::vector<Stmt>& ss, int ind) {
+    for (const auto& s : ss) {
+        o.append(size_t(2 * ind), ' ');
+        switch (s.k) {
+            case StK::For: {
+                std::string al;
+                for (auto b : s.allocs)
+                    al += " b" + std::to_string(b);
+                o += std::format("for v{} in [{}, {}) step {}{}{}{}{}\n", s.var, dump_ex(s.lo), dump_ex(s.hi), s.step,
+                                 s.par ? " par" : "", s.vec ? " vec" : "", s.ahead ? " ahead" : "",
+                                 al.empty() ? "" : " allocs" + al);
+                dump_stmts(o, s.body, ind + 1);
+                break;
+            }
+            case StK::When:
+                o += std::format("when {} < {}\n", dump_ex(s.lo), dump_ex(s.hi));
+                dump_stmts(o, s.body, ind + 1);
+                break;
+            case StK::Init: o += std::format("init b{} comb{}\n", s.buf, s.comb); break;
+            case StK::Store:
+                o += std::format("b{}[{}] {}= {}\n", s.buf, dump_ex(s.idx), s.acc ? "+" : "", dump_sc(s.val));
+                break;
+            case StK::Atom:
+                o += std::format("atom {}\n", s.at);
+                dump_stmts(o, s.body, ind + 1);
+                break;
+            case StK::Sync: o += "sync\n"; break;
+        }
+    }
+}
+
+} // namespace
+
+std::string dump(const Prog& p) {
+    std::string o;
+    for (size_t i = 0; i != p.bufs.size(); ++i)
+        o += std::format("b{}: {} cells{}{}\n", i, p.bufs[i].cells,
+                         p.bufs[i].param ? " param v" + std::to_string(*p.bufs[i].param) : "",
+                         p.bufs[i].own ? " own " + std::to_string(p.bufs[i].own) : "");
+    std::string al;
+    for (auto b : p.allocs)
+        al += " b" + std::to_string(b);
+    o += "allocs" + al + "\n";
+    dump_stmts(o, p.body, 0);
+    return o;
+}
 
 Prog lower(const Spec& spec,
            const Node& root,

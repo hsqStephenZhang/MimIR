@@ -466,6 +466,8 @@ pub mod lays
     pub lam panel (i w: Nat): Nat = core.nat.add (1, core.nat.add (i, core.nat.mul (8, w)));
     pub lam comb (i w: Nat): Nat = core.nat.add (1048577, core.nat.add (i, core.nat.mul (8, w)));
     pub let swizzle = 2097152;
+    /// Panels of `w` along the `i`-th axis whose cells each hold `v` consecutive cells of the `j`-th axis innermost: with `(i, j) = (n, k)`, `w = 16` and `v = 2` it is the pair-interleaved B of `amx.tdpbf16ps`.
+    pub lam vnni (i w j v: Nat): Nat = core.nat.add (8388608, core.nat.add (i, core.nat.add (core.nat.mul (8, j), core.nat.add (core.nat.mul (64, v), core.nat.mul (1024, w)))));
 end
 ///
 /// ## Target Data
@@ -509,6 +511,24 @@ pub mod avx512
             3, option.Opt#None);
 end
 
+///
+/// ### amx
+///
+/// One socket of `cores` Sapphire Rapids cores with the AMX tile unit: the levels and stores of `avx512`, whose `reg` holds the eight 1 KiB tiles of a core.
+/// `tdpbf16ps` adds to a 16 × 16 F32 tile the products of a 16 × 32 BF16 tile and a 32 × 16 BF16 tile stored as `lays.vnni (1, 16, 0, 2)`.
+///
+pub mod amx
+    pub let machine = 0;
+    pub let core = 1;
+    pub let lane = 2;
+    pub let reg = 0;
+    pub let l1 = 1;
+    pub let l2 = 2;
+    pub let l3 = 3;
+    pub let dram = 4;
+    pub let tdpbf16ps = 80;
+    pub let b_tile = 8405121;
+end
 
 ///
 /// ### sm80
@@ -983,6 +1003,8 @@ anx lam run_in {sp nv nb: Nat} (par_range: Ranger sp, dev: Bool, launch: Launche
 anx let host_range: Ranger 0 = par_range;
 /// `body` for `lo`, `lo + step`, … below `hi` in the address space `sp`.
 anx lam strided {sp: Nat} (lo hi step: I64, m: mem.M sp) (body: [I64, mem.M sp] → mem.M sp): mem.M sp = loop @sp 0 (lo, hi, step, m) body;
+/// `strided` with the vectorization hint of `loop`: 1 nominates it as a vector loop, 2 forbids vectorizing it.
+anx lam hinted {sp: Nat} (hint: Nat) (lo hi step: I64, m: mem.M sp) (body: [I64, mem.M sp] → mem.M sp): mem.M sp = loop @sp hint (lo, hi, step, m) body;
 /// Whether an index expression has no variable.
 anx lam ex_const (e: Ex)@(core.pe.is_closed e): Bool =
     match e with

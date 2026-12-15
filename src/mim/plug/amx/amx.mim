@@ -1,0 +1,51 @@
+/// # The amx Plugin {#amx}
+///
+/// @see mim::plug::amx
+///
+/// Intel Advanced Matrix Extensions: a thread's eight tile registers of up to 16 rows of 64 bytes, filled from and spilled to memory by two-dimensional moves, and a BF16 dot product that accumulates into an F32 tile.
+/// The `ll` backend emits the shape-carrying `llvm.x86.*.internal` intrinsics, so LLVM derives the tile configuration (`ldtilecfg`) and allocates the tile registers itself.
+/// A tile value is an LLVM `<256 x float>` between operations, joined to `x86_amx` by `llvm.x86.cast.*` intrinsics that LLVM folds away; tiles may thus be loop-carried and live in tuples.
+/// The emitted module has to be compiled for a target with `amx-tile` and `amx-bf16` (for instance `-march=sapphirerapids`), and a Linux process has to request `XTILEDATA` with `arch_prctl` before its first tile instruction.
+///
+/// [TOC]
+///
+/// ## Dependencies
+///
+plugin core;
+plugin mem;
+///
+/// ## Types
+///
+/// ### Tile
+///
+/// The contents of one tile register.
+/// Its shape is not part of the type: every operation states the rows and the bytes per row it reads or writes.
+///
+axm Tile: *;
+///
+/// ## Operations
+///
+/// ### zero
+///
+/// A tile of `rows` rows of `colb` bytes of zeros (`tilezero`).
+///
+axm zero: [rows colb: Nat] → Tile;
+///
+/// ### load
+///
+/// `rows` rows of `colb` bytes each from `p`, `p + stride`, … (`tileloadd`); `stride` counts bytes.
+///
+axm load: {a: Nat} → [rows colb: Nat] → [mem.M a, p: mem.Ptr (I8, a), stride: I64] → [mem.M a, Tile];
+///
+/// ### store
+///
+/// Writes `rows` rows of `colb` bytes of a tile to `p`, `p + stride`, … (`tilestored`).
+///
+axm store: {a: Nat} → [rows colb: Nat] → [mem.M a, p: mem.Ptr (I8, a), stride: I64, t: Tile] → mem.M a;
+///
+/// ### dot_bf16
+///
+/// `tdpbf16ps`: for an `m × n` F32 accumulator `c` (`n` counts F32), an `m × k` BF16 tile `a` (`k` counts BF16) and a `k/2 × 2n` BF16 tile `b` whose row `h` holds the pairs `(B[2h, j], B[2h+1, j])` for each column `j`,
+/// `c[i, j] + Σ_h (a[i, 2h] · B[2h, j] + a[i, 2h+1] · B[2h+1, j])` with products and sums in F32 and denormal inputs flushed to zero.
+///
+axm dot_bf16: [m n k: Nat] → [c a b: Tile] → Tile;

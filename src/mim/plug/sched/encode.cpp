@@ -110,7 +110,7 @@ public:
         : w_(w)
         , prog_(prog)
         , spec_(spec)
-        , lanes_(lanes > 1 && !has_gpu_stmts(prog.body) && !w.driver().is_loaded("sgpu") ? lanes : 1)
+        , lanes_(lanes > 1 && !has_gpu_stmts(prog.body) && !w.driver().is_loaded("sgpu") && !w.driver().is_loaded("samx") ? lanes : 1)
         , horizontal_(lanes_ > 1 && spec != MathSpec::Strict && w.driver().arg_nat("sched", "refine").value_or(0) >= 3)
         , vars_(prog.vars)
         , ex_(w.annex<sched::Ex>())
