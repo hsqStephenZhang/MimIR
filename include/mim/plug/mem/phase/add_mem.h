@@ -47,6 +47,12 @@ private:
     Scheduler* scheduler_ = nullptr; ///< Of the function being rewritten.
     bool pinned_          = false;   ///< Are we below a Lam of AddMem::pins_?
     LamSet pins_;
+    DefMap<uint32_t> refs_;  ///< How many reachable Def%s use each Def.
+    DefMap<size_t> spliced_; ///< Continuations being spliced, to the Frame they run in.
+    bool used_once(const Def* def) const {
+        auto refs = fe::lookup(refs_, def);
+        return refs && *refs == 1;
+    }
 };
 
 } // namespace mim::plug::mem::phase

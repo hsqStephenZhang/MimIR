@@ -1,0 +1,25 @@
+// RUN: %mim %s -o - | %FileCheck %s
+
+// One request of `k` from two continuations of the same function: each gets its own copy of `k`'s memory chain.
+
+plugin core;
+plugin compile;
+plugin mem;
+
+extern con g (m: mem.M 0, x: Cn [mem.M 0, I32], y: Cn mem.M 0);
+extern con f (a: I32, return: Cn [mem.M 0, I32]) =
+    con k (m0: mem.M 0)@tt =
+        let (m, p) = mem.alloc (I32, 0) (⊥:(mem.M 0));
+        let (m, x) = mem.load (mem.store (m, p, a), p);
+        return (⊥:(mem.M 0), x);
+    con e (m2: mem.M 0, z: I32) = mem.fresh (0, k);
+    con t (m1: mem.M 0) = mem.fresh (0, k);
+    g (⊥:(mem.M 0), e, t);
+
+extern lam _compile (): compile.Phase = compile.phases ff (mem.add_mem,);
+
+// CHECK:      extern con f
+// CHECK:      con e ([[ME:_[0-9]+]]: {{(mem|core)}}.M 0
+// CHECK-NEXT: mem.store @ (I32, 0) ([[ME]],
+// CHECK:      con t ([[MT:_[0-9]+]]: {{(mem|core)}}.M 0)
+// CHECK-NEXT: mem.store @ (I32, 0) ([[MT]],

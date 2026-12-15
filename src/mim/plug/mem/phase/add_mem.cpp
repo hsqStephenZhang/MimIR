@@ -31,8 +31,10 @@ bool AddMem::analyze() {
             for (auto arg : app->arg()->projs())
                 if (auto lam = arg->isa_mut<Lam>()) pins.push(lam);
 
-        for (auto d : def->deps())
+        for (auto d : def->deps()) {
+            ++refs_[d];
             queue.push(d);
+        }
     }
 
     while (!pins.empty()) {
@@ -55,6 +57,8 @@ const Def* AddMem::rewrite(const Def* old_def) {
         // Hash-consed equal tuples splice different memories.
         if (auto tuple = old_def->isa<Tuple>(); tuple && std::ranges::any_of(tuple->ops(), is_mem))
             return rewrite_imm_Tuple(tuple);
+        // Likewise a `mem.fresh` request resolves to the memory current at *this* use.
+        if (auto app = old_def->isa<App>(); app && Axm::isa<mem::fresh>(app)) return rewrite_imm_App(app);
         auto new_def = Rewriter::rewrite(old_def); // may advance curr_mem_
         auto splice  = [this](const Def* def) { return is_mem(def) && def->type() == curr_mem_->type(); };
         if (is_mem(old_def)) return splice(new_def) ? curr_mem_ : new_def;
@@ -160,15 +164,38 @@ void AddMem::activate(size_t frame) {
 size_t AddMem::owner(const App* app) {
     auto node = scheduler_->late(frames_[active_].old_lam, app);
     auto lam  = node ? node->mut() : scheduler_->root(); // one copy per function
-    for (size_t i = frames_.size(); i-- != 0;)
-        if (frames_[i].old_lam == lam) return i == active_ || frames_[i].mem ? i : active_;
-    return active_;
+    auto i    = frames_.size();
+    while (i-- != 0 && frames_[i].old_lam != lam) {}
+    // A spliced continuation runs on the chain of the Frame it was spliced into.
+    if (i == size_t(-1))
+        if (auto j = fe::lookup(spliced_, lam)) i = *j;
+    if (i == size_t(-1)) return active_;
+    return i == active_ || frames_[i].mem ? i : active_;
 }
 
 const Def* AddMem::rewrite_imm_App(const App* app) {
     if (!curr_mem_) return Rewriter::rewrite_imm_App(app);
 
-    if (Axm::isa<mem::fresh>(app)) return new_world().app(rewrite(app->arg(2, 1)), curr_mem_);
+    if (Axm::isa<mem::fresh>(app)) {
+        // World::app β-reduces a `tt`-filtered `k`, which re-traverses the rest of the function - once per request, so
+        // a chain of requests is quadratic. A request that is the only path to `k` splices `k` in here instead:
+        // this is the β-reduction itself, done while rewriting. `k` then runs on the chain of the active Frame.
+        auto k = app->arg(2, 1);
+        // Used once, `k` cannot reach this request again: it is no loop header.
+        if (auto lam = k->isa_mut<Lam>(); lam && lam->is_set() && lam->filter() == old_world().lit_tt()
+                                          && !pins_.contains(lam) && used_once(app) && used_once(app->arg())
+                                          && used_once(lam)) {
+            // Rewritten exactly once, so the memo may keep what depends on `k`'s Var.
+            if (auto var = lam->has_var()) map(var, curr_mem_);
+            spliced_[lam] = active_;
+            auto res      = rewrite(lam->body());
+            spliced_.erase(lam);
+            return res;
+        }
+        // A shared `k` is rewritten as a continuation of its own; its body reaches this request's memory via its Var.
+        auto new_k = rewrite(k); // may advance curr_mem_
+        return new_world().app(new_k, curr_mem_);
+    }
 
     if (auto i = has_mem_ty(app->type()) ? owner(app) : active_; i != active_) {
         auto user = active_;
